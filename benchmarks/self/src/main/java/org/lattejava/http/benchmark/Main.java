@@ -42,12 +42,12 @@ public class Main {
 
     try (HTTPServer ignore = new HTTPServer().withHandler(new LoadHandler())
                                              .withCompressByDefault(false)
-                                             .withHTTP1(h1 -> h1.withMaxRequestsPerConnection(100_000_000))
                                              .withInitialReadTimeout(Duration.ofSeconds(10))
                                              .withMinimumReadThroughput(4 * 1024)
                                              .withMinimumWriteThroughput(4 * 1024)
+                                             .withMaxRequestsPerConnection(100_000_000)
                                              .withInstrumenter(instrumenter)
-                                             .withListener(new HTTPListenerConfiguration(8080).withH2cPriorKnowledgeEnabled(true))
+                                             .withListener(new HTTPListenerConfiguration(8080).withSniffProtocolVersion(true))
                                              .withListener(new HTTPListenerConfiguration(8443, certPem, keyPem))
                                              .start()) {
 
