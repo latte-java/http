@@ -172,7 +172,7 @@ public class HTTPInputStream extends InputStream {
     // boundary, but we still clamp against len via Math.min before casting back to int.
     int maxReadLen = maximumContentLength == -1
         ? len
-        : (int) Math.min((long) len, maximumContentLength - bytesRead + 1L);
+        : (int) Math.min(len, maximumContentLength - bytesRead + 1L);
     int read = delegate.read(b, off, maxReadLen);
     if (read > 0) {
       bytesRead += read;
