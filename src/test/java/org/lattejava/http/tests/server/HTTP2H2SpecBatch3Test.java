@@ -50,7 +50,7 @@ public class HTTP2H2SpecBatch3Test extends BaseHTTP2RawTest {
    */
   @Test
   public void second_headers_after_end_stream_triggers_rst_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     // Small delay ensures the stream is still registered when the second HEADERS arrives.
     HTTPHandler handler = (req, res) -> {
       try {
@@ -89,7 +89,7 @@ public class HTTP2H2SpecBatch3Test extends BaseHTTP2RawTest {
    */
   @Test
   public void connection_stays_open_after_stream_error() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> {
       try {
         Thread.sleep(100);
@@ -133,7 +133,7 @@ public class HTTP2H2SpecBatch3Test extends BaseHTTP2RawTest {
    */
   @Test
   public void rst_stream_on_idle_stream_triggers_protocol_error() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -161,7 +161,7 @@ public class HTTP2H2SpecBatch3Test extends BaseHTTP2RawTest {
    */
   @Test
   public void rst_stream_unknown_error_code_accepted() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -196,7 +196,7 @@ public class HTTP2H2SpecBatch3Test extends BaseHTTP2RawTest {
    */
   @Test
   public void headers_exceeding_concurrent_stream_cap_triggers_refused_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     // Handler that blocks so streams stay open long enough for the concurrent check to trigger.
     HTTPHandler handler = (req, res) -> {
       try {

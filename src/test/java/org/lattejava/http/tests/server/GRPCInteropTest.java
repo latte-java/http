@@ -37,7 +37,7 @@ public class GRPCInteropTest extends BaseTest {
   public void unary_h2c() throws Exception {
     HTTPHandler handler = grpcUnaryAdapter(req -> EchoResponse.newBuilder().setMessage("hello, " + req.getMessage()).build());
 
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     try (var server = makeServer("http", handler, listener).start()) {
       ManagedChannel channel = NettyChannelBuilder.forAddress("127.0.0.1", server.getActualPort())
                                                   .usePlaintext()
@@ -65,7 +65,7 @@ public class GRPCInteropTest extends BaseTest {
       return out;
     });
 
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     try (var server = makeServer("http", handler, listener).start()) {
       ManagedChannel channel = NettyChannelBuilder.forAddress("127.0.0.1", server.getActualPort())
                                                   .usePlaintext()
@@ -92,7 +92,7 @@ public class GRPCInteropTest extends BaseTest {
         EchoResponse.newBuilder().setMessage("echo: " + req.getMessage()).build()
     );
 
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     try (var server = makeServer("http", handler, listener).start()) {
       ManagedChannel channel = NettyChannelBuilder.forAddress("127.0.0.1", server.getActualPort())
                                                   .usePlaintext()
@@ -149,7 +149,7 @@ public class GRPCInteropTest extends BaseTest {
       return EchoResponse.newBuilder().setMessage("collected: " + combined).build();
     });
 
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     try (var server = makeServer("http", handler, listener).start()) {
       ManagedChannel channel = NettyChannelBuilder.forAddress("127.0.0.1", server.getActualPort())
                                                   .usePlaintext()
@@ -197,7 +197,7 @@ public class GRPCInteropTest extends BaseTest {
     HTTPHandler handler = grpcUnaryAdapter(req -> EchoResponse.newBuilder().setMessage("tls-" + req.getMessage()).build());
 
     var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
-    var listener = new HTTPListenerConfiguration(0, certChain, keyPair.getPrivate());
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
     try (var server = makeServer("https", handler, listener).start()) {
       // Trust the full chain: root CA and intermediate. The server sends [server cert, intermediate CA]
       // in the TLS handshake; the client needs the root CA to complete the PKIX chain.

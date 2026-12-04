@@ -30,7 +30,7 @@ public class HTTP2ConnectionPrefaceTest extends BaseTest {
   public void invalid_preface_closes_connection() throws Exception {
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
-    var listener = new HTTPListenerConfiguration(0, certChain, keyPair.getPrivate());
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
     try (var server = makeServer("https", handler, listener).start()) {
       int port = server.getActualPort();
 
@@ -74,7 +74,7 @@ public class HTTP2ConnectionPrefaceTest extends BaseTest {
   public void simple_get_h2_round_trip() throws Exception {
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
-    var listener = new HTTPListenerConfiguration(0, certChain, keyPair.getPrivate());
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
     try (var server = makeServer("https", handler, listener).start()) {
       int port = server.getActualPort();
       var sslContext = SecurityTools.clientContext(rootCertificate);
@@ -97,7 +97,7 @@ public class HTTP2ConnectionPrefaceTest extends BaseTest {
   @Test
   public void valid_preface_then_settings_completes_handshake() throws Exception {
     HTTPHandler handler = (req, res) -> res.setStatus(200);
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     try (var server = makeServer("http", handler, listener).start()) {
       int port = server.getActualPort();
 

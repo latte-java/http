@@ -42,7 +42,7 @@ public class H2SpecHarnessTest extends BaseTest {
       }
     };
 
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     try (var server = makeServer("http", handler, listener).start()) {
       int port = server.getActualPort();
       Path reportPath = Path.of("build/h2spec-report.xml");

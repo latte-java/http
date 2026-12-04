@@ -23,7 +23,7 @@ public class HTTP2GoawayTest extends BaseTest {
   @Test
   public void goaway_on_graceful_shutdown() throws Exception {
     HTTPHandler handler = (req, res) -> res.setStatus(200);
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
 
     var server = makeServer("http", handler, listener).start();
     int port = server.getActualPort();

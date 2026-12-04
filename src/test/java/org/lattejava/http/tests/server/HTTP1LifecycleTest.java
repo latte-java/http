@@ -36,7 +36,7 @@ public class HTTP1LifecycleTest extends BaseTest {
                                       .withInitialReadTimeout(Duration.ofSeconds(30))
                                       .withMinimumReadThroughput(1024)
                                       .withReadThroughputCalculationDelayDuration(Duration.ofSeconds(1))
-                                      .withListener(new HTTPListenerConfiguration(0))
+                                      .withListener(new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0))
                                       .start()) {
       int port = server.getActualPort();
       try (var socket = new Socket("127.0.0.1", port)) {

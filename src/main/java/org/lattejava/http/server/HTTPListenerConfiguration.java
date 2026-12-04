@@ -169,6 +169,28 @@ public class HTTPListenerConfiguration {
     this.privateKey = privateKey;
   }
 
+  /**
+   * Stores the configuration for a single HTTP listener for the server. This constructor sets up a TLS based listener
+   * using the supplied certificate chain.
+   *
+   * @param bindAddress      The bind address of this listener.
+   * @param port             The port of this listener.
+   * @param certificateChain The certificate chain, with the server certificate first.
+   * @param privateKey       The private key Object.
+   */
+  public HTTPListenerConfiguration(InetAddress bindAddress, int port, Certificate[] certificateChain,
+                                   PrivateKey privateKey) {
+    Objects.requireNonNull(bindAddress);
+    Objects.requireNonNull(certificateChain);
+    Objects.requireNonNull(privateKey);
+
+    this.bindAddress = bindAddress;
+    this.port = port;
+    this.tls = true;
+    this.certificateChain = certificateChain;
+    this.privateKey = privateKey;
+  }
+
   public InetAddress getBindAddress() {
     return bindAddress;
   }

@@ -56,7 +56,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void uppercase_header_name_triggers_rst_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (_, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -81,7 +81,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void unknown_pseudo_header_triggers_rst_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (_, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -110,7 +110,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void response_pseudo_header_in_request_triggers_rst_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (_, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -138,7 +138,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void pseudo_header_after_regular_header_triggers_rst_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (_, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -169,7 +169,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void connection_header_triggers_rst_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (_, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -192,7 +192,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void te_gzip_header_triggers_rst_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (_, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -215,7 +215,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void te_trailers_is_allowed() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (_, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -239,7 +239,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void missing_method_triggers_rst_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (_, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -266,7 +266,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void empty_path_triggers_rst_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (_, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -293,7 +293,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void duplicated_method_triggers_rst_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (_, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -324,7 +324,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void value_with_leading_space_triggers_rst_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (_, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -346,7 +346,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void value_with_trailing_tab_triggers_rst_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (_, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -369,7 +369,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void value_with_embedded_crlf_triggers_rst_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (_, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -391,7 +391,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void value_with_embedded_nul_triggers_rst_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (_, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -414,7 +414,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void value_with_internal_whitespace_is_allowed() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus("a  b\tc".equals(req.getHeader("x-ok")) ? 200 : 500);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -437,7 +437,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void name_with_invalid_token_character_triggers_rst_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (_, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -459,7 +459,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void empty_header_name_triggers_rst_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (_, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -484,7 +484,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void content_length_under_delivery_triggers_rst_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> {
       try {
         req.getInputStream().readAllBytes();
@@ -526,7 +526,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void content_length_over_delivery_triggers_rst_stream() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (_, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -562,7 +562,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
    */
   @Test
   public void content_length_exact_match_succeeds() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> {
       try {
         req.getInputStream().readAllBytes();

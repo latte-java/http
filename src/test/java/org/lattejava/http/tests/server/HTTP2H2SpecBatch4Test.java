@@ -50,7 +50,7 @@ public class HTTP2H2SpecBatch4Test extends BaseHTTP2RawTest {
    */
   @Test
   public void window_update_on_half_closed_remote_accepted() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> {
       res.setStatus(200);
       try (var os = res.getOutputStream()) {
@@ -98,7 +98,7 @@ public class HTTP2H2SpecBatch4Test extends BaseHTTP2RawTest {
    */
   @Test
   public void priority_on_half_closed_remote_accepted() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> {
       res.setStatus(200);
       try (var os = res.getOutputStream()) {
@@ -155,7 +155,7 @@ public class HTTP2H2SpecBatch4Test extends BaseHTTP2RawTest {
    */
   @Test
   public void invalid_h2c_preface_falls_back_to_http1() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> {
       res.setStatus(200);
       res.getOutputStream().write("ok".getBytes());
@@ -190,7 +190,7 @@ public class HTTP2H2SpecBatch4Test extends BaseHTTP2RawTest {
    */
   @Test
   public void goaway_from_peer_produces_clean_close() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {

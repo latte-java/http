@@ -38,7 +38,7 @@ public class HTTP2IdleStreamErrorsTest extends BaseHTTP2RawTest {
    */
   @Test
   public void data_on_idle_stream_emits_goaway_protocol_error() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -69,7 +69,7 @@ public class HTTP2IdleStreamErrorsTest extends BaseHTTP2RawTest {
    */
   @Test
   public void window_update_on_idle_stream_emits_goaway_protocol_error() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -117,7 +117,7 @@ public class HTTP2IdleStreamErrorsTest extends BaseHTTP2RawTest {
    */
   @Test
   public void invalid_preface_response_completes_cleanly_with_goaway_not_rst() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = new Socket("127.0.0.1", server.getActualPort())) {

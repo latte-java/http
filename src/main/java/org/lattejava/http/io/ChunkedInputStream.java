@@ -68,8 +68,15 @@ public class ChunkedInputStream extends InputStream {
 
   @Override
   public int read(byte[] destination, int dOff, int dLen) throws IOException {
+    Objects.checkFromIndexSize(dOff, dLen, destination.length);
+    if (dLen == 0) {
+      return 0;
+    }
+
+    // dOff and dLen describe a region of the destination. dEnd is the index one past that region; dIndex walks toward it.
+    int dEnd = dOff + dLen;
     int dIndex = dOff;
-    while (dIndex < dLen) {
+    while (dIndex < dEnd) {
       if (state == ChunkedInputStream.ChunkedBodyState.Complete) {
         pushBackOverReadBytes();
         break;
@@ -89,7 +96,7 @@ public class ChunkedInputStream extends InputStream {
       }
 
       // Process the buffer
-      while (bufferIndex < bufferLength) {
+      while (bufferIndex < bufferLength && dIndex < dEnd) {
         ChunkedBodyState nextState;
         try {
           nextState = state.next(buffer[bufferIndex], chunkSize, chunkBytesRead);
@@ -147,15 +154,9 @@ public class ChunkedInputStream extends InputStream {
 
         int lengthToCopy;
         if (chunkBytesRemaining > 0) {
+          // Copy the smallest of: what is left in the chunk, what is left in our buffer, and what is left in the destination region.
           int remainingInBuffer = bufferLength - bufferIndex;
-          lengthToCopy = Math.min(Math.min(chunkBytesRemaining, remainingInBuffer), dLen - dIndex); // That's an ugly baby!
-
-          // This means we don't have room in the destination buffer
-          if (lengthToCopy == 0) {
-            state = nextState;
-            bufferIndex++;
-            return dIndex - dOff;
-          }
+          lengthToCopy = Math.min(Math.min(chunkBytesRemaining, remainingInBuffer), dEnd - dIndex);
         } else {
           // Nothing to do, continue to the next state.
           state = nextState;
@@ -170,12 +171,6 @@ public class ChunkedInputStream extends InputStream {
         chunkBytesRemaining -= lengthToCopy;
         dIndex += lengthToCopy;
         state = nextState;
-
-        // If we have bytes to copy, we are at the correct location in the state machine, If we don't have room, break.
-        // - This will break the while loop, and return at the end of this method the total bytes we have written to the destination buffer.
-        if (dIndex == dLen) {
-          break;
-        }
       }
     }
 

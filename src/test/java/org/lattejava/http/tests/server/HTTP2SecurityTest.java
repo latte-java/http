@@ -31,7 +31,7 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
   @Test
   public void continuation_flood_triggers_goaway() throws Exception {
     // CVE-2024-27316: many CONTINUATION frames whose cumulative size exceeds MAX_HEADER_LIST_SIZE.
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     var server = makeServer("http", handler, listener);
     // Set a small MAX_HEADER_LIST_SIZE so the test triggers quickly with modest data.
@@ -62,7 +62,7 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
    */
   @Test
   public void hpack_index_zero_yields_goaway_compression_error() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -86,7 +86,7 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
    */
   @Test
   public void malformed_content_length_yields_rst_stream_protocol_error() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -136,7 +136,7 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
 
   @Test
   public void ping_flood_triggers_goaway() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -156,7 +156,7 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
 
   @Test
   public void rapid_reset_triggers_goaway() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -191,7 +191,7 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
 
   @Test
   public void settings_flood_triggers_goaway() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -210,7 +210,7 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
 
   @Test
   public void window_update_flood_triggers_goaway() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {

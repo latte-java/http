@@ -26,7 +26,7 @@ public class HTTP2ALPNTest extends BaseTest {
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     // Default listener has http2Enabled = true.
     var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
-    var listener = new HTTPListenerConfiguration(0, certChain, keyPair.getPrivate());
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
     try (var server = makeServer("https", handler, listener).start()) {
       int port = server.getActualPort();
       var sslContext = SecurityTools.clientContext(rootCertificate);
@@ -48,7 +48,8 @@ public class HTTP2ALPNTest extends BaseTest {
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     // Explicitly disable HTTP/2 on the listener.
     var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
-    var listener = new HTTPListenerConfiguration(0, certChain, keyPair.getPrivate()).withHTTP2Enabled(false);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate())
+        .withHTTP2Enabled(false);
     try (var server = makeServer("https", handler, listener).start()) {
       int port = server.getActualPort();
       var sslContext = SecurityTools.clientContext(rootCertificate);

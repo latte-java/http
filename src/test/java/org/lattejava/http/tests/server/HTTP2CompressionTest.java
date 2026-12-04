@@ -25,7 +25,7 @@ public class HTTP2CompressionTest extends BaseTest {
   @SuppressWarnings("resource")
   private HTTPServer startServer(HTTPHandler handler) {
     var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
-    var listener = new HTTPListenerConfiguration(0, certChain, keyPair.getPrivate());
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
     return makeServer("https", handler, listener).start();
   }
 

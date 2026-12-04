@@ -41,7 +41,7 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
    */
   @Test
   public void abruptClientCloseDoesNotEmitInternalError() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (_, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -170,7 +170,7 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
    */
   @Test(groups = "timeouts")
   public void idleGapDoesNotPoisonTheNextRequest() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> {
       req.getInputStream().readAllBytes();
       res.setStatus(200);
@@ -264,7 +264,7 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
   public void maxRequestsPerConnectionClosesGracefully() throws Exception {
     var instrumenter = new CountingInstrumenter();
     var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
-    var listener = new HTTPListenerConfiguration(0, certChain, keyPair.getPrivate());
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
     HTTPHandler handler = (req, res) -> {
       req.getInputStream().readAllBytes();
       res.setStatus(200);
@@ -363,7 +363,7 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
    */
   @Test(groups = "timeouts")
   public void slowWriterStarvedOfWindowUpdatesIsEvicted() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> {
       req.getInputStream().readAllBytes();
       res.setStatus(200);
@@ -397,7 +397,7 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
    * returns 200. The customizer applies the test's explicit timeouts (initial-read, keep-alive) before start.
    */
   private HTTPServer h2cServer(Consumer<HTTPServer> customizer) {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> {
       req.getInputStream().readAllBytes();
       res.setStatus(200);

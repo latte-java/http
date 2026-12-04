@@ -33,7 +33,7 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
     };
 
     var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
-    var listener = new HTTPListenerConfiguration(0, certChain, keyPair.getPrivate());
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
     try (var server = makeServer("https", handler, listener).start()) {
       int port = server.getActualPort();
       var sslContext = SecurityTools.clientContext(rootCertificate);
@@ -68,7 +68,7 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
     };
 
     var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
-    var listener = new HTTPListenerConfiguration(0, certChain, keyPair.getPrivate());
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
     try (var server = makeServer("https", handler, listener).start()) {
       int port = server.getActualPort();
       var sslContext = SecurityTools.clientContext(rootCertificate);
@@ -103,7 +103,7 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
     };
 
     var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
-    var listener = new HTTPListenerConfiguration(0, certChain, keyPair.getPrivate());
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
     try (var server = makeServer("https", handler, listener).start()) {
       int port = server.getActualPort();
       var sslContext = SecurityTools.clientContext(rootCertificate);
@@ -136,7 +136,7 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
     };
 
     var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
-    var listener = new HTTPListenerConfiguration(0, certChain, keyPair.getPrivate());
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
     try (var server = makeServer("https", handler, listener).start()) {
       int port = server.getActualPort();
       var sslContext = SecurityTools.clientContext(rootCertificate);
@@ -167,7 +167,7 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
     };
 
     var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
-    var listener = new HTTPListenerConfiguration(0, certChain, keyPair.getPrivate());
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
     try (var server = makeServer("https", handler, listener).start()) {
       int port = server.getActualPort();
       var sslContext = SecurityTools.clientContext(rootCertificate);
@@ -195,7 +195,7 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
     };
 
     var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
-    var listener = new HTTPListenerConfiguration(0, certChain, keyPair.getPrivate());
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
 
     try (var server = makeServer("https", handler, listener)
         .withMaxRequestBodySize(Map.of("*", 1024L))  // 1 KB cap
@@ -236,7 +236,7 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
       req.getInputStream().readAllBytes();
       res.setStatus(200);
     };
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
 
     try (var server = makeServer("http", handler, listener)
         .withMaxRequestBodySize(Map.of("*", 1024L))  // 1 KB cap
@@ -331,7 +331,7 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
     };
 
     var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
-    var listener = new HTTPListenerConfiguration(0, certChain, keyPair.getPrivate());
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
     try (var server = makeServer("https", handler, listener).start()) {
       int port = server.getActualPort();
       var sslContext = SecurityTools.clientContext(rootCertificate);
@@ -378,7 +378,7 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
       res.setStatus(200);
     };
 
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     var server = makeServer("http", handler, listener);
     // Override default 10s timeout to keep this test snappy.
     server.configuration().withHTTP2(h2 -> h2.withHandlerReadTimeout(Duration.ofSeconds(2)));

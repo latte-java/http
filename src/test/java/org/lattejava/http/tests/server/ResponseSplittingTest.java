@@ -318,7 +318,7 @@ public class ResponseSplittingTest extends BaseHTTP2RawTest {
    * HPACK-encoded and nothing splittable reached the wire.
    */
   private void assertH2StreamResetBeforeHeaders(HTTPHandler handler) throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     try (HTTPServer server = makeServer("http", handler, listener).start();
          Socket sock = openH2CConnection(server.getActualPort())) {
       var out = sock.getOutputStream();

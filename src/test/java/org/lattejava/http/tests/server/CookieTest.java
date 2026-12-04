@@ -390,7 +390,7 @@ public class CookieTest extends BaseTest {
     };
 
     var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
-    var listener = new HTTPListenerConfiguration(0, certChain, keyPair.getPrivate());
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
     try (HTTPServer server = makeServer("https", handler, listener).start()) {
       URI uri = URI.create("https://local.lattejava.org:" + server.getActualPort() + "/");
       CookieManager cookieHandler = new CookieManager();
@@ -459,7 +459,7 @@ public class CookieTest extends BaseTest {
     };
 
     var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
-    var listener = new HTTPListenerConfiguration(0, certChain, keyPair.getPrivate());
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
     try (HTTPServer server = makeServer("https", handler, listener).start()) {
       URI uri = URI.create("https://local.lattejava.org:" + server.getActualPort() + "/");
       CookieManager cookieHandler = new CookieManager();

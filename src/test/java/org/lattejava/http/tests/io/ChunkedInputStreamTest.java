@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2025, FusionAuth, All Rights Reserved
+ * Copyright (c) 2022-2026, FusionAuth, All Rights Reserved
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -28,8 +28,27 @@ import static org.testng.Assert.*;
 /**
  * @author Brian Pontarelli
  */
+@SuppressWarnings("ResultOfMethodCallIgnored")
 @Test
 public class ChunkedInputStreamTest {
+  @Test
+  public void bufferOverrunNonZeroOffset() {
+    // The offset plus the length runs past the end of the destination. One 20-byte chunk.
+    var inputStream = newStream("14\r\nABCDEFGHIJKLMNOPQRST\r\n0\r\n\r\n");
+    var destination = new byte[10];
+
+    expectThrows(IndexOutOfBoundsException.class, () -> inputStream.read(destination, 1, 19));
+  }
+
+  @Test
+  public void bufferOverrunZeroOffset() {
+    // The length is larger than the destination. One 20-byte chunk.
+    var inputStream = newStream("14\r\nABCDEFGHIJKLMNOPQRST\r\n0\r\n\r\n");
+    var destination = new byte[10];
+
+    expectThrows(IndexOutOfBoundsException.class, () -> inputStream.read(destination, 0, 20));
+  }
+
   @Test
   public void chunkExtensions() throws Exception {
     // Test extensions
@@ -135,6 +154,36 @@ public class ChunkedInputStreamTest {
   }
 
   @Test
+  public void crossChunkReadDoesNotOverflowDestination() throws IOException {
+    // Two chunks of 3 and 5 bytes. A 5-byte read takes all of the first chunk and 2 bytes of the second.
+    var inputStream = newStream("3\r\nABC\r\n5\r\nDEFGH\r\n0\r\n\r\n");
+    var destination = new byte[5];
+
+    assertEquals(inputStream.read(destination, 0, 5), 5);
+    assertEquals(new String(destination, StandardCharsets.UTF_8), "ABCDE");
+  }
+
+  @Test
+  public void destinationSmallerThanChunk() throws IOException {
+    // One 20-byte chunk read through a 10-byte destination.
+    var inputStream = newStream("14\r\nABCDEFGHIJKLMNOPQRST\r\n0\r\n\r\n");
+    var destination = new byte[10];
+
+    // First half of the chunk
+    assertEquals(inputStream.read(destination, 0, 10), 10);
+    assertEquals(new String(destination, StandardCharsets.UTF_8), "ABCDEFGHIJ");
+
+    // Second half in two reads. The second read starts at an offset that is equal to its length, which used to report a
+    // false end of stream.
+    assertEquals(inputStream.read(destination, 0, 5), 5);
+    assertEquals(inputStream.read(destination, 5, 5), 5);
+    assertEquals(new String(destination, StandardCharsets.UTF_8), "KLMNOPQRST");
+
+    // The body is exhausted
+    assertEquals(inputStream.read(destination, 0, 10), -1);
+  }
+
+  @Test
   public void multipleChunks() throws Exception {
     withBody("""
         A\r
@@ -149,6 +198,21 @@ public class ChunkedInputStreamTest {
     ).assertResult("123456789012345678901234567890123456789012345678901234567890")
      .assertLeftOverBytes(0)
      .assertNextRead(ChunkedInputStream::read, -1);
+  }
+
+  @Test
+  public void nonZeroOffset() throws IOException {
+    // Two chunks of 10 and 5 bytes. The offset only moves where the bytes land in the destination; it must not reduce how
+    // many bytes are read.
+    var inputStream = newStream("a\r\nABCDEFGHIJ\r\n5\r\nKLMNO\r\n0\r\n\r\n");
+    var destination = new byte[25];
+
+    int read = inputStream.read(destination, 10, 15);
+    assertEquals(read, 15);
+    assertEquals(new String(destination, 10, read, StandardCharsets.UTF_8), "ABCDEFGHIJKLMNO");
+
+    // Nothing was written before the offset
+    assertEquals(Arrays.copyOfRange(destination, 0, 10), new byte[10]);
   }
 
   @Test
@@ -254,6 +318,24 @@ public class ChunkedInputStreamTest {
     } catch (IOException e) {
       fail("Expected ParseException, not IOException: " + e.getMessage());
     }
+  }
+
+  @Test
+  public void zeroLength() throws IOException {
+    // The InputStream contract: a zero length reads nothing and returns 0, even when the stream has no data.
+    assertEquals(newStream("").read(new byte[0], 0, 0), 0);
+
+    // The same holds part way through a body, and the next read still returns the data.
+    var inputStream = newStream("3\r\nABC\r\n0\r\n\r\n");
+    var destination = new byte[3];
+    assertEquals(inputStream.read(destination, 0, 0), 0);
+    assertEquals(inputStream.read(destination, 0, 3), 3);
+    assertEquals(new String(destination, StandardCharsets.UTF_8), "ABC");
+  }
+
+  private ChunkedInputStream newStream(String body) {
+    var pushback = new PushbackInputStream(new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8)), null);
+    return new ChunkedInputStream(pushback, 2048, 1024 * 1024);
   }
 
   private Builder withBody(String body) {

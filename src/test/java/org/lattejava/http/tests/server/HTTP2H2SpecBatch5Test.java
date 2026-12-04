@@ -42,7 +42,7 @@ public class HTTP2H2SpecBatch5Test extends BaseHTTP2RawTest {
    */
   @Test
   public void data_after_early_response_on_open_request_is_ignored() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> {
       res.setStatus(200);
       try (var os = res.getOutputStream()) {
@@ -81,7 +81,7 @@ public class HTTP2H2SpecBatch5Test extends BaseHTTP2RawTest {
    */
   @Test
   public void data_on_completed_stream_triggers_stream_closed() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> {
       res.setStatus(200);
       try (var os = res.getOutputStream()) {
@@ -117,7 +117,7 @@ public class HTTP2H2SpecBatch5Test extends BaseHTTP2RawTest {
    */
   @Test
   public void headers_with_self_dependency_triggers_protocol_error() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -143,7 +143,7 @@ public class HTTP2H2SpecBatch5Test extends BaseHTTP2RawTest {
    */
   @Test
   public void hpack_size_update_after_header_field_triggers_compression_error() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -170,7 +170,7 @@ public class HTTP2H2SpecBatch5Test extends BaseHTTP2RawTest {
    */
   @Test
   public void invalid_preface_on_h2c_listener_closes_cleanly_and_silently() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = new Socket("127.0.0.1", server.getActualPort())) {
@@ -191,7 +191,7 @@ public class HTTP2H2SpecBatch5Test extends BaseHTTP2RawTest {
    */
   @Test
   public void malformed_request_on_h1_listener_gets_400_then_clean_close() throws Exception {
-    var listener = new HTTPListenerConfiguration(0);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = new Socket("127.0.0.1", server.getActualPort())) {
@@ -211,7 +211,7 @@ public class HTTP2H2SpecBatch5Test extends BaseHTTP2RawTest {
    */
   @Test
   public void priority_with_self_dependency_triggers_protocol_error() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
@@ -237,7 +237,7 @@ public class HTTP2H2SpecBatch5Test extends BaseHTTP2RawTest {
    */
   @Test
   public void second_headers_without_end_stream_triggers_protocol_error() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> {
       try {
         Thread.sleep(200);

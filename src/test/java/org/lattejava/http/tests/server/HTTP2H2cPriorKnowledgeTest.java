@@ -31,7 +31,7 @@ public class HTTP2H2cPriorKnowledgeTest extends BaseTest {
       res.getOutputStream().close();
     };
 
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     try (var server = makeServer("http", handler, listener).start();
          var sock = new Socket("127.0.0.1", server.getActualPort())) {
       var out = new java.io.PrintWriter(sock.getOutputStream(), false, StandardCharsets.US_ASCII);
@@ -60,7 +60,7 @@ public class HTTP2H2cPriorKnowledgeTest extends BaseTest {
       res.getOutputStream().close();
     };
 
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     try (var server = makeServer("http", handler, listener).start();
          var sock = new Socket("127.0.0.1", server.getActualPort())) {
       var out = sock.getOutputStream();

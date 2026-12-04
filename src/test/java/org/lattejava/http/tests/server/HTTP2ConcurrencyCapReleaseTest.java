@@ -34,7 +34,7 @@ public class HTTP2ConcurrencyCapReleaseTest extends BaseHTTP2RawTest {
    */
   @Test(timeOut = 15_000)
   public void completed_response_releases_concurrency_slot_before_handler_returns() throws Exception {
-    var listener = new HTTPListenerConfiguration(0).withSniffProtocolVersion(true);
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     CountDownLatch release = new CountDownLatch(1);
     HTTPHandler handler = (req, res) -> {
       res.setStatus(200);

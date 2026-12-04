@@ -76,7 +76,7 @@ public class HTTPServerConfigurationValidationTest {
   public void start_skips_validation_when_file_uploads_rejected() throws Exception {
     HTTPServer server = new HTTPServer()
         .withHandler((req, res) -> {})
-        .withListener(new HTTPListenerConfiguration(0))
+        .withListener(new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0))
         .withMaxRequestBodySize(Map.of("*", 1L * 1024 * 1024))
         .withMultipartConfiguration(new MultipartConfiguration()
             .withFileUploadPolicy(MultipartFileUploadPolicy.Reject)
@@ -91,7 +91,7 @@ public class HTTPServerConfigurationValidationTest {
   public void start_skips_validation_when_maxFileSize_is_unlimited() throws Exception {
     HTTPServer server = new HTTPServer()
         .withHandler((req, res) -> {})
-        .withListener(new HTTPListenerConfiguration(0))
+        .withListener(new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0))
         .withMaxRequestBodySize(Map.of("*", -1L))
         .withMultipartConfiguration(new MultipartConfiguration()
             .withFileUploadPolicy(MultipartFileUploadPolicy.Allow)
@@ -106,7 +106,7 @@ public class HTTPServerConfigurationValidationTest {
   public void start_succeeds_when_maxFileSize_within_effective_maxRequestBodySize() throws Exception {
     HTTPServer server = new HTTPServer()
         .withHandler((req, res) -> {})
-        .withListener(new HTTPListenerConfiguration(0))
+        .withListener(new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0))
         .withMaxRequestBodySize(Map.of("multipart/form-data", 10L * 1024 * 1024))
         .withMultipartConfiguration(new MultipartConfiguration()
             .withFileUploadPolicy(MultipartFileUploadPolicy.Allow)
@@ -121,7 +121,7 @@ public class HTTPServerConfigurationValidationTest {
   public void start_throws_when_maxFileSize_exceeds_effective_maxRequestBodySize() {
     HTTPServer server = new HTTPServer()
         .withHandler((req, res) -> {})
-        .withListener(new HTTPListenerConfiguration(0))
+        .withListener(new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0))
         .withMaxRequestBodySize(Map.of("multipart/form-data", 1L * 1024 * 1024))
         .withMultipartConfiguration(new MultipartConfiguration()
             .withFileUploadPolicy(MultipartFileUploadPolicy.Allow)
@@ -137,7 +137,7 @@ public class HTTPServerConfigurationValidationTest {
   public void start_uses_wildcard_when_no_exact_multipart_match() {
     HTTPServer server = new HTTPServer()
         .withHandler((req, res) -> {})
-        .withListener(new HTTPListenerConfiguration(0))
+        .withListener(new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0))
         .withMaxRequestBodySize(Map.of("*", 1L * 1024 * 1024))
         .withMultipartConfiguration(new MultipartConfiguration()
             .withFileUploadPolicy(MultipartFileUploadPolicy.Allow)
@@ -154,7 +154,7 @@ public class HTTPServerConfigurationValidationTest {
     // even though maxFileSize would exceed the wildcard cap.
     HTTPServer server = new HTTPServer()
         .withHandler((req, res) -> {})
-        .withListener(new HTTPListenerConfiguration(0))
+        .withListener(new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0))
         .withMaxRequestBodySize(Map.of("multipart/form-data", -1L, "*", 1L * 1024 * 1024))
         .withMultipartConfiguration(new MultipartConfiguration()
             .withFileUploadPolicy(MultipartFileUploadPolicy.Allow)
