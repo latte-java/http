@@ -55,37 +55,27 @@ public class HTTPContext {
   }
 
   /**
-   * Attempts to retrieve a file or classpath resource at the given path. If the path is invalid, this will return null.
-   * If the classpath is borked or the path somehow cannot be converted to a URL, then this throws an exception.
+   * Attempts to retrieve a file at the given path. If the path is invalid or the file doesn't exist, this will return
+   * null. If the path somehow cannot be converted to a URL, then this throws an exception.
+   * <p>
+   * This method only loads files from the baseDir. It does not load resources from the classpath.
    * <p>
    * This method protects against path traversal attacks by normalizing the resolved path and ensuring it stays within
    * the baseDir. Attempts to escape the baseDir using sequences like {@code ../} will cause this method to return
    * null.
    *
    * @param path The path.
-   * @return The URL to the resource or null.
-   * @throws IllegalStateException If the classpath is borked or the file system is jacked.
+   * @return The URL to the file or null.
+   * @throws IllegalStateException If the file system is jacked.
    */
   public URL getResource(String path) throws IllegalStateException {
-    // Protect against absolute paths that break out of the context of the web app
-    String filePath = path;
-    if (path.startsWith("/")) {
-      filePath = path.substring(1);
-    }
-
     try {
-      Path resolved = baseDir.resolve(filePath).normalize();
-
-      // Security: Verify the resolved path stays within baseDir to prevent path traversal attacks
-      if (!resolved.startsWith(baseDir.normalize())) {
+      Path resolved = resolve(path);
+      if (resolved == null || !Files.exists(resolved)) {
         return null;
       }
 
-      if (Files.exists(resolved)) {
-        return resolved.toUri().toURL();
-      }
-
-      return HTTPContext.class.getResource(path);
+      return resolved.toUri().toURL();
     } catch (MalformedURLException e) {
       // This is quite likely impossible but we don't really care since the resource was not obtainable. Therefore, we are
       // just rethrow an exception
@@ -119,8 +109,10 @@ public class HTTPContext {
 
     Path resolved = baseDir.resolve(appPath).normalize();
 
-    // Security: Verify the resolved path stays within baseDir to prevent path traversal attacks
-    if (!resolved.startsWith(baseDir.normalize())) {
+    // Security: Verify the resolved path stays within baseDir to prevent path traversal attacks. Both paths are made
+    // absolute first because a relative baseDir such as ".." keeps its ".." parts after normalizing, and that would let
+    // "../../etc/passwd" pass the check.
+    if (!resolved.toAbsolutePath().normalize().startsWith(baseDir.toAbsolutePath().normalize())) {
       return null;
     }
 

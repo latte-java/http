@@ -92,6 +92,17 @@ public class HTTPContextTest {
   }
 
   /**
+   * Test that classpath resources are never returned. Only files in the baseDir are served.
+   */
+  @Test
+  public void testClasspathResourcesNotReturned() {
+    assertNull(context.getResource("/org/lattejava/http/server/HTTPContext.class"));
+    assertNull(context.getResource("HTTPContext.class"));
+    assertNull(context.getResource("/module-info.class"));
+    assertNull(context.getResource("/java/lang/Object.class"));
+  }
+
+  /**
    * Test that legitimate file paths work correctly.
    */
   @Test
@@ -167,6 +178,30 @@ public class HTTPContextTest {
     // Many parent directory references
     URL result5 = context.getResource("../../../../../../../../../etc/passwd");
     assertNull(result5, "Should block ../../../../../../../../../etc/passwd");
+  }
+
+  /**
+   * Test that a relative baseDir is handled the same as an absolute one. A baseDir made only of ".." parts keeps those
+   * parts after normalizing, so the check must compare absolute paths.
+   */
+  @Test
+  public void testRelativeBaseDirTraversalBlocked() {
+    for (String baseDir : new String[]{"", ".", "..", "../.."}) {
+      HTTPContext relative = new HTTPContext(Path.of(baseDir));
+      assertNotNull(relative.resolve("index.html"), "Should allow index.html with baseDir [" + baseDir + "]");
+      assertNull(relative.resolve("../secret.txt"), "Should block ../secret.txt with baseDir [" + baseDir + "]");
+      assertNull(relative.resolve("../../../../../../../../../../../../etc/passwd"), "Should block ../ chains with baseDir [" + baseDir + "]");
+      assertNull(relative.getResource("../../../../../../../../../../../../etc/passwd"), "Should block ../ chains with baseDir [" + baseDir + "]");
+    }
+
+    // A relative path to the temp directory that starts with ".." parts
+    Path relativeTempDir = Path.of("").toAbsolutePath().relativize(tempDir.toAbsolutePath());
+    HTTPContext relative = new HTTPContext(relativeTempDir);
+    assertNotNull(relative.getResource("index.html"));
+    assertNotNull(relative.getResource("subdir/../index.html"));
+    assertNull(relative.getResource("../secret.txt"));
+    assertNull(relative.resolve("../secret.txt"));
+    assertNull(relative.resolve("css/../../secret.txt"));
   }
 
   /**
