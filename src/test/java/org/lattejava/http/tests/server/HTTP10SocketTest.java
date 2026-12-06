@@ -147,21 +147,8 @@ public class HTTP10SocketTest extends BaseSocketTest {
 
   @Test(invocationCount = 100)
   public void test_HTTP_10_OK() throws Exception {
-    // Minor version less than the highest supported: HTTP/1.0
-    // - While this is an HTTP 1.1 server, RFC 7230 indicates that a message with a higher minor version that is supported
-    //   should be accepted and treated as the highest minor version. See section 2.6.
-    //
-    // Section 2.6
-    //
-    //          When an HTTP message is received with a major version number that the
-    //          recipient implements, but a higher minor version number than what the
-    //          recipient implements, the recipient SHOULD process the message as if
-    //          it were in the highest minor version within that major version to
-    //          which the recipient is conformant.  A recipient can assume that a
-    //          message with a higher minor version, when sent to a recipient that
-    //          has not yet indicated support for that higher version, is
-    //          sufficiently backwards-compatible to be safely processed by any
-    //          implementation of the same major version
+    // Use case: An HTTP/1.0 request is accepted and answered. Only HTTP/1.0 and HTTP/1.1 are accepted; other minor
+    // versions are rejected with 505 by design, even though RFC 9110 section 2.5 lets a server treat them as 1.1.
     withRequest("""
         GET / HTTP/1.0\r
         Host: cyberdyne-systems.com\r
