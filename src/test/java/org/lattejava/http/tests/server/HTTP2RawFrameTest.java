@@ -8,6 +8,8 @@ import module java.base;
 import module org.lattejava.http;
 import module org.testng;
 
+import java.time.Duration;
+
 import org.lattejava.http.server.internal.h2.*;
 
 import static org.testng.Assert.*;
@@ -1629,35 +1631,527 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
   /**
    * RFC 9113 §6.9 — WINDOW_UPDATE with increment 0 on a stream must trigger RST_STREAM(PROTOCOL_ERROR).
    */
-  @Test
+  @Test(invocationCount = 5)
   public void window_update_zero_increment_on_stream_triggers_rst_stream() throws Exception {
+    // Use case: A zero-increment WINDOW_UPDATE on an open stream resets only that stream with a protocol error.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    // The handler blocks reading a body that never ends, so the stream stays open for the whole test.
     HTTPHandler handler = (req, res) -> {
-      // Slow handler to keep the stream open long enough for the client's WINDOW_UPDATE.
-      try {
-        Thread.sleep(200);
-      } catch (InterruptedException ignore) {
-        Thread.currentThread().interrupt();
-      }
+      req.getInputStream().readAllBytes();
       res.setStatus(200);
     };
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
         var out = sock.getOutputStream();
-        // Open stream 1 — no END_STREAM so stream stays open.
-        writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 | 0x1 /* END_HEADERS|END_STREAM */, 1);
+        // Open stream 1 without END_STREAM so it stays open.
+        writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 /* END_HEADERS */, 1);
         out.write(MINIMAL_HPACK_GET);
-        // WINDOW_UPDATE on stream 1 with increment 0 — RFC 9113 §6.9 requires RST_STREAM(PROTOCOL_ERROR).
+        // WINDOW_UPDATE on stream 1 with a zero increment.
         writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 1);
-        out.write(new byte[]{0, 0, 0, 0}); // increment = 0
+        out.write(new byte[]{0, 0, 0, 0});
         out.flush();
 
-        // Expect RST_STREAM(PROTOCOL_ERROR=0x1) on stream 1.
         sock.setSoTimeout(5000);
         int errorCode = readUntilRstStream(sock.getInputStream());
         assertEquals(errorCode, 0x1, "Expected RST_STREAM(PROTOCOL_ERROR=0x1) for WINDOW_UPDATE increment=0 on stream 1; got: " + errorCode);
+
+        // The error is stream-scoped: the connection is still served.
+        assertPingAcked(sock);
       }
     }
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────────────────────────
+  // Frame-reader size and stream-id validations
+  // ─────────────────────────────────────────────────────────────────────────────────────────────
+
+  @Test
+  public void frame_at_max_frame_size_is_accepted() throws Exception {
+    // Use case: A DATA frame exactly as long as the advertised MAX_FRAME_SIZE is read and delivered to the handler.
+    AtomicInteger received = new AtomicInteger(-1);
+    HTTPHandler handler = (req, res) -> {
+      received.set(req.getInputStream().readAllBytes().length);
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 /* END_HEADERS */, 1);
+      out.write(MINIMAL_HPACK_GET);
+      writeFrameHeader(out, 16_384, 0x0 /* DATA */, 0x1 /* END_STREAM */, 1);
+      out.write(new byte[16_384]);
+      out.flush();
+
+      sock.setSoTimeout(5000);
+      assertEquals(readUntilResponseHeaders(sock.getInputStream()), 1, "Expected a response on stream 1");
+      assertEquals(received.get(), 16_384);
+    }
+  }
+
+  @Test
+  public void frame_over_max_frame_size_triggers_frame_size_error() throws Exception {
+    // Use case: A frame one byte longer than the advertised MAX_FRAME_SIZE is a connection FRAME_SIZE_ERROR.
+    int code = goawayCodeAfter(out -> {
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 /* END_HEADERS */, 1);
+      out.write(MINIMAL_HPACK_GET);
+      writeFrameHeader(out, 16_385, 0x0 /* DATA */, 0x1 /* END_STREAM */, 1);
+      out.write(new byte[16_385]);
+    });
+    assertEquals(code, 0x6, "Expected GOAWAY(FRAME_SIZE_ERROR=0x6); got: " + code);
+  }
+
+  @Test
+  public void frame_over_configured_max_frame_size_triggers_frame_size_error() throws Exception {
+    // Use case: The frame-size limit follows the configured MAX_FRAME_SIZE: at the limit is accepted, one byte over is
+    // a connection FRAME_SIZE_ERROR.
+    HTTPHandler handler = (req, res) -> res.setStatus(200);
+    try (var server = makeServer("http", handler, sniffListener()).withHTTP2(h2 -> h2.withMaxFrameSize(32_768)).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      sock.setSoTimeout(5000);
+      // An unknown frame type at exactly the limit is read and ignored.
+      writeFrameHeader(out, 32_768, 0xFA /* unknown */, 0, 0);
+      out.write(new byte[32_768]);
+      out.flush();
+      assertPingAcked(sock);
+
+      // One byte over the limit.
+      writeFrameHeader(out, 32_769, 0xFA /* unknown */, 0, 0);
+      out.write(new byte[32_769]);
+      out.flush();
+      int[] goaway = readGoaway(sock.getInputStream());
+      assertEquals(goaway[1], 0x6, "Expected GOAWAY(FRAME_SIZE_ERROR=0x6); got: " + goaway[1]);
+    }
+  }
+
+  @Test
+  public void headers_with_priority_flag_and_five_priority_bytes_is_accepted() throws Exception {
+    // Use case: A HEADERS frame with the PRIORITY flag and the full priority prefix is parsed and served.
+    HTTPHandler handler = (req, res) -> res.setStatus(200);
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      byte[] priority = {0, 0, 0, 0, 15}; // no dependency, weight 16
+      writeFrameHeader(out, priority.length + MINIMAL_HPACK_GET.length, 0x1, 0x4 | 0x1 | 0x20 /* END_HEADERS|END_STREAM|PRIORITY */, 1);
+      out.write(priority);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+
+      sock.setSoTimeout(5000);
+      assertEquals(readUntilResponseHeaders(sock.getInputStream()), 1, "Expected a response on stream 1");
+    }
+  }
+
+  @Test
+  public void headers_with_priority_flag_and_short_payload_triggers_frame_size_error() throws Exception {
+    // Use case: A HEADERS frame with the PRIORITY flag but fewer bytes than the priority prefix is a connection
+    // FRAME_SIZE_ERROR.
+    int code = goawayCodeAfter(out -> {
+      writeFrameHeader(out, 4, 0x1, 0x4 | 0x1 | 0x20 /* END_HEADERS|END_STREAM|PRIORITY */, 1);
+      out.write(new byte[]{0, 0, 0, 0});
+    });
+    assertEquals(code, 0x6, "Expected GOAWAY(FRAME_SIZE_ERROR=0x6); got: " + code);
+  }
+
+  @Test
+  public void headers_with_pad_length_consuming_whole_payload_is_parsed() throws Exception {
+    // Use case: The largest legal HEADERS pad length (leaving an empty header block) parses, so the empty request is
+    // rejected as a stream error rather than a connection error.
+    HTTPHandler handler = (req, res) -> res.setStatus(200);
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      // Pad length byte plus four pad bytes, no header block.
+      writeFrameHeader(out, 5, 0x1, 0x4 | 0x1 | 0x8 /* END_HEADERS|END_STREAM|PADDED */, 1);
+      out.write(new byte[]{4, 0, 0, 0, 0});
+      out.flush();
+
+      sock.setSoTimeout(5000);
+      int code = readUntilRstStream(sock.getInputStream());
+      assertEquals(code, 0x1, "Expected RST_STREAM(PROTOCOL_ERROR=0x1) for an empty header block; got: " + code);
+      assertPingAcked(sock);
+    }
+  }
+
+  @Test
+  public void headers_with_pad_length_exceeding_payload_triggers_protocol_error() throws Exception {
+    // Use case: A HEADERS pad length larger than the remaining payload is a connection PROTOCOL_ERROR.
+    int code = goawayCodeAfter(out -> {
+      writeFrameHeader(out, 5, 0x1, 0x4 | 0x1 | 0x8 /* END_HEADERS|END_STREAM|PADDED */, 1);
+      out.write(new byte[]{5, 0, 0, 0, 0});
+    });
+    assertEquals(code, 0x1, "Expected GOAWAY(PROTOCOL_ERROR=0x1); got: " + code);
+  }
+
+  @DataProvider
+  public Object[][] wrongPingLengths() {
+    return new Object[][]{{7}, {9}};
+  }
+
+  @Test(dataProvider = "wrongPingLengths")
+  public void ping_with_wrong_length_triggers_frame_size_error(int length) throws Exception {
+    // Use case: A PING whose payload is not exactly eight bytes is a connection FRAME_SIZE_ERROR.
+    int code = goawayCodeAfter(out -> {
+      writeFrameHeader(out, length, 0x6 /* PING */, 0, 0);
+      out.write(new byte[length]);
+    });
+    assertEquals(code, 0x6, "Expected GOAWAY(FRAME_SIZE_ERROR=0x6); got: " + code);
+  }
+
+  @DataProvider
+  public Object[][] settingsLengthsNotMultipleOfSix() {
+    return new Object[][]{{5}, {7}};
+  }
+
+  @Test(dataProvider = "settingsLengthsNotMultipleOfSix")
+  public void settings_with_length_not_multiple_of_six_triggers_frame_size_error(int length) throws Exception {
+    // Use case: A mid-connection SETTINGS whose length is not a whole number of entries is a connection
+    // FRAME_SIZE_ERROR.
+    int code = goawayCodeAfter(out -> {
+      writeFrameHeader(out, length, 0x4 /* SETTINGS */, 0, 0);
+      out.write(new byte[length]);
+    });
+    assertEquals(code, 0x6, "Expected GOAWAY(FRAME_SIZE_ERROR=0x6); got: " + code);
+  }
+
+  @Test
+  public void settings_ack_with_payload_triggers_frame_size_error() throws Exception {
+    // Use case: A SETTINGS ACK that carries a payload is a connection FRAME_SIZE_ERROR.
+    int code = goawayCodeAfter(out -> {
+      writeFrameHeader(out, 6, 0x4 /* SETTINGS */, 0x1 /* ACK */, 0);
+      out.write(new byte[]{0, 0x3, 0, 0, 0, 0x64});
+    });
+    assertEquals(code, 0x6, "Expected GOAWAY(FRAME_SIZE_ERROR=0x6); got: " + code);
+  }
+
+  @DataProvider
+  public Object[][] wrongWindowUpdateLengths() {
+    return new Object[][]{{3}, {5}};
+  }
+
+  @Test(dataProvider = "wrongWindowUpdateLengths")
+  public void window_update_with_wrong_length_triggers_frame_size_error(int length) throws Exception {
+    // Use case: A WINDOW_UPDATE whose payload is not exactly four bytes is a connection FRAME_SIZE_ERROR.
+    int code = goawayCodeAfter(out -> {
+      writeFrameHeader(out, length, 0x8 /* WINDOW_UPDATE */, 0, 0);
+      byte[] payload = new byte[length];
+      payload[length - 1] = 1;
+      out.write(payload);
+    });
+    assertEquals(code, 0x6, "Expected GOAWAY(FRAME_SIZE_ERROR=0x6); got: " + code);
+  }
+
+  @Test
+  public void goaway_shorter_than_eight_bytes_triggers_frame_size_error() throws Exception {
+    // Use case: A GOAWAY too short to hold its last-stream-id and error code is a connection FRAME_SIZE_ERROR.
+    int code = goawayCodeAfter(out -> {
+      writeFrameHeader(out, 7, 0x7 /* GOAWAY */, 0, 0);
+      out.write(new byte[7]);
+    });
+    assertEquals(code, 0x6, "Expected GOAWAY(FRAME_SIZE_ERROR=0x6); got: " + code);
+  }
+
+  @Test
+  public void priority_on_stream_zero_triggers_protocol_error() throws Exception {
+    // Use case: A PRIORITY frame on the connection stream is a connection PROTOCOL_ERROR.
+    int code = goawayCodeAfter(out -> {
+      writeFrameHeader(out, 5, 0x2 /* PRIORITY */, 0, 0);
+      out.write(new byte[]{0, 0, 0, 0, 15});
+    });
+    assertEquals(code, 0x1, "Expected GOAWAY(PROTOCOL_ERROR=0x1); got: " + code);
+  }
+
+  @Test
+  public void rst_stream_on_stream_zero_triggers_protocol_error() throws Exception {
+    // Use case: An RST_STREAM on the connection stream is a connection PROTOCOL_ERROR.
+    int code = goawayCodeAfter(out -> {
+      writeFrameHeader(out, 4, 0x3 /* RST_STREAM */, 0, 0);
+      out.write(new byte[]{0, 0, 0, 0x8});
+    });
+    assertEquals(code, 0x1, "Expected GOAWAY(PROTOCOL_ERROR=0x1); got: " + code);
+  }
+
+  @Test
+  public void continuation_on_stream_zero_triggers_protocol_error() throws Exception {
+    // Use case: A CONTINUATION on the connection stream inside an open header block is a connection PROTOCOL_ERROR.
+    int code = goawayCodeAfter(out -> {
+      // Open a header block on stream 1 without END_HEADERS.
+      writeFrameHeader(out, 3, 0x1 /* HEADERS */, 0x1 /* END_STREAM */, 1);
+      out.write(MINIMAL_HPACK_GET, 0, 3);
+      // Continue it on stream 0.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length - 3, 0x9 /* CONTINUATION */, 0x4 /* END_HEADERS */, 0);
+      out.write(MINIMAL_HPACK_GET, 3, MINIMAL_HPACK_GET.length - 3);
+    });
+    assertEquals(code, 0x1, "Expected GOAWAY(PROTOCOL_ERROR=0x1); got: " + code);
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────────────────────────
+  // WINDOW_UPDATE overflow
+  // ─────────────────────────────────────────────────────────────────────────────────────────────
+
+  @Test
+  public void connection_window_update_overflow_triggers_flow_control_error() throws Exception {
+    // Use case: Raising the connection send window to the maximum is accepted; one more octet is a connection
+    // FLOW_CONTROL_ERROR.
+    HTTPHandler handler = (req, res) -> res.setStatus(200);
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      sock.setSoTimeout(5000);
+      // Raise the window from its initial size to exactly the maximum.
+      writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 0);
+      out.write(increment(Integer.MAX_VALUE - 65_535));
+      out.flush();
+      assertPingAcked(sock);
+
+      // One more octet overflows.
+      writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 0);
+      out.write(increment(1));
+      out.flush();
+      int[] goaway = readGoaway(sock.getInputStream());
+      assertEquals(goaway[1], 0x3, "Expected GOAWAY(FLOW_CONTROL_ERROR=0x3); got: " + goaway[1]);
+    }
+  }
+
+  @Test
+  public void stream_window_update_overflow_triggers_rst_stream_flow_control_error() throws Exception {
+    // Use case: Raising a stream's send window to the maximum is accepted; one more octet resets that stream with
+    // FLOW_CONTROL_ERROR while the connection stays up.
+    HTTPHandler handler = (req, res) -> {
+      req.getInputStream().readAllBytes();
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      sock.setSoTimeout(5000);
+      // Open stream 1 without END_STREAM; the handler keeps it open waiting for a body.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 /* END_HEADERS */, 1);
+      out.write(MINIMAL_HPACK_GET);
+      // Raise the stream window from its initial size to exactly the maximum.
+      writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 1);
+      out.write(increment(Integer.MAX_VALUE - 65_535));
+      out.flush();
+      assertPingAcked(sock);
+
+      // One more octet overflows the stream window.
+      writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 1);
+      out.write(increment(1));
+      out.flush();
+      int code = readUntilRstStream(sock.getInputStream());
+      assertEquals(code, 0x3, "Expected RST_STREAM(FLOW_CONTROL_ERROR=0x3); got: " + code);
+      assertPingAcked(sock);
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────────────────────────
+  // Behavioral branches
+  // ─────────────────────────────────────────────────────────────────────────────────────────────
+
+  @Test
+  public void new_stream_while_draining_after_client_goaway_is_refused() throws Exception {
+    // Use case: After the client sends GOAWAY, a new stream is refused with REFUSED_STREAM while the in-flight stream
+    // still completes.
+    CountDownLatch release = new CountDownLatch(1);
+    HTTPHandler handler = (req, res) -> {
+      try {
+        release.await(10, TimeUnit.SECONDS);
+      } catch (InterruptedException ignore) {
+      }
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+      sock.setSoTimeout(5000);
+      // Stream 1 is in flight; its handler waits on the latch.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 | 0x1 /* END_HEADERS|END_STREAM */, 1);
+      out.write(MINIMAL_HPACK_GET);
+      // Client GOAWAY puts the server into draining mode.
+      writeFrameHeader(out, 8, 0x7 /* GOAWAY */, 0, 0);
+      out.write(new byte[]{0, 0, 0, 1, 0, 0, 0, 0});
+      // A new stream after the GOAWAY.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 | 0x1 /* END_HEADERS|END_STREAM */, 3);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+
+      byte[] rst = awaitFrame(in, 0x3 /* RST_STREAM */, 0);
+      int code = ((rst[0] & 0xFF) << 24) | ((rst[1] & 0xFF) << 16) | ((rst[2] & 0xFF) << 8) | (rst[3] & 0xFF);
+      assertEquals(code, 0x7, "Expected RST_STREAM(REFUSED_STREAM=0x7); got: " + code);
+
+      // The in-flight stream still completes.
+      release.countDown();
+      assertEquals(readUntilResponseHeaders(in), 1, "Expected the in-flight stream 1 to complete");
+    }
+  }
+
+  @Test
+  public void goaway_reports_highest_processed_stream_id() throws Exception {
+    // Use case: A connection-error GOAWAY carries the highest client stream id the server has seen.
+    HTTPHandler handler = (req, res) -> res.setStatus(200);
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+      sock.setSoTimeout(5000);
+      // Two requests with a gap in the stream ids.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 | 0x1 /* END_HEADERS|END_STREAM */, 1);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 1);
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 | 0x1 /* END_HEADERS|END_STREAM */, 7);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 7);
+
+      // Trigger a connection error.
+      writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 0);
+      out.write(increment(0));
+      out.flush();
+      int[] goaway = readGoaway(in);
+      assertEquals(goaway[1], 0x1, "Expected GOAWAY(PROTOCOL_ERROR=0x1); got: " + goaway[1]);
+      assertEquals(goaway[0], 7, "Expected the GOAWAY last-stream-id to be the highest stream seen");
+    }
+  }
+
+  @Test
+  public void trailers_with_pseudo_header_trigger_rst_stream_protocol_error() throws Exception {
+    // Use case: Request trailers containing a pseudo-header reset the stream with PROTOCOL_ERROR and the connection
+    // stays up.
+    HTTPHandler handler = (req, res) -> {
+      req.getInputStream().readAllBytes();
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      // Open stream 1 with a body pending.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 /* END_HEADERS */, 1);
+      out.write(MINIMAL_HPACK_GET);
+      // Trailers that carry a pseudo-header.
+      writeFrameHeader(out, 1, 0x1, 0x4 | 0x1 /* END_HEADERS|END_STREAM */, 1);
+      out.write(new byte[]{(byte) 0x84}); // :path: /
+      out.flush();
+
+      sock.setSoTimeout(5000);
+      int code = readUntilRstStream(sock.getInputStream());
+      assertEquals(code, 0x1, "Expected RST_STREAM(PROTOCOL_ERROR=0x1); got: " + code);
+      assertPingAcked(sock);
+    }
+  }
+
+  @Test
+  public void trailers_with_self_dependency_trigger_rst_stream_protocol_error() throws Exception {
+    // Use case: Request trailers whose priority names their own stream as the dependency reset the stream with
+    // PROTOCOL_ERROR.
+    AtomicReference<String> trailer = new AtomicReference<>();
+    HTTPHandler handler = (req, res) -> {
+      req.getInputStream().readAllBytes();
+      trailer.set(req.getTrailer("x-trailer"));
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      // Open stream 1 with a body pending.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 /* END_HEADERS */, 1);
+      out.write(MINIMAL_HPACK_GET);
+      // Valid trailer fields behind a priority prefix that depends on stream 1.
+      byte[] priority = {0, 0, 0, 1, 15};
+      byte[] trailers = {0x00, 0x09, 'x', '-', 't', 'r', 'a', 'i', 'l', 'e', 'r', 0x03, 'e', 'n', 'd'};
+      writeFrameHeader(out, priority.length + trailers.length, 0x1, 0x4 | 0x1 | 0x20 /* END_HEADERS|END_STREAM|PRIORITY */, 1);
+      out.write(priority);
+      out.write(trailers);
+      out.flush();
+
+      sock.setSoTimeout(5000);
+      int code = readUntilRstStream(sock.getInputStream());
+      assertEquals(code, 0x1, "Expected RST_STREAM(PROTOCOL_ERROR=0x1); got: " + code);
+      assertNull(trailer.get(), "Rejected trailers must not reach the handler");
+    }
+  }
+
+  @Test
+  public void handler_not_reading_body_is_cancelled_after_handler_read_timeout() throws Exception {
+    // Use case: When a handler stops consuming its request body, the stream is cancelled with RST_STREAM(CANCEL) after
+    // the handler read timeout and the connection keeps serving.
+    CountDownLatch release = new CountDownLatch(1);
+    HTTPHandler handler = (req, res) -> {
+      try {
+        release.await(10, TimeUnit.SECONDS);
+      } catch (InterruptedException ignore) {
+      }
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener())
+        .withHTTP2(h2 -> h2.withHandlerReadTimeout(Duration.ofMillis(200))).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      // Open stream 1 with a body pending; the handler never reads it.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 /* END_HEADERS */, 1);
+      out.write(MINIMAL_HPACK_GET);
+      // More one-byte DATA frames than the per-stream body pipe holds.
+      for (int i = 0; i < 20; i++) {
+        writeFrameHeader(out, 1, 0x0 /* DATA */, 0, 1);
+        out.write('x');
+      }
+      out.flush();
+
+      sock.setSoTimeout(5000);
+      int code = readUntilRstStream(sock.getInputStream());
+      assertEquals(code, 0x8, "Expected RST_STREAM(CANCEL=0x8); got: " + code);
+      assertPingAcked(sock);
+      release.countDown();
+    }
+  }
+
+  @Test
+  public void settings_ack_as_first_client_frame_triggers_protocol_error() throws Exception {
+    // Use case: A client whose first frame after the preface is a SETTINGS ACK instead of its SETTINGS gets a
+    // connection PROTOCOL_ERROR.
+    HTTPHandler handler = (req, res) -> res.setStatus(200);
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = new Socket("127.0.0.1", server.getActualPort())) {
+      var out = sock.getOutputStream();
+      out.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+      writeFrameHeader(out, 0, 0x4 /* SETTINGS */, 0x1 /* ACK */, 0);
+      out.flush();
+
+      sock.setSoTimeout(5000);
+      int[] goaway = readGoaway(sock.getInputStream());
+      assertEquals(goaway[1], 0x1, "Expected GOAWAY(PROTOCOL_ERROR=0x1); got: " + goaway[1]);
+      assertEquals(goaway[0], 0, "No stream was opened, so the last-stream-id must be zero");
+    }
+  }
+
+  /**
+   * Opens an h2c connection to a fresh server, runs {@code script} against it, and returns the GOAWAY error code the
+   * server answers with.
+   */
+  private int goawayCodeAfter(FrameScript script) throws Exception {
+    HTTPHandler handler = (req, res) -> res.setStatus(200);
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      script.write(out);
+      out.flush();
+      sock.setSoTimeout(5000);
+      return readGoaway(sock.getInputStream())[1];
+    }
+  }
+
+  private static byte[] increment(int value) {
+    return new byte[]{(byte) (value >> 24), (byte) (value >> 16), (byte) (value >> 8), (byte) value};
+  }
+
+  private static HTTPListenerConfiguration sniffListener() {
+    return new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+  }
+
+  @FunctionalInterface
+  private interface FrameScript {
+    void write(OutputStream out) throws Exception;
   }
 
   /**

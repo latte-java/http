@@ -41,6 +41,49 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
     }
   }
 
+  /**
+   * Sends a PING and drains inbound frames until its ACK arrives. Fails on a GOAWAY or EOF first, so a passing call
+   * proves the server is still serving the connection.
+   */
+  protected void assertPingAcked(Socket sock) throws Exception {
+    var out = sock.getOutputStream();
+    writeFrameHeader(out, 8, 0x6 /* PING */, 0, 0);
+    out.write(new byte[8]);
+    out.flush();
+    awaitFrame(sock.getInputStream(), 0x6, 0x1);
+  }
+
+  /**
+   * Drains inbound frames until one of {@code type} with every bit of {@code flagMask} set arrives, and returns its
+   * payload. Fails if a GOAWAY arrives first (unless GOAWAY is the awaited type) or the connection closes.
+   */
+  protected byte[] awaitFrame(InputStream in, int type, int flagMask) throws Exception {
+    while (true) {
+      int[] header = readFrameHeader(in);
+      byte[] payload = in.readNBytes(header[3]);
+      assertEquals(payload.length, header[3], "EOF while reading a frame payload");
+      if (header[0] == type && (header[1] & flagMask) == flagMask) {
+        return payload;
+      }
+      if (header[0] == 0x7) {
+        int code = ((payload[4] & 0xFF) << 24) | ((payload[5] & 0xFF) << 16) | ((payload[6] & 0xFF) << 8) | (payload[7] & 0xFF);
+        fail("Expected frame type [" + type + "] but got GOAWAY with error code [" + code + "]");
+      }
+    }
+  }
+
+  /**
+   * Drains inbound frames until GOAWAY arrives and returns {lastStreamId, errorCode}. Fails if the connection closes
+   * first.
+   */
+  protected int[] readGoaway(InputStream in) throws Exception {
+    byte[] payload = awaitFrame(in, 0x7, 0);
+    assertTrue(payload.length >= 8, "GOAWAY payload too short [" + payload.length + "]");
+    int lastStreamId = ((payload[0] & 0x7F) << 24) | ((payload[1] & 0xFF) << 16) | ((payload[2] & 0xFF) << 8) | (payload[3] & 0xFF);
+    int code = ((payload[4] & 0xFF) << 24) | ((payload[5] & 0xFF) << 16) | ((payload[6] & 0xFF) << 8) | (payload[7] & 0xFF);
+    return new int[]{lastStreamId, code};
+  }
+
   /** Reads one 9-byte frame header; returns {type, flags, streamId, length}. */
   protected int[] readFrameHeader(InputStream in) throws Exception {
     byte[] h = in.readNBytes(9);

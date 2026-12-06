@@ -50,4 +50,50 @@ public class HTTP2ConfigurationTest {
   public void rejects_out_of_range_max_frame_size() {
     new HTTP2Configuration().withMaxFrameSize(1024);
   }
+
+  @Test
+  public void accepts_max_frame_size_at_range_bounds() {
+    // Use case: The smallest and largest legal max frame sizes are accepted and stored.
+    assertEquals(new HTTP2Configuration().withMaxFrameSize(16384).getMaxFrameSize(), 16384);
+    assertEquals(new HTTP2Configuration().withMaxFrameSize(16777215).getMaxFrameSize(), 16777215);
+  }
+
+  @Test
+  public void rejects_max_frame_size_just_below_range() {
+    // Use case: A max frame size one below the legal minimum is rejected with a message naming the range.
+    var e = expectThrows(IllegalArgumentException.class, () -> new HTTP2Configuration().withMaxFrameSize(16383));
+    assertTrue(e.getMessage().contains("[16384, 16777215]"), e.getMessage());
+  }
+
+  @Test
+  public void connection_window_size_boundary() {
+    // Use case: The connection window accepts the protocol default as its minimum and rejects anything smaller.
+    assertEquals(new HTTP2Configuration().withConnectionWindowSize(65_535).getConnectionWindowSize(), 65_535);
+    var e = expectThrows(IllegalArgumentException.class, () -> new HTTP2Configuration().withConnectionWindowSize(65_534));
+    assertTrue(e.getMessage().contains("connectionWindowSize"), e.getMessage());
+  }
+
+  @Test
+  public void header_table_size_boundary() {
+    // Use case: The header table size accepts zero and rejects a negative value.
+    assertEquals(new HTTP2Configuration().withHeaderTableSize(0).getHeaderTableSize(), 0);
+    var e = expectThrows(IllegalArgumentException.class, () -> new HTTP2Configuration().withHeaderTableSize(-1));
+    assertTrue(e.getMessage().contains("header table size"), e.getMessage());
+  }
+
+  @Test
+  public void initial_window_size_boundary() {
+    // Use case: The initial window size accepts zero and rejects a negative value.
+    assertEquals(new HTTP2Configuration().withInitialWindowSize(0).getInitialWindowSize(), 0);
+    var e = expectThrows(IllegalArgumentException.class, () -> new HTTP2Configuration().withInitialWindowSize(-1));
+    assertTrue(e.getMessage().contains("initial window size"), e.getMessage());
+  }
+
+  @Test
+  public void max_concurrent_streams_boundary() {
+    // Use case: The max concurrent streams setting accepts zero and rejects a negative value.
+    assertEquals(new HTTP2Configuration().withMaxConcurrentStreams(0).getMaxConcurrentStreams(), 0);
+    var e = expectThrows(IllegalArgumentException.class, () -> new HTTP2Configuration().withMaxConcurrentStreams(-1));
+    assertTrue(e.getMessage().contains("max concurrent streams"), e.getMessage());
+  }
 }
