@@ -26,9 +26,32 @@ import module org.lattejava.http;
  * @author Daniel DeGroff
  */
 public class MultipartStreamProcessor {
+  private static final System.Logger logger = System.getLogger(MultipartStreamProcessor.class.getName());
+
   private MultipartConfiguration multipartConfiguration;
 
   private MultipartFileManager multipartFileManager;
+
+  /**
+   * Deletes the temporary files this processor created, when the multipart configuration has
+   * {@link MultipartConfiguration#isDeleteTemporaryFiles()} enabled. The server calls this after the request handler
+   * returns, using the request-scoped configuration, so a handler may disable deletion for its own request. Failures are
+   * logged and do not stop the remaining deletions.
+   */
+  public void deleteTemporaryFiles() {
+    if (multipartFileManager == null || !getMultiPartConfiguration().isDeleteTemporaryFiles()) {
+      return;
+    }
+
+    for (var file : multipartFileManager.getTemporaryFiles()) {
+      try {
+        logger.log(System.Logger.Level.DEBUG, "Delete temporary file [{0}]", file);
+        Files.deleteIfExists(file);
+      } catch (Exception e) {
+        logger.log(System.Logger.Level.ERROR, "Unable to delete temporary file. [" + file + "]", e);
+      }
+    }
+  }
 
   /**
    * @return the multipart configuration that will be used for this processor.

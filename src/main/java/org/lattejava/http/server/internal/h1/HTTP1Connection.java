@@ -197,18 +197,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
           // Clean up temporary files if instructed to do so.
           // - Note that this is using the request scoped configuration. It is possible for the request handler to disable
           //   deletion of temporary files on a request basis.
-          var multiPartProcessor = request.getMultiPartStreamProcessor();
-          if (multiPartProcessor.getMultiPartConfiguration().isDeleteTemporaryFiles()) {
-            var fileManager = multiPartProcessor.getMultipartFileManager();
-            for (var file : fileManager.getTemporaryFiles()) {
-              try {
-                logger.log(Level.DEBUG, "Delete temporary file [{0}]", file);
-                Files.deleteIfExists(file);
-              } catch (Exception e) {
-                logger.log(Level.ERROR, MessageFormat.format("Unable to delete temporary file. [{0}]", file), e);
-              }
-            }
-          }
+          request.getMultiPartStreamProcessor().deleteTemporaryFiles();
         }
 
         // Do this before we write the response preamble. The normal Keep-Alive check below will handle closing the socket.

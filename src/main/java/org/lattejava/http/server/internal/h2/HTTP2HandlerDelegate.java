@@ -129,6 +129,8 @@ public class HTTP2HandlerDelegate implements Runnable {
       }
       stream.deregister();
     } finally {
+      // Clean up temporary files if instructed to do so, using the request-scoped configuration as HTTP/1.1 does.
+      request.getMultiPartStreamProcessor().deleteTemporaryFiles();
       handlerThreads.remove(self);
     }
   }

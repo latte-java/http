@@ -247,6 +247,50 @@ public class MultipartTest extends BaseTest {
     }
   }
 
+  @DataProvider
+  public Object[][] httpVersions() {
+    return new Object[][]{
+        {HttpClient.Version.HTTP_1_1},
+        {HttpClient.Version.HTTP_2}
+    };
+  }
+
+  @Test(dataProvider = "httpVersions")
+  public void post_temporary_files_deleted_after_request(HttpClient.Version version) throws Exception {
+    // Use case: The temporary file for an uploaded multipart file is deleted once the request completes, on both
+    // HTTP/1.1 and HTTP/2.
+    var uploaded = new AtomicReference<Path>();
+    HTTPHandler handler = (req, res) -> {
+      uploaded.set(req.getFiles().getFirst().file());
+      res.setStatus(200);
+    };
+
+    try (HTTPServer ignore = makeServer("https", handler)
+        .withMultipartConfiguration(new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Allow))
+        .start();
+         var client = HttpClient.newBuilder().sslContext(SecurityTools.clientContext(rootCertificate)).version(version).build()) {
+      var response = client.send(
+          HttpRequest.newBuilder()
+                     .uri(makeURI("https", ""))
+                     .header(HTTPValues.Headers.ContentType, "multipart/form-data; boundary=----WebKitFormBoundaryTWfMVJErBoLURJIe")
+                     .POST(HttpRequest.BodyPublishers.ofString(Body)).build(),
+          HttpResponse.BodyHandlers.discarding()
+      );
+      assertEquals(response.version(), version);
+      assertEquals(response.statusCode(), 200);
+      assertNotNull(uploaded.get());
+
+      // HTTP/2 deletes after the response is sent, so allow the handler thread a moment to finish.
+      long deadline = System.currentTimeMillis() + 2000;
+      while (Files.exists(uploaded.get()) && System.currentTimeMillis() < deadline) {
+        Thread.sleep(25);
+      }
+      boolean exists = Files.exists(uploaded.get());
+      Files.deleteIfExists(uploaded.get());
+      assertFalse(exists, "The temporary file [" + uploaded.get() + "] was not deleted");
+    }
+  }
+
   @Test(dataProvider = "schemes")
   public void post_server_configuration_fileTooBig(String scheme) throws Exception {
     // File too big even though the overall request size is ok.
