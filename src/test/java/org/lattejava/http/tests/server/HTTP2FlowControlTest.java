@@ -35,6 +35,46 @@ public class HTTP2FlowControlTest {
   }
 
   @Test
+  public void closed_window_wakes_parked_acquirer_with_no_grant() throws Exception {
+    // Use case: Closing a window wakes a thread parked waiting for credit, which gets no grant, and later acquires fail.
+    var w = new HTTP2Window(0);
+    var grant = new CompletableFuture<Integer>();
+    Thread.ofVirtual().start(() -> {
+      try {
+        grant.complete(w.acquire(10, 60_000));
+      } catch (InterruptedException e) {
+        grant.completeExceptionally(e);
+      }
+    });
+    Thread.sleep(50);
+    w.close();
+    assertEquals(grant.get(2, TimeUnit.SECONDS), 0);
+
+    w.increment(100);
+    assertEquals(w.acquire(10, 100), 0);
+    assertFalse(w.tryAcquire(10));
+  }
+
+  @Test
+  public void acquire_returns_no_grant_once_cancelled() throws Exception {
+    // Use case: An acquire with a cancellation check returns no grant once the check reports cancelled.
+    var w = new HTTP2Window(0);
+    var cancelled = new AtomicBoolean(false);
+    var grant = new CompletableFuture<Integer>();
+    Thread.ofVirtual().start(() -> {
+      try {
+        grant.complete(w.acquire(10, 20, cancelled::get));
+      } catch (InterruptedException e) {
+        grant.completeExceptionally(e);
+      }
+    });
+    Thread.sleep(50);
+    cancelled.set(true);
+    assertEquals(grant.get(2, TimeUnit.SECONDS), 0);
+    assertEquals(w.available(), 0);
+  }
+
+  @Test
   public void send_window_decrements_and_replenishes() {
     var s = new HTTP2Stream(1, HTTP2Stream.State.IDLE, false, 65535, 1000, null, null);
     assertTrue(s.sendWindow().decrement(400));

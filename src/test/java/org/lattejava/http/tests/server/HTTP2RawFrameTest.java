@@ -577,6 +577,99 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
   }
 
   @DataProvider
+  public Object[][] resetBySide() {
+    return new Object[][]{{"client"}, {"server"}};
+  }
+
+  @Test(dataProvider = "resetBySide")
+  public void reset_wakes_handler_waiting_for_send_window(String resetBy) throws Exception {
+    // Use case: A handler parked waiting for stream send-window credit has its write fail promptly when the stream is
+    // reset by either side, and the server sends no RST_STREAM of its own afterwards.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var done = new CountDownLatch(1);
+    var thrown = new AtomicReference<Throwable>();
+    HTTPHandler handler = (req, res) -> {
+      try {
+        res.setStatus(200);
+        var os = res.getOutputStream();
+        os.write(new byte[100_000]);
+        os.close();
+      } catch (Throwable t) {
+        thrown.set(t);
+      } finally {
+        done.countDown();
+      }
+    };
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Shrink the stream send window to one byte and wait for the ACK so it applies to the next stream.
+      writeFrameHeader(out, 6, 0x4 /* SETTINGS */, 0, 0);
+      out.write(new byte[]{0, 0x4, 0, 0, 0, 1});
+      out.flush();
+      while (true) {
+        int[] header = readFrameHeader(in);
+        in.readNBytes(header[3]);
+        if (header[0] == 0x4 && (header[1] & 0x1) != 0) {
+          break;
+        }
+      }
+
+      // Open stream 1 as a POST whose body is still open, declaring a short content-length.
+      var block = new ByteArrayOutputStream();
+      block.write(0x83); // :method POST
+      block.writeBytes(Arrays.copyOfRange(MINIMAL_HPACK_GET, 1, MINIMAL_HPACK_GET.length));
+      block.write(0x0F); // literal without indexing, name from static index 28 (content-length)
+      block.write(0x0D);
+      block.write(1);
+      block.write('5');
+      writeFrameHeader(out, block.size(), 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1);
+      out.write(block.toByteArray());
+      out.flush();
+
+      // The handler is parked once the one-byte DATA frame arrives.
+      while (true) {
+        int[] header = readFrameHeader(in);
+        in.readNBytes(header[3]);
+        if (header[0] == 0x0) {
+          break;
+        }
+      }
+
+      if (resetBy.equals("client")) {
+        writeFrameHeader(out, 4, 0x3 /* RST_STREAM */, 0, 1);
+        out.write(new byte[]{0, 0, 0, 0x8}); // CANCEL
+        out.flush();
+      } else {
+        // DATA past the declared content-length makes the server reset the stream.
+        writeFrameHeader(out, 10, 0x0 /* DATA */, 0, 1);
+        out.write(new byte[10]);
+        out.flush();
+        assertEquals(readUntilRstStream(in), 0x1 /* PROTOCOL_ERROR */);
+      }
+
+      assertTrue(done.await(2, TimeUnit.SECONDS), "The handler is still waiting for send-window credit on a reset stream");
+      assertTrue(thrown.get() instanceof IOException, "Expected the handler's write to fail, got [" + thrown.get() + "]");
+
+      // A PING round trip shows no further RST_STREAM was sent for the reset stream.
+      writeFrameHeader(out, 8, 0x6 /* PING */, 0, 0);
+      out.write(new byte[8]);
+      out.flush();
+      while (true) {
+        int[] header = readFrameHeader(in);
+        in.readNBytes(header[3]);
+        assertNotEquals(header[0], 0x3, "Unexpected RST_STREAM after the stream was reset");
+        if (header[0] == 0x6 && (header[1] & 0x1) != 0) {
+          break;
+        }
+      }
+    }
+  }
+
+  @DataProvider
   public Object[][] streamErrorsOnOpenRequest() throws Exception {
     // DATA past the declared content-length.
     var overflow = new ByteArrayOutputStream();

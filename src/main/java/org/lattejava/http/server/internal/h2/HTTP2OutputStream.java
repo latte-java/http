@@ -87,6 +87,12 @@ public class HTTP2OutputStream extends OutputStream {
     writer.enqueueBlocking(frame);
   }
 
+  // The stream's send window is closed when either side resets the stream; the handler's write fails instead of waiting
+  // for credit that will never come.
+  private IOException streamReset() {
+    return new IOException("HTTP/2 stream [" + stream.streamId() + "] was reset");
+  }
+
   private void flushAndFragment(boolean endStream) throws IOException {
     int size = buffer.size();
     // Fast path: the buffered payload fits in a single DATA frame AND the full credit is available right now in BOTH
@@ -127,14 +133,21 @@ public class HTTP2OutputStream extends OutputStream {
         Thread.currentThread().interrupt();
         throw new InterruptedIOException();
       }
+      if (streamGrant == 0) {
+        throw streamReset();
+      }
 
       int chunk;
       try {
-        chunk = connectionWindow.acquire(streamGrant, 100);
+        // Stop waiting for connection credit if the stream is reset meanwhile.
+        chunk = connectionWindow.acquire(streamGrant, 100, stream.sendWindow()::isClosed);
       } catch (InterruptedException e) {
         stream.sendWindow().increment(streamGrant);
         Thread.currentThread().interrupt();
         throw new InterruptedIOException();
+      }
+      if (chunk == 0) {
+        throw streamReset();
       }
 
       if (chunk < streamGrant) {

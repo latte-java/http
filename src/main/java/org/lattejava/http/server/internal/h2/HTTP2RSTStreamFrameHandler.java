@@ -24,6 +24,8 @@ public class HTTP2RSTStreamFrameHandler {
       logger.log(Level.DEBUG, "RST_STREAM on already-closed stream [{0}] — ignoring", stream.streamId());
     }
     stream.close();
+    // Wake a handler parked waiting for send credit; its write fails because the stream is gone.
+    stream.sendWindow().close();
     BlockingQueue<byte[]> pipe = stream.pipe();
     if (pipe != null) {
       try {
