@@ -19,6 +19,8 @@ import module java.base;
 import module org.lattejava.http;
 import module org.testng;
 
+import static org.testng.Assert.*;
+
 /**
  * Tests the HTTP server by writing directly to the server and reading using sockets to test lower level semantics.
  *
@@ -245,6 +247,161 @@ public class HTTP11SocketTest extends BaseSocketTest {
         content-length: 0\r
         \r
         """);
+  }
+
+  @Test
+  public void content_encoding_identity_rejected() throws Exception {
+    // Use case: The identity content coding is not in the supported set, so a request that declares it gets 415.
+    withRequest("""
+        POST / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Encoding: identity\r
+        Content-Length: {contentLength}\r
+        \r
+        {body}"""
+    ).withHandler((req, res) -> fail("The handler should not be called"))
+     .expectResponse("""
+         HTTP/1.1 415 \r
+         connection: close\r
+         content-length: 0\r
+         \r
+         """);
+  }
+
+  @Test
+  public void content_encoding_list_with_unsupported_member_rejected() throws Exception {
+    // Use case: A content coding list is rejected with 415 when any member is unsupported, even if the others are
+    // supported.
+    withRequest("""
+        POST / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Encoding: gzip, br\r
+        Content-Length: {contentLength}\r
+        \r
+        {body}"""
+    ).withHandler((req, res) -> fail("The handler should not be called"))
+     .expectResponse("""
+         HTTP/1.1 415 \r
+         connection: close\r
+         content-length: 0\r
+         \r
+         """);
+  }
+
+  @Test
+  public void content_encoding_stacked_gzip_decoded() throws Exception {
+    // Use case: A body encoded twice with the same supported coding is decoded once per listed coding, so the handler
+    // reads the original bytes.
+    String text = "These pretzels are making me thirsty.";
+    var received = new AtomicReference<String>();
+    HTTPHandler handler = (req, res) -> {
+      received.set(new String(req.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+      res.setStatus(200);
+    };
+
+    try (var ignore = makeServer("http", handler).withSendDateHeader(false).start();
+         var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+
+      // Send a body gzipped twice, listing gzip twice.
+      byte[] payload = gzip(gzip(text.getBytes(StandardCharsets.UTF_8)));
+      String preamble = "POST / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nContent-Encoding: gzip, gzip\r\n"
+          + "Content-Length: " + payload.length + "\r\nConnection: close\r\n\r\n";
+      var out = socket.getOutputStream();
+      out.write(preamble.getBytes(StandardCharsets.US_ASCII));
+      out.write(payload);
+      out.flush();
+
+      // The request succeeds and the handler saw the fully decoded body.
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+      assertTrue(response.startsWith("HTTP/1.1 200 "), response);
+      assertEquals(received.get(), text);
+    }
+  }
+
+  @Test
+  public void content_encoding_without_body_accepted() throws Exception {
+    // Use case: A supported Content-Encoding on a request with no body is accepted and the handler reads an empty
+    // body.
+    var bodyLength = new AtomicInteger(-1);
+    withRequest("""
+        GET / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Encoding: gzip\r
+        \r
+        """
+    ).withHandler((req, res) -> {
+      bodyLength.set(req.getInputStream().readAllBytes().length);
+      res.setStatus(200);
+    }).expectResponse("""
+        HTTP/1.1 200 \r
+        connection: keep-alive\r
+        content-length: 0\r
+        \r
+        """);
+    assertEquals(bodyLength.get(), 0);
+  }
+
+  @Test
+  public void content_length_comma_list_rejected() throws Exception {
+    // Use case: A single Content-Length header holding a comma-separated list of identical values is rejected with 400
+    // rather than collapsed to one value.
+    withRequest("""
+        POST / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Length: 5, 5\r
+        \r
+        hello"""
+    ).withHandler((req, res) -> fail("The handler should not be called"))
+     .expectResponse("""
+         HTTP/1.1 400 \r
+         connection: close\r
+         content-length: 0\r
+         \r
+         """);
+  }
+
+  @Test
+  public void content_length_max_long_accepted() throws Exception {
+    // Use case: The largest Content-Length that fits in a long passes validation and reaches the handler unchanged.
+    var contentLength = new AtomicReference<Long>();
+    HTTPHandler handler = (req, res) -> {
+      contentLength.set(req.getContentLength());
+      res.setStatus(200);
+    };
+
+    try (var ignore = makeServer("http", handler).withSendDateHeader(false).start();
+         var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+
+      // Declare the body length but never send it; the handler does not read the body.
+      String request = "POST / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nContent-Length: " + Long.MAX_VALUE
+          + "\r\nConnection: close\r\n\r\n";
+      socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+      assertTrue(response.startsWith("HTTP/1.1 200 "), response);
+      assertEquals(contentLength.get(), Long.valueOf(Long.MAX_VALUE));
+    }
+  }
+
+  @Test
+  public void duplicate_content_length_same_value() throws Exception {
+    // Use case: Two Content-Length headers carrying the same value are rejected with 400 rather than merged.
+    withRequest("""
+        POST / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Length: {contentLength}\r
+        Content-Length: {contentLength}\r
+        \r
+        {body}"""
+    ).withHandler((req, res) -> fail("The handler should not be called"))
+     .expectResponse("""
+         HTTP/1.1 400 \r
+         connection: close\r
+         content-length: 0\r
+         \r
+         """);
   }
 
   /**
@@ -544,6 +701,66 @@ public class HTTP11SocketTest extends BaseSocketTest {
             """);
   }
 
+  @Test
+  public void header_size_at_max_boundary() throws Exception {
+    // Use case: A preamble exactly as long as the configured maximum header size is served, and the same preamble is
+    // rejected with 431 once the maximum is one byte smaller.
+    String request = "GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n";
+    int preambleLength = request.getBytes(StandardCharsets.UTF_8).length;
+
+    // At the limit.
+    withRequest(request)
+        .withMaxRequestHeaderSize(preambleLength)
+        .expectResponse("""
+            HTTP/1.1 200 \r
+            connection: keep-alive\r
+            content-length: 0\r
+            \r
+            """);
+
+    // One byte over the limit.
+    withRequest(request)
+        .withMaxRequestHeaderSize(preambleLength - 1)
+        .expectResponse("""
+            HTTP/1.1 431 \r
+            connection: close\r
+            content-length: 0\r
+            \r
+            """);
+  }
+
+  @Test
+  public void header_value_del_rejected() throws Exception {
+    // Use case: The DEL control byte is not a valid field-value character, so a header value containing it gets 400.
+    withRequest("GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nX-Bad: a\u007Fb\r\n\r\n")
+        .withHandler((req, res) -> fail("The handler should not be called"))
+        .expectResponse("""
+            HTTP/1.1 400 \r
+            connection: close\r
+            content-length: 0\r
+            \r
+            """);
+  }
+
+  @Test
+  public void header_value_obs_text_accepted() throws Exception {
+    // Use case: Bytes at or above 0x80 (obs-text) are accepted in a header value and the handler sees them decoded as
+    // UTF-8.
+    var value = new AtomicReference<String>();
+    withRequest("GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nX-Name: café\r\n\r\n")
+        .withHandler((req, res) -> {
+          value.set(req.getHeader("X-Name"));
+          res.setStatus(200);
+        })
+        .expectResponse("""
+            HTTP/1.1 200 \r
+            connection: keep-alive\r
+            content-length: 0\r
+            \r
+            """);
+    assertEquals(value.get(), "café");
+  }
+
   /**
    * Header exceeding the maximum request header size.
    * <p>
@@ -677,7 +894,7 @@ public class HTTP11SocketTest extends BaseSocketTest {
     // - The above-mentioned RFC does indicate we should account for this - Long.MAX_VALUE is 2^63 - 1, which seems like a reasonable limit.
 
     // Too large, we will take a NumberFormatException and set this value to null in the request.
-    // - So as it is written, we won't return the user an error, but we will assume that a body is not present.
+    // - The validator treats a Content-Length header that did not parse as invalid and returns 400.
     withRequest(("""
         GET / HTTP/1.1\r
         Host: cyberdyne-systems.com\r
@@ -795,6 +1012,39 @@ public class HTTP11SocketTest extends BaseSocketTest {
         """);
   }
 
+  @Test
+  public void lowercase_method_normalized() throws Exception {
+    // Use case: Method names are upper-cased during parsing, so a lowercase standard method is dispatched as that
+    // standard method and a lowercase extension method reaches the handler upper-cased.
+    var methods = new ArrayList<String>();
+    HTTPHandler handler = (req, res) -> {
+      methods.add(req.getMethod().name());
+      res.setStatus(200);
+    };
+
+    // A lowercase standard method.
+    withRequest("get / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n")
+        .withHandler(handler)
+        .expectResponse("""
+            HTTP/1.1 200 \r
+            connection: keep-alive\r
+            content-length: 0\r
+            \r
+            """);
+
+    // A lowercase extension method.
+    withRequest("purge / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n")
+        .withHandler(handler)
+        .expectResponse("""
+            HTTP/1.1 200 \r
+            connection: keep-alive\r
+            content-length: 0\r
+            \r
+            """);
+
+    assertEquals(methods, List.of("GET", "PURGE"));
+  }
+
   @Test(invocationCount = 100)
   public void keepAlive_bodyNeverRead() throws Exception {
     // Use case: Using keep alive, and the request handler doesn't read the payload.
@@ -909,6 +1159,19 @@ public class HTTP11SocketTest extends BaseSocketTest {
         """);
   }
 
+  @Test
+  public void request_target_non_ascii_rejected() throws Exception {
+    // Use case: Bytes at or above 0x80 are not accepted in the request target, so the request gets 400.
+    withRequest("GET /caf\u00e9 HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n")
+        .withHandler((req, res) -> fail("The handler should not be called"))
+        .expectResponse("""
+            HTTP/1.1 400 \r
+            connection: close\r
+            content-length: 0\r
+            \r
+            """);
+  }
+
   @Test(dataProvider = "chunk-extensions", invocationCount = 100)
   public void transfer_encoding_chunked_extensions(String chunkExtension) throws Exception {
     // Ensure we can properly ignore chunked extensions
@@ -999,4 +1262,5 @@ public class HTTP11SocketTest extends BaseSocketTest {
         \r
         """);
   }
+
 }

@@ -36,6 +36,8 @@ public class ExpectTest extends BaseTest {
 
   @Test(dataProvider = "schemes")
   public void expect(String scheme) throws Exception {
+    // Use case: A request carrying the continue expectation is passed to the configured validator before the body is
+    // sent, and once approved the handler reads the body and responds; holds for a custom and the default validator.
     HTTPHandler handler = (req, res) -> {
       println("Handling");
       assertEquals(req.getHeader(HTTPValues.Headers.ContentType), "application/json"); // Mixed case
@@ -64,7 +66,7 @@ public class ExpectTest extends BaseTest {
     };
 
     AtomicBoolean validated = new AtomicBoolean(false);
-    ExpectValidator validator = (req, res) -> {
+    ExpectValidator customValidator = (req, res) -> {
       println("Validating");
       validated.set(true);
       assertEquals(req.getContentType(), "application/json");
@@ -77,9 +79,15 @@ public class ExpectTest extends BaseTest {
     CountingInstrumenter instrumenter = new CountingInstrumenter();
     boolean[] validationOptions = {true, false};
     for (boolean validation : validationOptions) {
+      // Reset the flag and record default-validator calls so each iteration proves its own validator ran.
+      validated.set(false);
+      ExpectValidator defaultValidator = new AlwaysContinueExpectValidator();
       ExpectValidator expectValidator = validation
-          ? validator                             // Custom
-          : new AlwaysContinueExpectValidator();  // Default
+          ? customValidator
+          : (req, res) -> {
+            validated.set(true);
+            defaultValidator.validate(req, res);
+          };
 
       try (HTTPServer ignore = makeServer(scheme, handler, instrumenter, expectValidator).start(); var client = makeClient(scheme, null)) {
         URI uri = makeURI(scheme, "");
@@ -139,5 +147,100 @@ public class ExpectTest extends BaseTest {
       assertHTTPResponseEquals(socket, "HTTP/1.1 417 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
       assertFalse(handlerCalled.get(), "Handler should not run when Expect is unsupported");
     }
+  }
+
+  @Test
+  public void expect_continue_mixed_case_accepted() throws Exception {
+    // Use case: The continue expectation is matched case-insensitively, so the server sends the interim response, then
+    // the handler reads the body and responds.
+    var received = new AtomicReference<String>();
+    HTTPHandler handler = (req, res) -> {
+      received.set(new String(req.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+      res.setStatus(200);
+    };
+
+    try (HTTPServer ignored = makeServer("http", handler).withSendDateHeader(false).start();
+         Socket socket = makeClientSocket("http")) {
+      socket.setSoTimeout((int) Duration.ofSeconds(10).toMillis());
+      var in = socket.getInputStream();
+      var out = socket.getOutputStream();
+
+      // Send only the preamble and wait for the interim response.
+      var preamble = "POST / HTTP/1.1\r\nHost: localhost\r\nExpect: 100-Continue\r\nContent-Length: 4\r\n"
+          + "Connection: close\r\n\r\n";
+      out.write(preamble.getBytes(StandardCharsets.US_ASCII));
+      out.flush();
+      assertEquals(readHead(in), "HTTP/1.1 100 Continue\r\n\r\n");
+
+      // Send the body and read the final response.
+      out.write("body".getBytes(StandardCharsets.US_ASCII));
+      out.flush();
+      String response = new String(in.readAllBytes(), StandardCharsets.US_ASCII);
+      assertTrue(response.startsWith("HTTP/1.1 200 "), response);
+      assertEquals(received.get(), "body");
+    }
+  }
+
+  @Test
+  public void expect_on_http_10_with_unsupported_expectation_returns_417() throws Exception {
+    // Use case: An unsupported expectation on an HTTP/1.0 request is rejected with 417 and the handler does not run,
+    // the same as on HTTP/1.1.
+    AtomicBoolean handlerCalled = new AtomicBoolean(false);
+    HTTPHandler handler = (req, res) -> {
+      handlerCalled.set(true);
+      res.setStatus(200);
+    };
+
+    try (HTTPServer ignored = makeServer("http", handler).withSendDateHeader(false).start();
+         Socket socket = makeClientSocket("http")) {
+      socket.setSoTimeout((int) Duration.ofSeconds(10).toMillis());
+
+      var request = "POST / HTTP/1.0\r\nHost: localhost\r\nExpect: 200-ok\r\nContent-Length: 4\r\n\r\nbody";
+      socket.getOutputStream().write(request.getBytes(StandardCharsets.UTF_8));
+
+      assertHTTPResponseEquals(socket, "HTTP/1.1 417 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+      assertFalse(handlerCalled.get(), "Handler should not run when Expect is unsupported");
+    }
+  }
+
+  @Test
+  public void expect_validator_other_status_closes_connection() throws Exception {
+    // Use case: When the validator answers with a final status other than continue, that status is written as the
+    // response, the handler does not run, and the connection is closed without reading a body.
+    AtomicBoolean handlerCalled = new AtomicBoolean(false);
+    HTTPHandler handler = (req, res) -> {
+      handlerCalled.set(true);
+      res.setStatus(200);
+    };
+    ExpectValidator validator = (req, res) -> res.setStatus(401);
+
+    try (HTTPServer ignored = makeServer("http", handler, null, validator).withSendDateHeader(false).start();
+         Socket socket = makeClientSocket("http")) {
+      socket.setSoTimeout((int) Duration.ofSeconds(10).toMillis());
+
+      // Send only the preamble; the body is never sent.
+      var request = "POST / HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n";
+      socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+
+      // The validator's status is the whole response and the server closes the connection.
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+      assertEquals(response, "HTTP/1.1 401 \r\n\r\n");
+      assertFalse(handlerCalled.get(), "Handler should not run when the validator rejects the request");
+    }
+  }
+
+  private static String readHead(InputStream in) throws IOException {
+    var head = new ByteArrayOutputStream();
+    int matched = 0;
+    byte[] terminator = {'\r', '\n', '\r', '\n'};
+    while (matched < terminator.length) {
+      int b = in.read();
+      if (b == -1) {
+        break;
+      }
+      head.write(b);
+      matched = b == terminator[matched] ? matched + 1 : (b == '\r' ? 1 : 0);
+    }
+    return head.toString(StandardCharsets.US_ASCII);
   }
 }
