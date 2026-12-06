@@ -64,12 +64,16 @@ The library has its own logging abstraction (`org.lattejava.http.log`) — no SL
 
 ## Testing
 
-Tests live in `src/test/java/org/lattejava/http/`. `BaseTest` provides:
+Tests live in `src/test/java/org/lattejava/http/tests/`. `BaseTest` provides:
 - Self-signed certificate generation via `sun.security.x509` APIs
-- Server lifecycle helpers (start/stop with port allocation)
+- Server lifecycle helpers (start/stop on port 4242)
 - Uses the JDK HTTP Client (`java.net.http.HttpClient`) for making test requests
 
+`BaseSocketTest` and `BaseHTTP2RawTest` send raw bytes over a socket, for cases the JDK client won't produce (malformed preambles, smuggling attempts, raw HTTP/2 frames).
+
 HTTPS tests require a `/etc/hosts` entry: `127.0.0.1 local.lattejava.org`
+
+How to write a test and when a feature counts as fully tested are in `.claude/rules/testing.md`. Topic-specific rules in `.claude/rules/` are auto-loaded.
 
 ## Java Module System
 
