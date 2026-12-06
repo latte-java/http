@@ -50,6 +50,53 @@ public class ChunkedInputStreamTest {
   }
 
   @Test
+  public void chunkDataNotFollowedByCRLF() {
+    // Use case: Chunk data that runs past the declared chunk size instead of ending in CRLF is rejected as a parse
+    // error.
+    var e = expectThrows(ParseException.class, () -> newStream("3\r\nABCX\r\n0\r\n\r\n").readAllBytes());
+    assertEquals(e.getState(), "Chunk");
+  }
+
+  @Test
+  public void chunkDataFollowedByCRWithoutLF() {
+    // Use case: A carriage return after chunk data that is not followed by a line feed is rejected as a parse error.
+    var e = expectThrows(ParseException.class, () -> newStream("3\r\nABC\rX0\r\n\r\n").readAllBytes());
+    assertEquals(e.getState(), "ChunkCR");
+  }
+
+  @DataProvider(name = "invalidChunkExtensions")
+  public Object[][] invalidChunkExtensions() {
+    return new Object[][]{
+        // Chunk size line, the parser state that rejects it
+        {"3;@", "ChunkExtensionStart"},
+        {"3;foo bar", "ChunkExtensionName"},
+        {"3;foo@", "ChunkExtensionName"},
+        {"3;foo=@", "ChunkExtensionValueSep"},
+        {"3;foo=bar baz", "ChunkExtensionValue"},
+        {"3;foo\rX", "ChunkExtensionCR"},
+    };
+  }
+
+  @Test(dataProvider = "invalidChunkExtensions")
+  public void invalidChunkExtension(String sizeLine, String expectedState) {
+    // Use case: A chunk extension containing a character the extension grammar does not allow is rejected as a parse
+    // error raised by the state that saw the character.
+    var e = expectThrows(ParseException.class, () -> newStream(sizeLine + "\r\nABC\r\n0\r\n\r\n").readAllBytes());
+    assertEquals(e.getState(), expectedState);
+  }
+
+  @Test
+  public void chunkSizeOneOverConfiguredMaxIsRejected() {
+    // Use case: A chunk one byte larger than the configured maximum chunk size is rejected before its data is read.
+    var body = "11\r\n" + "A".repeat(17) + "\r\n0\r\n\r\n";
+    var pushback = new PushbackInputStream(new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8)), null);
+    var inputStream = new ChunkedInputStream(pushback, 1024, 16);
+
+    var e = expectThrows(ChunkException.class, inputStream::readAllBytes);
+    assertEquals(e.getMessage(), "Chunk size [17] exceeds the configured maximum of [16] bytes.");
+  }
+
+  @Test
   public void chunkExtensions() throws Exception {
     // Test extensions
     // - We do not support these, but we need to be able to ignore them w/out puking.

@@ -106,6 +106,26 @@ public class FormDataTest extends BaseTest {
         .assertOptionalExceptionOnWrite(SocketException.class);
   }
 
+  @Test(dataProvider = "schemesAndChunked")
+  public void post_server_configuration_max_form_data_oneByteOver(String scheme, boolean chunked) throws Exception {
+    // Use case: A form body one byte larger than the configured maximum request size is rejected with a 413 and the
+    // connection is closed.
+    // Each parameter is a ten character name, an equals sign and the value, joined with an ampersand.
+    long bodySize = (4096L * 10) + (4096 * 32) + (4096 * 2) - 1;
+    withScheme(scheme)
+        .withChunked(chunked)
+        .withBodyParameterCount(4096)
+        .withBodyParameterSize(32)
+        .withConfiguration(config -> config.withMaxRequestBodySize(Map.of(HTTPValues.ContentTypes.Form, bodySize - 1)))
+        .expectResponse("""
+            HTTP/1.1 413 \r
+            connection: close\r
+            content-length: 0\r
+            \r
+            """)
+        .assertOptionalExceptionOnWrite(SocketException.class);
+  }
+
   @Test(dataProvider = "schemes")
   public void post_server_configuration_max_request_header_size(String scheme) throws Exception {
     // Header size ok.

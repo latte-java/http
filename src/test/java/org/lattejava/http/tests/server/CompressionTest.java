@@ -226,6 +226,50 @@ public class CompressionTest extends BaseTest {
   }
 
   @Test(dataProvider = "schemes")
+  public void compressedRequestBodyAtMaximumSize(String scheme) throws Exception {
+    // Use case: A compressed request body that inflates to exactly the maximum request size reaches the handler intact.
+    byte[] body = new byte[64 * 1024];
+    var response = sendCompressedBody(scheme, HTTPValues.ContentEncodings.Gzip, gzip(body), 64 * 1024);
+    assertEquals(response.statusCode(), 200);
+    assertEquals(response.body(), body.length + "");
+  }
+
+  @Test(dataProvider = "schemes")
+  public void compressedRequestBodyOverMaximumSize(String scheme) throws Exception {
+    // Use case: A small compressed request body that inflates past the maximum request size is rejected with a 413.
+    byte[] compressed = gzip(new byte[64 * 1024 + 1]);
+    assertTrue(compressed.length < 64 * 1024);
+
+    var response = sendCompressedBody(scheme, HTTPValues.ContentEncodings.Gzip, compressed, 64 * 1024);
+    assertEquals(response.statusCode(), 413);
+    assertEquals(response.body(), "");
+  }
+
+  @Test(dataProvider = "schemes")
+  public void compressWithNothingWritten(String scheme) throws Exception {
+    // Use case: A response with compression enabled that never writes a body carries no Content-Encoding.
+    HTTPHandler handler = (_, res) -> {
+      res.setCompress(true);
+      res.setStatus(200);
+    };
+
+    try (var client = makeClient(scheme, null); var ignore = makeServer(scheme, handler).start()) {
+      var response = client.send(
+          HttpRequest.newBuilder()
+                     .uri(makeURI(scheme, ""))
+                     .header(HTTPValues.Headers.AcceptEncoding, HTTPValues.ContentEncodings.Gzip)
+                     .GET()
+                     .build(),
+          _ -> HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8));
+
+      assertEquals(response.statusCode(), 200);
+      assertNull(response.headers().firstValue(HTTPValues.Headers.ContentEncoding).orElse(null));
+      assertEquals(response.headers().firstValue(HTTPValues.Headers.ContentLength).orElse(null), "0");
+      assertEquals(response.body(), "");
+    }
+  }
+
+  @Test(dataProvider = "schemes")
   public void compressWithContentLength(String scheme) throws Exception {
     // Use case: Compress the request w/out using chunked transfer encoding.
     // - The JDK rest client is hard to predict sometimes, but I think the body is small enough it won't chunk it up.
@@ -243,9 +287,10 @@ public class CompressionTest extends BaseTest {
       var contentLength = req.getHeader(HTTPValues.Headers.ContentLength);
       assertEquals(contentLength, payload.length + "");
 
-      // Because we are compressed, don't expect the final payload to be equal to the contentLength
+      // Because we are compressed, the decompressed length differs from the compressed Content-Length
       byte[] readBytes = req.getInputStream().readAllBytes();
-      assertNotEquals(readBytes.length, contentLength);
+      assertEquals(readBytes.length, bodyBytes.length);
+      assertNotEquals(readBytes.length, payload.length);
 
       String body = new String(readBytes);
       assertEquals(body, bodyString);
@@ -450,6 +495,28 @@ public class CompressionTest extends BaseTest {
       // Expect a 415 w/ an empty body response
       assertEquals(response.statusCode(), 415);
       assertEquals(response.body(), "");
+    }
+  }
+
+  private HttpResponse<String> sendCompressedBody(String scheme, String contentEncoding, byte[] payload,
+                                                  long maxRequestBodySize) throws Exception {
+    // The handler reports how many decompressed bytes it read.
+    HTTPHandler handler = (req, res) -> {
+      byte[] body = req.getInputStream().readAllBytes();
+      res.setStatus(200);
+      res.getOutputStream().write((body.length + "").getBytes(StandardCharsets.UTF_8));
+    };
+
+    try (var client = makeClient(scheme, null);
+         var ignore = makeServer(scheme, handler).withMaxRequestBodySize(Map.of("*", maxRequestBodySize)).start()) {
+      return client.send(
+          HttpRequest.newBuilder()
+                     .uri(makeURI(scheme, ""))
+                     .header(HTTPValues.Headers.ContentEncoding, contentEncoding)
+                     .header(HTTPValues.Headers.ContentType, "application/octet-stream")
+                     .POST(HttpRequest.BodyPublishers.ofByteArray(payload))
+                     .build(),
+          _ -> HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8));
     }
   }
 }
