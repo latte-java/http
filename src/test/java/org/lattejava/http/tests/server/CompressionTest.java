@@ -78,6 +78,40 @@ public class CompressionTest extends BaseTest {
     }
   }
 
+  @Test
+  public void acceptEncoding_nothingAcceptable() throws Exception {
+    // Use case: the client rules out a body with no content coding and accepts no coding the server can write.
+    //     Result: the body is sent with no content coding.
+    //
+    // This is lenient on purpose so that the handler's response still reaches the client. A strict server would answer
+    // 406 Not Acceptable here (RFC 9110 sections 12.5.3 and 15.5.7). If we decide to be strict, this test is the one to change.
+    HTTPHandler handler = (_, res) -> {
+      res.setHeader(HTTPValues.Headers.ContentType, "text/plain");
+      res.setStatus(200);
+
+      try (InputStream is = Files.newInputStream(file)) {
+        OutputStream outputStream = res.getOutputStream();
+        is.transferTo(outputStream);
+        outputStream.close();
+      } catch (IOException e) {
+        throw new RuntimeException(e);
+      }
+    };
+
+    try (var client = makeClient("http", null); var ignore = makeServer("http", handler).start()) {
+      for (String acceptEncoding : List.of("*;q=0", "br, identity;q=0", "gzip;q=0, deflate;q=0, identity;q=0")) {
+        var response = client.send(
+            HttpRequest.newBuilder().uri(makeURI("http", "")).header(HTTPValues.Headers.AcceptEncoding, acceptEncoding).GET().build(),
+            HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)
+        );
+
+        assertEquals(response.statusCode(), 200);
+        assertNull(response.headers().firstValue(HTTPValues.Headers.ContentEncoding).orElse(null));
+        assertEquals(response.body(), Files.readString(file));
+      }
+    }
+  }
+
   @DataProvider(name = "acceptEncodings")
   public Object[][] acceptEncodings() {
     return new Object[][]{
@@ -92,10 +126,6 @@ public class CompressionTest extends BaseTest {
         {"gzip;q=0", true, null},
         {"gzip;q=0, deflate", true, "deflate"},
         {"gzip;q=0, deflate;q=0, *", true, null},
-
-        // Nothing the server supports is acceptable, so the body is sent as is
-        {"*;q=0", true, null},
-        {"br, identity;q=0", true, null},
 
         // The client rules out a body with no coding, so compression being off doesn't apply
         {"gzip, identity;q=0", false, "gzip"},

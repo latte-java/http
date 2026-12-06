@@ -145,6 +145,20 @@ public class HTTPRequestTest {
   }
 
   @Test
+  public void acceptLanguage_excludedWithWildcard() {
+    // Use case: the client accepts any language except the ones it gave a weight of zero.
+    //     Result: no locales, so the preferred locale is the server's default.
+    //
+    // The excluded languages are not kept, so when the server's default is one of them it is still returned. The request
+    // can't pick a replacement because it doesn't know which locales the application has. If this matters, the fix is to
+    // expose the excluded languages so the application can choose, and this test is the one to change.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "*, fr;q=0, de;q=0");
+    assertEquals(request.getLocales(), List.of());
+    assertEquals(request.getLocale(), Locale.getDefault());
+  }
+
+  @Test
   public void acceptLanguage_invalidHeaderLine() {
     // Use case: an Accept-Language header line that can't be parsed doesn't discard the locales from the other lines.
     HTTPRequest request = new HTTPRequest();
