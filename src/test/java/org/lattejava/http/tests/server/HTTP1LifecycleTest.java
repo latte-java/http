@@ -71,6 +71,129 @@ public class HTTP1LifecycleTest extends BaseTest {
     }
   }
 
+  @Test(groups = "timeouts")
+  public void maxConnectionAgeClosesIdleConnection() throws Exception {
+    // Use case: A keep-alive connection older than the configured maximum age is closed by the reaper even while idle,
+    // and the close is counted once.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    try (var server = lifecycleServer(instrumenter).withMaxConnectionAgeDuration(Duration.ofSeconds(1)).start();
+         var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      long start = System.currentTimeMillis();
+      socket.setSoTimeout(10_000);
+      var out = socket.getOutputStream();
+      var in = socket.getInputStream();
+
+      // A normal request keeps the connection alive.
+      out.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes());
+      out.flush();
+      assertTrue(readFullResponse(in).startsWith("HTTP/1.1 200"));
+
+      // Idle until the server closes the aged connection.
+      assertServerClosed(in);
+      long elapsed = System.currentTimeMillis() - start;
+      assertTrue(elapsed >= 1_000 && elapsed < 8_000, "Max-age eviction landed at [" + elapsed + "] ms");
+      assertEquals(instrumenter.getAcceptedRequests(), 1);
+      assertEquals(instrumenter.getClosedConnections(), 1);
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void maxConnectionAgeNullClearsTheLimit() throws Exception {
+    // Use case: Setting the maximum connection age back to null removes the limit, so an idle keep-alive connection
+    // outlives the previously configured age and serves another request.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    HTTPServer configured = lifecycleServer(instrumenter).withMaxConnectionAgeDuration(Duration.ofSeconds(1))
+                                                         .withMaxConnectionAgeDuration(null);
+    assertNull(configured.configuration().getMaxConnectionAgeDuration());
+
+    try (var server = configured.start(); var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      socket.setSoTimeout(10_000);
+      var out = socket.getOutputStream();
+      var in = socket.getInputStream();
+
+      out.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes());
+      out.flush();
+      assertTrue(readFullResponse(in).startsWith("HTTP/1.1 200"));
+
+      // Idle past the cleared age and at least one reaper cycle, then reuse the connection.
+      Thread.sleep(4_500);
+      out.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes());
+      out.flush();
+      assertTrue(readFullResponse(in).startsWith("HTTP/1.1 200"));
+      assertEquals(instrumenter.getClosedConnections(), 0);
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void slowPreambleIsEvicted() throws Exception {
+    // Use case: A follow-up request whose preamble is trickled below the minimum read throughput is evicted by the
+    // reaper before the handler runs, and the eviction is counted once.
+    var calls = new AtomicInteger();
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    try (var server = new HTTPServer().withHandler((req, res) -> {
+                                        calls.incrementAndGet();
+                                        res.setStatus(200);
+                                      })
+                                      .withInstrumenter(instrumenter)
+                                      .withKeepAliveTimeoutDuration(Duration.ofSeconds(60))
+                                      .withInitialReadTimeout(Duration.ofSeconds(30))
+                                      .withMinimumReadThroughput(512)
+                                      .withReadThroughputCalculationDelayDuration(Duration.ofMillis(100))
+                                      .withListener(new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0))
+                                      .start();
+         var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      socket.setSoTimeout(10_000);
+      var out = socket.getOutputStream();
+      var in = socket.getInputStream();
+
+      // A first request at full speed so the follow-up is measured on its own read epoch.
+      out.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes());
+      out.flush();
+      assertTrue(readFullResponse(in).startsWith("HTTP/1.1 200"));
+
+      // Trickle the second preamble a few bytes at a time, far below the floor, until the server closes the socket.
+      long start = System.currentTimeMillis();
+      Thread trickler = Thread.ofVirtual().start(() -> {
+        byte[] preamble = ("GET / HTTP/1.1\r\nHost: localhost\r\nX-Pad: " + "A".repeat(1_000) + "\r\n\r\n").getBytes();
+        try {
+          for (int i = 0; i < preamble.length; i += 4) {
+            out.write(preamble, i, Math.min(4, preamble.length - i));
+            out.flush();
+            Thread.sleep(100);
+          }
+        } catch (IOException | InterruptedException ignore) {
+          // The server closed the connection.
+        }
+      });
+
+      assertServerClosed(in);
+      long elapsed = System.currentTimeMillis() - start;
+      trickler.interrupt();
+      assertTrue(elapsed < 8_000, "Slow-read eviction landed at [" + elapsed + "] ms");
+      assertEquals(calls.get(), 1);
+      assertEquals(instrumenter.getAcceptedRequests(), 1);
+      assertEquals(instrumenter.getClosedConnections(), 1);
+    }
+  }
+
+  private void assertServerClosed(InputStream in) throws IOException {
+    // The server's close shows up as EOF, or as a reset when it closed with our unread bytes still queued.
+    try {
+      byte[] leftover = in.readAllBytes();
+      assertEquals(leftover.length, 0, "Unexpected bytes before close: " + new String(leftover));
+    } catch (SocketException e) {
+      assertTrue(e.getMessage().contains("reset"), "Unexpected socket failure: " + e);
+    }
+  }
+
+  private HTTPServer lifecycleServer(Instrumenter instrumenter) {
+    return new HTTPServer().withHandler((req, res) -> res.setStatus(200))
+                           .withInstrumenter(instrumenter)
+                           .withKeepAliveTimeoutDuration(Duration.ofSeconds(60))
+                           .withInitialReadTimeout(Duration.ofSeconds(30))
+                           .withListener(new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0));
+  }
+
   private String readFullResponse(InputStream in) throws IOException {
     var buf = new StringBuilder();
     byte[] chunk = new byte[4096];

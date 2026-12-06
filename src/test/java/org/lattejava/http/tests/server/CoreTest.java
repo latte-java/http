@@ -247,6 +247,95 @@ public class CoreTest extends BaseTest {
     }
   }
 
+  @Test
+  public void handlerFailure_closesConnection() throws Exception {
+    // Use case: A handler that throws an unexpected exception yields an empty 500 marked Connection: close, the server
+    // closes the socket instead of keeping it alive, and the close is counted once.
+    HTTPHandler handler = (_, _) -> {
+      throw new IllegalStateException("Bad state");
+    };
+
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    try (var ignore = makeServer("http", handler, instrumenter).start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+      socket.getOutputStream().write(keepAliveGet());
+
+      // readAllBytes only returns once the server closes its end, which proves the connection was not reused.
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+      assertEquals(response, """
+          HTTP/1.1 500 \r
+          connection: close\r
+          content-length: 0\r
+          \r
+          """);
+      assertEquals(instrumenter.getAcceptedRequests(), 1);
+      assertEquals(instrumenter.getClosedConnections(), 1);
+    }
+  }
+
+  @Test
+  public void handlerFailure_customUnexpectedExceptionHandler() throws Exception {
+    // Use case: A custom unexpected-exception handler receives the thrown exception and the request, and the status it
+    // sets replaces the default 500 on the error response.
+    var thrown = new IllegalStateException("Bad state");
+    HTTPHandler handler = (_, _) -> {
+      throw thrown;
+    };
+
+    var observed = new AtomicReference<ExceptionHandlerContext>();
+    var initialStatus = new AtomicInteger();
+    try (var ignore = makeServer("http", handler)
+        .withUnexpectedExceptionHandler(context -> {
+          initialStatus.set(context.getStatusCode());
+          observed.set(context);
+          context.setStatusCode(503);
+        })
+        .start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+      socket.getOutputStream().write(keepAliveGet());
+
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+      assertEquals(response, """
+          HTTP/1.1 503 \r
+          connection: close\r
+          content-length: 0\r
+          \r
+          """);
+      assertEquals(initialStatus.get(), 500);
+      assertSame(observed.get().getThrowable(), thrown);
+      assertEquals(observed.get().getRequest().getPath(), "/");
+    }
+  }
+
+  @Test
+  public void handlerFailure_unexpectedExceptionHandlerThrows() throws Exception {
+    // Use case: When the unexpected-exception handler itself throws, the server swallows that failure and still sends
+    // the default 500 and closes the connection.
+    HTTPHandler handler = (_, _) -> {
+      throw new IllegalStateException("Bad state");
+    };
+
+    var called = new AtomicBoolean();
+    try (var ignore = makeServer("http", handler)
+        .withUnexpectedExceptionHandler(_ -> {
+          called.set(true);
+          throw new IllegalArgumentException("Exception handler failure");
+        })
+        .start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+      socket.getOutputStream().write(keepAliveGet());
+
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+      assertEquals(response, """
+          HTTP/1.1 500 \r
+          connection: close\r
+          content-length: 0\r
+          \r
+          """);
+      assertTrue(called.get());
+    }
+  }
+
   @Test(dataProvider = "connections")
   public void handler_sets_connection_response_header(String connection) throws Exception {
     // The request handler sets a Connection header, the server should honor it
@@ -270,46 +359,33 @@ public class CoreTest extends BaseTest {
   }
 
   @Test(groups = "timeouts")
-  public void initialReadTimeout() {
-    // This test simulates if the client doesn't send bytes for the initial timeout
+  public void initialReadTimeout() throws Exception {
+    // Use case: A client that connects but sends no bytes within the initial read timeout is disconnected without a
+    // response, the handler never runs, and the close is counted as an unexpected close.
+    var called = new AtomicBoolean();
     HTTPHandler handler = (_, res) -> {
-      byte[] response = "Hey, looks like the timeout didn't work!".getBytes(StandardCharsets.UTF_8);
-      res.setHeader(HTTPValues.Headers.ContentLength, response.length + "");
-      res.setHeader(HTTPValues.Headers.ContentType, "text/plain");
-      var os = res.getOutputStream();
-      os.write(response);
-      os.close();
+      called.set(true);
+      res.setStatus(200);
     };
 
-    var instrumenter = new CountingInstrumenter();
+    var instrumenter = new ThreadSafeCountingInstrumenter();
     try (var ignore = makeServer("http", handler, instrumenter)
         .withInitialReadTimeout(Duration.ofMillis(250))
         .start();
          var socket = new Socket("127.0.0.1", 4242)) {
+      socket.setSoTimeout(10_000);
 
-      // Open a socket to the server and then wait to write any bytes.
-      sleep(1_000);
-      var out = socket.getOutputStream();
+      // Send nothing and wait for the server to give up on the connection.
+      long start = System.currentTimeMillis();
+      byte[] response = socket.getInputStream().readAllBytes();
+      long elapsed = System.currentTimeMillis() - start;
 
-      // Now write something for the server to read
-      out.write("""
-          GET / HTTP/1.1\r
-          Host: localhost:42\r
-          Connection: close\r
-          Content-Length: 4\r
-          \r
-          body
-          """.getBytes());
-      out.flush();
-
-      var response = socket.getInputStream().readAllBytes();
       assertEquals(response.length, 0, new String(response, StandardCharsets.UTF_8));
-    } catch (Exception ignore) {
-      // Expected
+      assertTrue(elapsed >= 200 && elapsed < 5_000, "The server closed the idle connection after [" + elapsed + "] ms");
     }
 
-    // Expect to have seen one connection closed due to a timeout.
-    // - Because we were not able to ready any bytes from the client, we have 0 accepted requests.
+    // No bytes were read so no request was accepted, and the timeout close is counted once.
+    assertFalse(called.get());
     assertEquals(instrumenter.getAcceptedRequests(), 0);
     assertEquals(instrumenter.getClosedConnections(), 1);
   }
@@ -1022,6 +1098,8 @@ public class CoreTest extends BaseTest {
 
   @Test(dataProvider = "schemes", groups = "timeouts")
   public void slowClient(String scheme) throws Exception {
+    // Use case: A client that stops reading a large response is evicted as a slow writer: the handler's blocked write
+    // fails, the client sees the connection die, and the reaper counts the close exactly once.
     // Test a slow connection where the HTTP server is blocked because we cannot write to the output stream as fast as we'd like. The
     // default buffer on macOS seems to be 768k (from my testing). I set this to 8MB which should hopefully cause the writes to back up.
     // - This tests the minimumWriteThroughput and writeThroughputCalculationDelayDuration
@@ -1032,6 +1110,7 @@ public class CoreTest extends BaseTest {
     boolean debug = false;
 
     // The server will write this back to the client
+    var writeFailure = new AtomicReference<IOException>();
     HTTPHandler handler = (_, res) -> {
       res.setContentType("application/octet-stream");
       res.setContentLength(bytes.length);
@@ -1039,21 +1118,27 @@ public class CoreTest extends BaseTest {
 
       int iteration = 1;
       var out = res.getOutputStream();
-      for (int i = 0; i < bytes.length; i += 1024 * 8) {
-        out.write(bytes, i, 1024 * 8);
-        //noinspection ConstantValue
-        if (debug) {
-          println("> Wrote    [" + (8 * 1024) + "] bytes. Total bytes written [" + (iteration++ * 8 * 1024) + "].");
+      try {
+        for (int i = 0; i < bytes.length; i += 1024 * 8) {
+          out.write(bytes, i, 1024 * 8);
+          //noinspection ConstantValue
+          if (debug) {
+            println("> Wrote    [" + (8 * 1024) + "] bytes. Total bytes written [" + (iteration++ * 8 * 1024) + "].");
+          }
         }
+        out.close();
+      } catch (IOException e) {
+        writeFailure.set(e);
+        throw e;
       }
-      out.close();
     };
 
     // Set the min write throughput to 1 Megabit / second
     // - In this case the server is trying to write the client, and it cannot do so fast enough.
     AtomicBoolean slept = new AtomicBoolean(false);
     AtomicInteger totalBytesReceived = new AtomicInteger();
-    try (var client = makeClient(scheme, null); var ignore = makeServer(scheme, handler)
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    try (var client = makeClient(scheme, null); var ignore = makeServer(scheme, handler, instrumenter)
         // By default, we will wait 5 seconds before we calculate write throughput, reduce to this to 1 ms for this test.
         .withWriteThroughputCalculationDelayDuration(Duration.ofMillis(1))
         .withMinimumWriteThroughput(1024 * 1024 * 1024).start()) {
@@ -1085,73 +1170,74 @@ public class CoreTest extends BaseTest {
     } catch (IOException e) {
       // Expected
     }
+
+    // The close came from the reaper's slow-write eviction: the handler's write failed because the server closed the
+    // socket under it, and that close is counted once rather than again by the worker's error path.
+    assertNotNull(writeFailure.get(), "The handler's write should have failed after the eviction");
+    assertEquals(instrumenter.getAcceptedRequests(), 1);
+    assertEquals(instrumenter.getClosedConnections(), 1);
   }
 
-  // NOTE: This test broke with Java 25. I think the buffer sizes or something else changed that cause the read of the
-  // partial response to always be null. I've disabled it for now.
-  @Test(enabled = false, groups = "timeouts")
-  public void slowHandler() {
-    AtomicBoolean called = new AtomicBoolean(false);
-    HTTPHandler handler = (req, res) -> {
-      assertNull(req.getContentType());
-
-      // Set the headers first
+  @Test(groups = "timeouts")
+  public void slowHandler() throws Exception {
+    // Use case: A handler that stalls after committing part of its response is evicted as a slow writer, the client
+    // receives the truncated response followed by EOF, and the server still serves the next connection.
+    var called = new AtomicBoolean(false);
+    var clientSawEOF = new CountDownLatch(1);
+    HTTPHandler handler = (_, res) -> {
       res.setContentLength(2L);
       res.setStatus(200);
 
-      // Write a single byte to kick off the write throughput calculations
+      // Commit the preamble and the first byte so the connection enters its write phase.
       var outputStream = res.getOutputStream();
       outputStream.write('4');
-      res.flush(); // Force a write to the client
+      res.flush();
 
-      // Pause on the first request
+      // Stall the first response until the client has observed the eviction.
       if (!called.getAndSet(true)) {
-        println("Pausing for 4 seconds");
-        sleep(4_000);
+        try {
+          clientSawEOF.await(15, TimeUnit.SECONDS);
+        } catch (InterruptedException ignore) {
+        }
       }
 
-      // Write the other byte now
       outputStream.write('2');
     };
 
-    try (var ignore = makeServer("http", handler).withProcessingTimeoutDuration(Duration.ofSeconds(20))
-                                                 .withWriteThroughputCalculationDelayDuration(Duration.ofSeconds(1))
-                                                 .start()) {
-      URI uri = makeURI("http", "");
-      println("Sending first request");
-      var response = new RESTClient<>(String.class, String.class)
-          .url(uri.toString())
-          .connectTimeout(0)
-          .readTimeout(0)
-          .errorResponseHandler(new TextResponseHandler())
-          .successResponseHandler(new TextResponseHandler())
-          .get()
-          .go();
-      println("Got first response");
-
-      if (response.status != 200) {
-        println(response.exception);
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    try (var ignore = makeServer("http", handler, instrumenter)
+        .withProcessingTimeoutDuration(Duration.ofSeconds(20))
+        .withWriteThroughputCalculationDelayDuration(Duration.ofSeconds(1))
+        .start()) {
+      // The first response is cut off after the committed byte when the reaper evicts the stalled writer.
+      try (var socket = makeClientSocket("http")) {
+        socket.setSoTimeout(15_000);
+        socket.getOutputStream().write(keepAliveGet());
+        String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        clientSawEOF.countDown();
+        assertTrue(response.startsWith("HTTP/1.1 200 \r\n"), response);
+        assertTrue(response.endsWith("\r\n\r\n4"), response);
+      } finally {
+        clientSawEOF.countDown();
       }
-      assertEquals(response.status, 200);
-      assertEquals(response.successResponse, "4"); // Only part of the response will be written
 
-      // Make a second call to ensure that the server is still working
-      println("Sending second request");
-      response = new RESTClient<>(String.class, String.class)
-          .url(uri.toString())
-          .connectTimeout(0)
-          .readTimeout(0)
-          .errorResponseHandler(new TextResponseHandler())
-          .successResponseHandler(new TextResponseHandler())
-          .get()
-          .go();
-      println("Got second response");
-
-      if (response.status != 200) {
-        println(response.exception);
+      // A new connection gets the complete response.
+      try (var socket = makeClientSocket("http")) {
+        socket.setSoTimeout(15_000);
+        socket.getOutputStream().write("""
+            GET / HTTP/1.1\r
+            Host: localhost\r
+            Connection: close\r
+            \r
+            """.getBytes(StandardCharsets.UTF_8));
+        String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertTrue(response.startsWith("HTTP/1.1 200 \r\n"), response);
+        assertTrue(response.endsWith("\r\n\r\n42"), response);
       }
-      assertEquals(response.status, 200);
-      assertEquals(response.successResponse, "42");
+
+      // Only the eviction counts as a closed connection; the stalled handler's late write does not count again.
+      assertEquals(instrumenter.getAcceptedRequests(), 2);
+      assertEquals(instrumenter.getClosedConnections(), 1);
     }
   }
 
@@ -1312,5 +1398,13 @@ public class CoreTest extends BaseTest {
       assertEquals(response.statusCode(), 200);
       assertEquals(response.body(), ExpectedResponse);
     }
+  }
+
+  private byte[] keepAliveGet() {
+    return """
+        GET / HTTP/1.1\r
+        Host: localhost\r
+        \r
+        """.getBytes(StandardCharsets.UTF_8);
   }
 }

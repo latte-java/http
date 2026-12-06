@@ -243,6 +243,52 @@ public class HTTPContextTest {
     assertNull(result3, "Should block css/../../secret.txt in resolve()");
   }
 
+  @Test
+  public void nullAppPathIsRejected() {
+    // Use case: Resolving or looking up a null app path fails fast with a NullPointerException rather than resolving
+    // to the base directory.
+    expectThrows(NullPointerException.class, () -> context.resolve(null));
+    expectThrows(NullPointerException.class, () -> context.getResource(null));
+  }
+
+  @Test
+  public void runningServerExposesBaseDirAndContextPath() throws Exception {
+    // Use case: A running server hands every request the server's own HTTPContext, built from the configured base
+    // directory, along with the configured context path, so handlers can resolve files and read shared attributes.
+    var observedContext = new AtomicReference<HTTPContext>();
+    var observedContextPath = new AtomicReference<String>();
+    var observedResource = new AtomicReference<URL>();
+    var observedAttribute = new AtomicReference<Object>();
+    HTTPHandler handler = (req, res) -> {
+      observedContext.set(req.getContext());
+      observedContextPath.set(req.getContextPath());
+      observedResource.set(req.getContext().getResource("css/style.css"));
+      observedAttribute.set(req.getContext().getAttribute("shared"));
+      res.setStatus(200);
+    };
+
+    try (var server = new HTTPServer().withHandler(handler)
+                                      .withBaseDir(tempDir)
+                                      .withContextPath("/app")
+                                      .withListener(new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0))
+                                      .start();
+         var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      // Set an attribute on the server's context before the request arrives.
+      server.getContext().setAttribute("shared", "value");
+
+      socket.setSoTimeout(10_000);
+      socket.getOutputStream().write("GET /app/index.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+      assertTrue(response.startsWith("HTTP/1.1 200 "), response);
+
+      assertSame(observedContext.get(), server.getContext());
+      assertEquals(observedContext.get().baseDir, tempDir);
+      assertEquals(observedContextPath.get(), "/app");
+      assertEquals(observedResource.get(), tempDir.resolve("css/style.css").toUri().toURL());
+      assertEquals(observedAttribute.get(), "value");
+    }
+  }
+
   /**
    * Test URL-encoded path traversal attacks. Attackers often URL-encode the ../ sequences to bypass naive filters.
    */
