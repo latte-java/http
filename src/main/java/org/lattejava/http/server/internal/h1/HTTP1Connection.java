@@ -158,7 +158,10 @@ public class HTTP1Connection extends BaseHTTPConnection {
         // Handle the Expect request header. RFC 9110 §10.1.1 — server MUST respond 417 to any expectation it does not support; we only support 100-continue.
         String expect = request.getHeader(HTTPValues.Headers.Expect);
         if (expect != null) {
-          if (expect.equalsIgnoreCase(HTTPValues.Status.ContinueRequest)) {
+          if (expect.equalsIgnoreCase(HTTPValues.Status.ContinueRequest) && HTTPValues.Protocols.HTTTP1_0.equals(request.getProtocol())) {
+            // RFC 9110 §10.1.1 — a 100-continue expectation on an HTTP/1.0 request MUST be ignored (and §15.2 forbids a 1xx to an
+            // HTTP/1.0 client), so process the request as if the header were absent.
+          } else if (expect.equalsIgnoreCase(HTTPValues.Status.ContinueRequest)) {
             enterWritePhase();
 
             boolean doContinue = handleExpectContinue(request);

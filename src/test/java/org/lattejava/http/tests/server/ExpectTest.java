@@ -156,6 +156,27 @@ public class ExpectTest extends BaseTest {
   }
 
   @Test
+  public void expect_continue_on_http_10_ignored() throws Exception {
+    // Use case: The continue expectation on an HTTP/1.0 request is ignored, so no interim response is sent and the
+    // handler reads the body and answers normally.
+    var body = new AtomicReference<String>();
+    HTTPHandler handler = (req, res) -> {
+      body.set(new String(req.getInputStream().readAllBytes(), StandardCharsets.US_ASCII));
+      res.setStatus(200);
+    };
+
+    try (HTTPServer ignored = makeServer("http", handler).withSendDateHeader(false).start();
+         Socket socket = makeClientSocket("http")) {
+      socket.setSoTimeout((int) Duration.ofSeconds(10).toMillis());
+      var request = "POST / HTTP/1.0\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\nbody";
+      socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+      assertEquals(response, "HTTP/1.1 200 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+      assertEquals(body.get(), "body");
+    }
+  }
+
+  @Test
   public void expect_continue_mixed_case_accepted() throws Exception {
     // Use case: The continue expectation is matched case-insensitively, so the server sends the interim response, then
     // the handler reads the body and responds.
