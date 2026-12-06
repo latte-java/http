@@ -163,6 +163,16 @@ public class SecurityToolsTest extends BaseTest {
     validateCertPath(rootCert, certs);
   }
 
+  @Test
+  public void parseCertificatesWithoutLeaf() throws Exception {
+    // Use case: A chain where every certificate issues another certificate in the chain has no leaf and is rejected
+    // with an explanation.
+    var rootPem = Files.readString(projectDir.resolve("src/test/resources/test-root-ca.pem"));
+
+    var e = expectThrows(IllegalArgumentException.class, () -> SecurityTools.parseCertificates(rootPem + "\n" + rootPem));
+    assertEquals(e.getMessage(), "Unable to find the leaf certificate in the certificate chain. Every certificate in the chain is the issuer of a certificate in the chain.");
+  }
+
   private static boolean hasCause(Throwable t, Class<? extends Throwable> type) {
     for (Throwable cause = t; cause != null; cause = cause.getCause()) {
       if (type.isInstance(cause)) {

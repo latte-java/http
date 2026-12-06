@@ -176,7 +176,8 @@ public final class SecurityTools {
    *
    * @param certs The certificates to re-order.
    * @return An array of {@link Certificate}s ordered from the end-entity through each supplied issuer.
-   * @throws IllegalArgumentException if certs is empty or missing an intermediate issuer cert.
+   * @throws IllegalArgumentException if certs is empty, has no leaf certificate, or is missing an intermediate issuer
+   *                                  cert.
    */
   private static Certificate[] reorderCertificates(Collection<X509Certificate> certs) {
     if (certs.isEmpty()) {
@@ -207,6 +208,10 @@ public final class SecurityTools {
         orderedCerts[0] = cert;
         break;
       }
+    }
+
+    if (orderedCerts[0] == null) {
+      throw new IllegalArgumentException("Unable to find the leaf certificate in the certificate chain. Every certificate in the chain is the issuer of a certificate in the chain.");
     }
 
     // Start at the server cert and add each issuer certificate in order.
