@@ -75,6 +75,8 @@ public class HTTP2HeaderFrameHandler {
       // refused stream. The stream must not be registered at all while draining, so this refusal precedes stream.open().
       try {
         decoder.decode(f.data());
+      } catch (HTTP2FrameReader.HeaderListSizeException e) {
+        return new HTTP2Result.ConnectionError(HTTP2ErrorCode.ENHANCE_YOUR_CALM);
       } catch (IOException e) {
         return new HTTP2Result.ConnectionError(HTTP2ErrorCode.COMPRESSION_ERROR);
       }
@@ -87,6 +89,10 @@ public class HTTP2HeaderFrameHandler {
     List<HPACKDynamicTable.HeaderField> fields;
     try {
       fields = decoder.decode(f.data());
+    } catch (HTTP2FrameReader.HeaderListSizeException e) {
+      // RFC 9113 §10.5.1 — decoding stopped early, so the dynamic table is out of sync and the connection must close.
+      logger.log(Level.DEBUG, "Decoded header list too large on stream [{0}]: [{1}]", stream.streamId(), e.getMessage());
+      return new HTTP2Result.ConnectionError(HTTP2ErrorCode.ENHANCE_YOUR_CALM);
     } catch (IOException e) {
       // RFC 7541 §2.1 / RFC 9113 §4.3 — HPACK decode failure is a connection error, refused stream or not.
       logger.log(Level.DEBUG, "HPACK decode failed on stream [{0}]: [{1}]", stream.streamId(), e.getMessage());
@@ -174,6 +180,10 @@ public class HTTP2HeaderFrameHandler {
     List<HPACKDynamicTable.HeaderField> fields;
     try {
       fields = decoder.decode(f.data());
+    } catch (HTTP2FrameReader.HeaderListSizeException e) {
+      // RFC 9113 §10.5.1 — decoding stopped early, so the dynamic table is out of sync and the connection must close.
+      logger.log(Level.DEBUG, "Decoded header list too large on stream [{0}]: [{1}]", stream.streamId(), e.getMessage());
+      return new HTTP2Result.ConnectionError(HTTP2ErrorCode.ENHANCE_YOUR_CALM);
     } catch (IOException e) {
       // RFC 7541 §2.1 / RFC 9113 §4.3 — HPACK decode failure is a connection error.
       logger.log(Level.DEBUG, "HPACK decode failed on stream [{0}]: [{1}]", stream.streamId(), e.getMessage());

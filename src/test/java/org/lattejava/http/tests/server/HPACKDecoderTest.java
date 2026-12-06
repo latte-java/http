@@ -10,6 +10,7 @@ import module org.testng;
 
 import org.lattejava.http.server.internal.h2.HPACKDecoder;
 import org.lattejava.http.server.internal.h2.HPACKDynamicTable;
+import org.lattejava.http.server.internal.h2.HTTP2FrameReader;
 
 import static org.testng.Assert.*;
 
@@ -149,6 +150,21 @@ public class HPACKDecoderTest {
     byte[] block = {(byte) 0x40, (byte) 0x0A, (byte) 'a', (byte) 'b'};
     var decoder = new HPACKDecoder(new HPACKDynamicTable(4096));
     assertThrows(IOException.class, () -> decoder.decode(block));
+  }
+
+  @Test
+  public void decoded_header_list_at_limit_succeeds() throws Exception {
+    // Use case: A decoded header list exactly at the advertised limit, counting 32 bytes of overhead per field, decodes.
+    // :method GET is 7 + 3 + 32 bytes; sent twice.
+    var decoder = new HPACKDecoder(new HPACKDynamicTable(4096), 84);
+    assertEquals(decoder.decode(new byte[]{(byte) 0x82, (byte) 0x82}).size(), 2);
+  }
+
+  @Test
+  public void decoded_header_list_over_limit_throws() {
+    // Use case: Indexed references that expand past the advertised limit fail with a header list size error.
+    var decoder = new HPACKDecoder(new HPACKDynamicTable(4096), 83);
+    assertThrows(HTTP2FrameReader.HeaderListSizeException.class, () -> decoder.decode(new byte[]{(byte) 0x82, (byte) 0x82}));
   }
 
   @DataProvider

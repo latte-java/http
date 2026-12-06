@@ -532,6 +532,50 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     }
   }
 
+  @Test
+  public void decoded_header_list_exceeding_max_header_list_size_triggers_enhance_your_calm() throws Exception {
+    // Use case: A small header block that expands past the advertised header list limit through repeated dynamic table
+    // references fails the connection with GOAWAY(ENHANCE_YOUR_CALM) and never reaches the handler.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var handlerCalled = new AtomicBoolean(false);
+    HTTPHandler handler = (req, res) -> {
+      handlerCalled.set(true);
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).withMaxRequestHeaderSize(16 * 1024).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      // Build a block under the limit: one large literal added to the dynamic table, then one-byte references to it.
+      var block = new ByteArrayOutputStream();
+      block.writeBytes(MINIMAL_HPACK_GET);
+      block.write(0x40); // literal with incremental indexing, new name
+      block.write(6);
+      block.writeBytes("x-bomb".getBytes(StandardCharsets.US_ASCII));
+      byte[] value = "a".repeat(4000).getBytes(StandardCharsets.US_ASCII);
+      block.write(0x7F); // 7-bit prefixed length that continues
+      int remaining = value.length - 127;
+      while (remaining >= 128) {
+        block.write((remaining & 0x7F) | 0x80);
+        remaining >>>= 7;
+      }
+      block.write(remaining);
+      block.writeBytes(value);
+      for (int i = 0; i < 100; i++) {
+        block.write(0xBE); // the newest dynamic table entry
+      }
+      byte[] payload = block.toByteArray();
+      assertTrue(payload.length < 16 * 1024);
+
+      var out = sock.getOutputStream();
+      writeFrameHeader(out, payload.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
+      out.write(payload);
+      out.flush();
+
+      sock.setSoTimeout(5000);
+      assertEquals(readUntilGoaway(sock.getInputStream()), 0xb /* ENHANCE_YOUR_CALM */);
+      assertFalse(handlerCalled.get());
+    }
+  }
+
   @DataProvider
   public Object[][] malformedHPACKBlocks() {
     return new Object[][]{

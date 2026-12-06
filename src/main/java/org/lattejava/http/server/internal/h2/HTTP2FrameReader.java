@@ -239,7 +239,8 @@ public class HTTP2FrameReader {
 
   /**
    * Thrown when a cumulative header block exceeds the advertised SETTINGS_MAX_HEADER_LIST_SIZE while being assembled
-   * (CVE-2024-27316 guard). The connection handler must respond with GOAWAY(ENHANCE_YOUR_CALM).
+   * (CVE-2024-27316 guard), or by {@link HPACKDecoder} when the decoded header list exceeds it. The connection handler
+   * must respond with GOAWAY(ENHANCE_YOUR_CALM).
    */
   public static class HeaderListSizeException extends IOException {
     public HeaderListSizeException(String message) {
