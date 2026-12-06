@@ -162,7 +162,7 @@ public final class HTTPTools {
 
   /**
    * Parse an Accept-Encoding header value into the list of encodings ordered by RFC 9110 priority — q-value descending,
-   * original-position ascending for ties. Walks the input with indexOf() instead of {@link String#split(String)} +
+   * original-position ascending for ties. A coding with a q-value of zero is not acceptable and is left out. Walks the input with indexOf() instead of {@link String#split(String)} +
    * {@link java.util.TreeSet} + a stream pipeline. The previous implementation showed up at ~17% of CPU and was the top
    * single-source allocator in JFR profiling. Browsers send 1–4 entries with no q-values in the common case; for that
    * path the insertion sort is O(N) over already-sorted weights.
@@ -233,14 +233,17 @@ public final class HTTPTools {
           }
         }
 
-        if (count == cap) {
-          cap *= 2;
-          encodings = Arrays.copyOf(encodings, cap);
-          weights = Arrays.copyOf(weights, cap);
+        // A weight of zero means the coding is not acceptable (RFC 9110 section 12.4.2), so it is left out.
+        if (weight > 0) {
+          if (count == cap) {
+            cap *= 2;
+            encodings = Arrays.copyOf(encodings, cap);
+            weights = Arrays.copyOf(weights, cap);
+          }
+          encodings[count] = value.substring(start, encEnd);
+          weights[count] = weight;
+          count++;
         }
-        encodings[count] = value.substring(start, encEnd);
-        weights[count] = weight;
-        count++;
       }
 
       if (comma < 0) {
