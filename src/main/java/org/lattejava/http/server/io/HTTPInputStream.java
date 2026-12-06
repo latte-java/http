@@ -43,6 +43,8 @@ public class HTTPInputStream extends InputStream {
 
   private final int maxRequestChunkSize;
 
+  private final int maxRequestHeaderSize;
+
   private final int maximumBytesToDrain;
 
   private final long maximumContentLength;
@@ -73,6 +75,7 @@ public class HTTPInputStream extends InputStream {
     this.pushbackInputStream = pushbackInputStream;
     this.chunkedBufferSize = configuration.getHTTP1Configuration().getChunkedBufferSize();
     this.maxRequestChunkSize = configuration.getHTTP1Configuration().getMaxRequestChunkSize();
+    this.maxRequestHeaderSize = configuration.getMaxRequestHeaderSize();
     this.maximumBytesToDrain = configuration.getMaxBytesToDrain();
     this.maximumContentLength = maximumContentLength;
   }
@@ -89,6 +92,7 @@ public class HTTPInputStream extends InputStream {
     this.pushbackInputStream = null;
     this.chunkedBufferSize = 0;
     this.maxRequestChunkSize = 0;
+    this.maxRequestHeaderSize = 0;
     this.maximumBytesToDrain = 0;
     this.maximumContentLength = 0;
   }
@@ -207,7 +211,7 @@ public class HTTPInputStream extends InputStream {
       // the request we would have removed Content-Length during validation to remove ambiguity. See HTTP1Connection.validatePreamble.
       if (request.isChunked()) {
         logger.log(Level.TRACE, "Client indicated it was sending an entity-body in the request. Handling body using chunked encoding.");
-        ChunkedInputStream chunked = new ChunkedInputStream(pushbackInputStream, chunkedBufferSize, maxRequestChunkSize);
+        ChunkedInputStream chunked = new ChunkedInputStream(pushbackInputStream, chunkedBufferSize, maxRequestChunkSize, maxRequestHeaderSize);
         chunkedDelegate = chunked;
         delegate = chunked;
         if (instrumenter != null) {

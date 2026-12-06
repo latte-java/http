@@ -32,6 +32,9 @@ public class ChunkedInputStream extends InputStream {
   // See docs/design/2026-04-20-audit.md Vuln 2.
   private static final int MaxHeaderSizeHexLength = 7;
 
+  private static final Set<ChunkedBodyState> ChunkExtensionStates = EnumSet.of(ChunkedBodyState.ChunkExtensionStart,
+      ChunkedBodyState.ChunkExtensionName, ChunkedBodyState.ChunkExtensionValueSep, ChunkedBodyState.ChunkExtensionValue);
+
   private final byte[] b1 = new byte[1];
 
   private final byte[] buffer;
@@ -41,6 +44,8 @@ public class ChunkedInputStream extends InputStream {
   private final StringBuilder headerSizeHex = new StringBuilder();
 
   private final int maxChunkSize;
+
+  private final int maxMetadataSize;
 
   private int bufferIndex;
 
@@ -52,14 +57,38 @@ public class ChunkedInputStream extends InputStream {
 
   private int chunkSize;
 
+  private int metadataBytes;
+
   private ChunkedBodyState state = ChunkedBodyState.ChunkSize;
 
   private Map<String, List<String>> trailers;
 
+  /**
+   * Creates a chunked input stream with no limit on the size of chunk extensions and trailers.
+   *
+   * @param delegate     The stream to read the chunked body from.
+   * @param bufferSize   The size of the read buffer.
+   * @param maxChunkSize The maximum size of a single chunk.
+   */
   public ChunkedInputStream(PushbackInputStream delegate, int bufferSize, int maxChunkSize) {
+    this(delegate, bufferSize, maxChunkSize, -1);
+  }
+
+  /**
+   * Creates a chunked input stream.
+   *
+   * @param delegate        The stream to read the chunked body from.
+   * @param bufferSize      The size of the read buffer.
+   * @param maxChunkSize    The maximum size of a single chunk.
+   * @param maxMetadataSize The maximum number of bytes of chunk extensions and trailer section combined, across the
+   *                        whole body, or -1 for no limit. Neither counts toward the body size, so this keeps them from
+   *                        growing without bound. Exceeding it throws a {@link RequestHeadersTooLargeException}.
+   */
+  public ChunkedInputStream(PushbackInputStream delegate, int bufferSize, int maxChunkSize, int maxMetadataSize) {
     this.delegate = delegate;
     this.buffer = new byte[bufferSize];
     this.maxChunkSize = maxChunkSize;
+    this.maxMetadataSize = maxMetadataSize;
   }
 
   public Map<String, List<String>> getTrailers() {
@@ -158,7 +187,12 @@ public class ChunkedInputStream extends InputStream {
           int remainingInBuffer = bufferLength - bufferIndex;
           lengthToCopy = Math.min(Math.min(chunkBytesRemaining, remainingInBuffer), dEnd - dIndex);
         } else {
-          // Nothing to do, continue to the next state.
+          // Nothing to do, continue to the next state. Chunk extensions are parsed and discarded, but they still count
+          // toward the metadata limit so an endless extension can't hold the request open.
+          if (ChunkExtensionStates.contains(nextState)) {
+            countMetadataBytes(1);
+          }
+
           state = nextState;
           bufferIndex++;
           continue;
@@ -218,11 +252,20 @@ public class ChunkedInputStream extends InputStream {
         }
       }
 
-      bufferIndex += parser.feed(buffer, bufferIndex, bufferLength - bufferIndex, consumer);
+      int consumed = parser.feed(buffer, bufferIndex, bufferLength - bufferIndex, consumer);
+      bufferIndex += consumed;
+      countMetadataBytes(consumed);
     }
 
     // Anything past the trailer section's terminating CRLF belongs to the next message; push it back to the delegate.
     pushBackOverReadBytes();
+  }
+
+  private void countMetadataBytes(int count) {
+    metadataBytes += count;
+    if (maxMetadataSize != -1 && metadataBytes > maxMetadataSize) {
+      throw new RequestHeadersTooLargeException(maxMetadataSize, "The maximum size of the chunk extensions and trailers in a chunked request body has been exceeded. The maximum size is [" + maxMetadataSize + "] bytes.");
+    }
   }
 
   private void pushBackOverReadBytes() {

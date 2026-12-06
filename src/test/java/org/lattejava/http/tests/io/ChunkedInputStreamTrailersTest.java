@@ -82,4 +82,50 @@ public class ChunkedInputStreamTrailersTest {
     assertEquals(chunked.getTrailers().get("x-checksum"), List.of("abc123"));
     assertEquals(chunked.getTrailers().get("x-other"), List.of("42"));
   }
+
+  @Test
+  public void trailer_section_limited_to_metadata_size() throws Exception {
+    // Use case: A trailer section exactly at the metadata limit is accepted, and one byte more is rejected with a
+    // request-headers-too-large error.
+    String trailerSection = "X-Checksum: abc123\r\n\r\n";
+    int limit = trailerSection.length();
+
+    var atLimit = chunked("5\r\nhello\r\n0\r\n" + trailerSection, limit);
+    assertEquals(new String(atLimit.readAllBytes()), "hello");
+    assertEquals(atLimit.getTrailers().get("x-checksum"), List.of("abc123"));
+
+    var overLimit = chunked("5\r\nhello\r\n0\r\n" + trailerSection, limit - 1);
+    var e = expectThrows(RequestHeadersTooLargeException.class, overLimit::readAllBytes);
+    assertEquals(e.getStatus(), 431);
+    assertEquals(e.maximumRequestHeadersSize, limit - 1);
+  }
+
+  @Test
+  public void chunk_extensions_count_toward_metadata_size() throws Exception {
+    // Use case: Chunk extension bytes across all chunks count toward the same limit as trailers, so a body is accepted
+    // at the limit and rejected one byte past it.
+    String extension = ";name=value";
+    String wire = "5" + extension + "\r\nhello\r\n5" + extension + "\r\nworld\r\n0\r\n\r\n";
+    // Both extensions plus the trailer section's terminating CRLF.
+    int limit = extension.length() * 2 + 2;
+
+    assertEquals(new String(chunked(wire, limit).readAllBytes()), "helloworld");
+
+    var e = expectThrows(RequestHeadersTooLargeException.class, () -> chunked(wire, limit - 1).readAllBytes());
+    assertEquals(e.getStatus(), 431);
+  }
+
+  @Test
+  public void metadata_size_unlimited() throws Exception {
+    // Use case: With no metadata limit, a trailer section far larger than any read buffer is accepted.
+    String value = "a".repeat(64 * 1024);
+    var chunked = chunked("5\r\nhello\r\n0\r\nX-Big: " + value + "\r\n\r\n", -1);
+    assertEquals(new String(chunked.readAllBytes()), "hello");
+    assertEquals(chunked.getTrailers().get("x-big"), List.of(value));
+  }
+
+  private ChunkedInputStream chunked(String wire, int maxMetadataSize) {
+    var pushback = new PushbackInputStream(new ByteArrayInputStream(wire.getBytes(StandardCharsets.US_ASCII)), null);
+    return new ChunkedInputStream(pushback, 1024, 1_000_000, maxMetadataSize);
+  }
 }
