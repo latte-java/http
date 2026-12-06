@@ -110,7 +110,7 @@ target(name: "test", description: "Runs the project's tests", dependsOn: ["build
 }
 
 target(name: "int-h2spec", description: "Runs the h2spec conformance suite", dependsOn: ["build"]) {
-  exec(["./tools/install-h2spec.sh"])
+  file.execute(cmd: "./tools/install-h2spec.sh")
   javaTestNG.test(groups: ["h2spec"])
 }
 
