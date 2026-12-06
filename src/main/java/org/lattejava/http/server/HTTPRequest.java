@@ -1113,14 +1113,14 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   }
 
   /**
-   * Returns the port for this request. If an {@code X-Forwarded-Port} header is present, its value is parsed and
-   * returned; otherwise the raw connection port is returned.
+   * Returns the port for this request. If an {@code X-Forwarded-Port} header is present and holds a valid port number
+   * (1-65535, digits only), that value is returned; otherwise the raw connection port is returned.
    *
    * @return The port.
    */
   public int getPort() {
-    String xPort = getHeader(HTTPValues.Headers.XForwardedPort);
-    return xPort == null ? port : Integer.parseInt(xPort);
+    int xPort = getForwardedPort();
+    return xPort == -1 ? port : xPort;
   }
 
   /**
@@ -1838,6 +1838,29 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   }
 
   /**
+   * Parses the {@code X-Forwarded-Port} header.
+   *
+   * @return The port, or -1 if the header is missing or isn't a port number between 1 and 65535 made only of digits.
+   */
+  private int getForwardedPort() {
+    String xPort = getHeader(HTTPValues.Headers.XForwardedPort);
+    if (xPort == null || xPort.isEmpty() || xPort.length() > 5) {
+      return -1;
+    }
+
+    int value = 0;
+    for (int i = 0; i < xPort.length(); i++) {
+      char c = xPort.charAt(i);
+      if (c < '0' || c > '9') {
+        return -1;
+      }
+      value = value * 10 + (c - '0');
+    }
+
+    return value >= 1 && value <= 65535 ? value : -1;
+  }
+
+  /**
    * Try and infer the port if the X-Forwarded-Port header is not present.
    *
    * @return the server port
@@ -1851,8 +1874,8 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
     // See if we can infer a better choice for the port than the current serverPort.
 
-    // If we already have an X-Forwarded-Port header, nothing to do here.
-    if (getHeader(HTTPValues.Headers.XForwardedPort) != null) {
+    // If we already have a valid X-Forwarded-Port header, nothing to do here.
+    if (getForwardedPort() != -1) {
       return serverPort;
     }
 

@@ -739,6 +739,29 @@ public class HTTPRequestTest {
   }
 
   @Test
+  public void getPortIgnoresInvalidForwardedPort() {
+    // Use case: An X-Forwarded-Port value that isn't a valid port number is ignored, so the port and base URL come
+    // from the connection instead of throwing.
+    for (String invalid : List.of("abc", "", "+443", "-1", "0", "65536", "99999999999", "44 3")) {
+      HTTPRequest request = new HTTPRequest();
+      request.setScheme("http");
+      request.setHost("localhost");
+      request.setPort(8080);
+      request.setHeader(HTTPValues.Headers.XForwardedPort, invalid);
+      assertEquals(request.getPort(), 8080, invalid);
+      assertEquals(request.getBaseURL(), "http://localhost:8080", invalid);
+    }
+
+    // The boundaries of the valid range are still honored.
+    HTTPRequest request = new HTTPRequest();
+    request.setPort(8080);
+    request.setHeader(HTTPValues.Headers.XForwardedPort, "1");
+    assertEquals(request.getPort(), 1);
+    request.setHeader(HTTPValues.Headers.XForwardedPort, "65535");
+    assertEquals(request.getPort(), 65535);
+  }
+
+  @Test
   public void getHost() {
     // Single host
     assertGetHost("acme.com", "acme.com");
