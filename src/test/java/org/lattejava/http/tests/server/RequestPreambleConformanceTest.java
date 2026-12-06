@@ -5,6 +5,7 @@
 package org.lattejava.http.tests.server;
 
 import module java.base;
+import module org.lattejava.http;
 import module org.testng;
 
 import static org.testng.Assert.*;
@@ -48,6 +49,28 @@ public class RequestPreambleConformanceTest extends BaseSocketTest {
         \r
         """
     ).expectResponseSubstring("HTTP/1.1 200 ");
+  }
+
+  @Test
+  public void method_is_case_sensitive() throws Exception {
+    // Use case: The method token reaches the handler exactly as sent, so a lowercase method isn't treated as the
+    // standard uppercase method.
+    var method = new AtomicReference<HTTPMethod>();
+    withRequest("""
+        get / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Length: 0\r
+        \r
+        """
+    ).withHandler((req, res) -> {
+      method.set(req.getMethod());
+      res.setStatus(200);
+    }).expectResponseSubstring("HTTP/1.1 200 ");
+    assertEquals(method.get().name(), "get");
+    assertFalse(method.get().is(HTTPMethod.GET));
+
+    // Standard names still resolve to the shared constants.
+    assertSame(HTTPMethod.of("GET"), HTTPMethod.GET);
   }
 
   @Test
