@@ -121,6 +121,24 @@ public class CoreTest extends BaseTest {
     }
   }
 
+  @Test
+  public void startAfterBindFailure() throws Exception {
+    // Use case: After start() fails because the port is taken, calling start() again once the port is free binds the
+    // listener and serves requests.
+    var server = makeServer("http", (_, res) -> res.setStatus(200)).withSendDateHeader(false);
+    try (var blocker = new ServerSocket(4242)) {
+      var e = expectThrows(IllegalStateException.class, server::start);
+      assertTrue(e.getCause().getMessage().contains("Address already in use"), e.getCause().getMessage());
+    }
+
+    try (var ignore = server.start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(5_000);
+      socket.getOutputStream().write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+      assertEquals(new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII), "HTTP/1.1 200 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+      assertEquals(server.getActualPort(), 4242);
+    }
+  }
+
   @Test(enabled = false)
   public void certificateChain() throws Exception {
     HTTPHandler handler = (_, res) -> {

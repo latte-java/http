@@ -131,8 +131,10 @@ public class HTTPServer implements Closeable, Configurable<HTTPServer> {
     } catch (Exception e) {
       logger.log(Level.ERROR, "Unable to start the HTTP server because one of the listeners threw an exception.", e);
 
-      // Clean up the threads that did start
+      // Clean up the threads that did start, and reset so a later start() can try again instead of returning early.
       close();
+      servers.clear();
+      context = null;
 
       throw new IllegalStateException("Unable to start the HTTP server because one of the listeners threw an exception.", e);
     }
