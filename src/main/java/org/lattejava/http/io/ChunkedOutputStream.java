@@ -76,8 +76,9 @@ public class ChunkedOutputStream extends OutputStream {
   @Override
   public void write(byte[] b, int offset, int length) throws IOException {
     int index = offset;
-    while (index < length) {
-      int wrote = Math.min(buffer.length - bufferIndex, length - index);
+    int end = offset + length;
+    while (index < end) {
+      int wrote = Math.min(buffer.length - bufferIndex, end - index);
       System.arraycopy(b, index, buffer, bufferIndex, wrote);
       bufferIndex += wrote;
       index += wrote;
@@ -90,8 +91,9 @@ public class ChunkedOutputStream extends OutputStream {
 
   @Override
   public void write(int b) throws IOException {
-    if (bufferIndex < buffer.length) {
-      buffer[bufferIndex++] = (byte) b;
+    buffer[bufferIndex++] = (byte) b;
+    if (bufferIndex >= buffer.length) {
+      flush();
     }
   }
 }

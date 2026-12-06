@@ -177,6 +177,60 @@ public class ChunkedTest extends BaseTest {
   }
 
   @Test(dataProvider = "schemes")
+  public void chunkedResponseSingleByteWritesPastChunkSize(String scheme) throws Exception {
+    // Use case: Single-byte writes that fill the response chunk buffer more than once all reach the client in order.
+    int size = new HTTP1Configuration().getMaxResponseChunkSize() * 2 + 10;
+    byte[] expected = new byte[size];
+    for (int i = 0; i < size; i++) {
+      expected[i] = (byte) ('a' + (i % 26));
+    }
+
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(200);
+      OutputStream outputStream = res.getOutputStream();
+      for (byte b : expected) {
+        outputStream.write(b);
+      }
+      outputStream.close();
+    };
+
+    try (var client = makeClient(scheme, null); var ignore = makeServer(scheme, handler).start()) {
+      var response = client.send(HttpRequest.newBuilder().uri(makeURI(scheme, "")).GET().build(), _ -> HttpResponse.BodySubscribers.ofByteArray());
+      assertEquals(response.statusCode(), 200);
+      assertEquals(response.body(), expected);
+    }
+  }
+
+  @Test(dataProvider = "schemes")
+  public void chunkedResponseWriteWithOffset(String scheme) throws Exception {
+    // Use case: Writing a slice of an array that starts past index zero sends exactly that slice, both when it fits in
+    // the chunk buffer and when it spans several chunks.
+    int chunkSize = new HTTP1Configuration().getMaxResponseChunkSize();
+    byte[] source = new byte[chunkSize * 3];
+    for (int i = 0; i < source.length; i++) {
+      source[i] = (byte) ('a' + (i % 26));
+    }
+
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(200);
+      OutputStream outputStream = res.getOutputStream();
+      outputStream.write(source, 5, 10);
+      outputStream.write(source, 7, chunkSize * 2);
+      outputStream.close();
+    };
+
+    var expected = new ByteArrayOutputStream();
+    expected.write(source, 5, 10);
+    expected.write(source, 7, chunkSize * 2);
+
+    try (var client = makeClient(scheme, null); var ignore = makeServer(scheme, handler).start()) {
+      var response = client.send(HttpRequest.newBuilder().uri(makeURI(scheme, "")).GET().build(), _ -> HttpResponse.BodySubscribers.ofByteArray());
+      assertEquals(response.statusCode(), 200);
+      assertEquals(response.body(), expected.toByteArray());
+    }
+  }
+
+  @Test(dataProvider = "schemes")
   public void chunkedResponseRestify(String scheme) {
     String html = """
         Success!
