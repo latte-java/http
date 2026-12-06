@@ -490,6 +490,25 @@ public class HTTP11SocketTest extends BaseSocketTest {
     assertEquals(headerValues.get(), List.of("session=first; theme=dark", "session=second"));
   }
 
+  @Test
+  public void signed_content_length() throws Exception {
+    // Use case: A Content-Length with a sign character isn't all digits, so the request is rejected with 400 and the
+    // connection is closed.
+    withRequest("""
+        GET / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Type: plain/text\r
+        Content-Length: +{contentLength}\r
+        \r
+        {body}"""
+    ).expectResponse("""
+        HTTP/1.1 400 \r
+        connection: close\r
+        content-length: 0\r
+        \r
+        """);
+  }
+
   @Test(invocationCount = 100)
   public void duplicate_host_header() throws Exception {
     // Duplicate Host header

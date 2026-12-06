@@ -556,6 +556,42 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
     }
   }
 
+  @Test
+  public void content_length_with_sign_triggers_rst_stream() throws Exception {
+    // Use case: A content-length with a sign character isn't all digits, so the stream is reset with PROTOCOL_ERROR
+    // and the handler never runs.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var handlerCalled = new AtomicBoolean(false);
+    HTTPHandler handler = (_, res) -> {
+      handlerCalled.set(true);
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).start()) {
+      try (var sock = openH2CConnection(server.getActualPort())) {
+        var out = sock.getOutputStream();
+
+        // HEADERS for a POST with a signed content-length, followed by a matching DATA frame.
+        byte[] block = hpackExact(List.of(
+            new HPACKDynamicTable.HeaderField(":method", "POST"),
+            new HPACKDynamicTable.HeaderField(":path", "/"),
+            new HPACKDynamicTable.HeaderField(":scheme", "http"),
+            new HPACKDynamicTable.HeaderField(":authority", "localhost"),
+            new HPACKDynamicTable.HeaderField("content-length", "+3")
+        ));
+        writeFrameHeader(out, block.length, 0x1, 0x4 /* END_HEADERS only */, 1);
+        out.write(block);
+        byte[] data = {1, 2, 3};
+        writeFrameHeader(out, data.length, 0x0, 0x1 /* END_STREAM */, 1);
+        out.write(data);
+        out.flush();
+
+        sock.setSoTimeout(5000);
+        assertEquals(readUntilRstStream(sock.getInputStream()), 0x1);
+        assertFalse(handlerCalled.get());
+      }
+    }
+  }
+
   /**
    * RFC 9113 §8.1.2.6 sanity check — content-length declared as 5 with exactly 5-byte DATA payload MUST succeed and
    * return a 200 response.

@@ -161,6 +161,30 @@ public final class HTTPTools {
   }
 
   /**
+   * Parses a Content-Length field value. RFC 9110 §8.6 only allows {@code 1*DIGIT}, so signs, whitespace, and non-ASCII
+   * digits are rejected even though {@link Long#parseLong(String)} accepts some of them.
+   *
+   * @param value The field value.
+   * @return The content length.
+   * @throws NumberFormatException If the value is empty, contains anything other than ASCII digits, or overflows a
+   *                               long.
+   */
+  public static long parseContentLength(String value) {
+    if (value == null || value.isEmpty()) {
+      throw new NumberFormatException("Empty Content-Length");
+    }
+
+    for (int i = 0; i < value.length(); i++) {
+      char c = value.charAt(i);
+      if (c < '0' || c > '9') {
+        throw new NumberFormatException("Invalid Content-Length [" + value + "]");
+      }
+    }
+
+    return Long.parseLong(value);
+  }
+
+  /**
    * Parse an Accept-Encoding header value into the list of encodings ordered by RFC 9110 priority — q-value descending,
    * original-position ascending for ties. A coding with a q-value of zero is not acceptable and is left out. Walks the
    * input with indexOf() instead of {@link String#split(String)} + {@link java.util.TreeSet} + a stream pipeline. The

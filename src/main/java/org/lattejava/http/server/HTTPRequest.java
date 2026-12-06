@@ -1762,7 +1762,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
           contentLength = null;
         } else {
           try {
-            contentLength = Long.parseLong(value);
+            contentLength = HTTPTools.parseContentLength(value);
           } catch (NumberFormatException e) {
             contentLength = null;
           }

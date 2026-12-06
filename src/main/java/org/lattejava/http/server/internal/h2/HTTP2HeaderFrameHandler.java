@@ -121,16 +121,10 @@ public class HTTP2HeaderFrameHandler {
     for (var field : fields) {
       if (field.name().equals("content-length")) {
         try {
-          long cl = Long.parseLong(field.value());
-          if (cl < 0) {
-            // RFC 9113 §8.1.2.6 — negative content-length is malformed; stream error PROTOCOL_ERROR.
-            logger.log(Level.DEBUG, "Negative content-length [{0}] on stream [{1}]", cl, stream.streamId());
-            stream.deregister();
-            return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
-          }
-          stream.setDeclaredContentLength(cl);
+          stream.setDeclaredContentLength(HTTPTools.parseContentLength(field.value()));
         } catch (NumberFormatException e) {
-          // RFC 9113 §8.1.2.6 — unparseable content-length is a stream error of type PROTOCOL_ERROR.
+          // RFC 9113 §8.1.2.6 — a content-length that isn't all digits (signed, negative, or unparseable) is a stream
+          // error of type PROTOCOL_ERROR.
           logger.log(Level.DEBUG, "Malformed content-length [{0}] on stream [{1}]", field.value(), stream.streamId());
           stream.deregister();
           return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
