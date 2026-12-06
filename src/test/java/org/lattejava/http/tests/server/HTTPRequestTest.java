@@ -672,6 +672,24 @@ public class HTTPRequestTest {
   }
 
   @Test
+  public void repeatedEncodingHeaderLinesCombine() {
+    // Use case: Repeated Content-Encoding and Accept-Encoding lines combine like one comma-separated line instead of the
+    // last line replacing the earlier ones.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.ContentEncoding, "deflate");
+    request.addHeader(HTTPValues.Headers.ContentEncoding, "x-gzip, gzip");
+    assertEquals(request.getContentEncodings(), List.of("deflate", "gzip", "gzip"));
+
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "deflate;q=0.5");
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "deflate"));
+
+    // Setting the header replaces every earlier line.
+    request.setHeader(HTTPValues.Headers.ContentEncoding, "gzip");
+    assertEquals(request.getContentEncodings(), List.of("gzip"));
+  }
+
+  @Test
   public void decodeHeaders() {
     HTTPRequest request = new HTTPRequest();
     request.setHeader("coNTent-LENGTH", "42");

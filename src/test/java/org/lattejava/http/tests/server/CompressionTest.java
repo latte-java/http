@@ -650,6 +650,30 @@ public class CompressionTest extends BaseTest {
     }
   }
 
+  @Test
+  public void repeatedContentEncodingLinesDecodeEachEncoding() throws Exception {
+    // Use case: A body encoded twice and labeled with one Content-Encoding line per encoding is decoded twice, the same
+    // as when both encodings are listed on one line.
+    var received = new AtomicReference<String>();
+    HTTPHandler handler = (req, res) -> {
+      received.set(new String(req.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+      res.setStatus(200);
+    };
+
+    byte[] body = gzip(deflate("Hello world!".getBytes(StandardCharsets.UTF_8)));
+    try (var ignore = makeServer("http", handler).start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+      var out = socket.getOutputStream();
+      out.write(("POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Encoding: deflate\r\nContent-Encoding: gzip\r\nContent-Length: " + body.length + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+      out.write(body);
+      out.flush();
+
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+      assertTrue(response.startsWith("HTTP/1.1 200 "), response);
+      assertEquals(received.get(), "Hello world!");
+    }
+  }
+
   @Test(dataProvider = "schemes")
   public void xGzipAcceptEncoding(String scheme) throws Exception {
     // Use case: A client that only accepts the x-gzip alias gets a gzip-compressed response.
