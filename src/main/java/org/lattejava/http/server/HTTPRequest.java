@@ -1407,7 +1407,8 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    * <p>
    * This method will account for HTTP 1.0 and 1.1 protocol versions. In HTTP 1.0, you must explicitly ask for a
    * persistent connection, and in HTTP 1.1 it is on by default, and you must request for it to be disabled by providing
-   * the <code>Connection: close</code> request header.
+   * the <code>Connection: close</code> request header. An HTTP 1.0 request that carries {@code Transfer-Encoding} is
+   * never kept alive, because RFC 9112 §6.1 requires its framing to be treated as faulty and the connection closed.
    *
    * @return True if the Connection header is missing or not `Close`.
    */
@@ -1422,7 +1423,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
     if (HTTPValues.Protocols.HTTTP1_0.equals(protocol)) {
       // HTTP/1.0 requires the client to ask explicitly for keep-alive. Some load testing frameworks still use HTTP/1.0, so this path
       // matters for benchmark accuracy.
-      return tokens.contains(HTTPValues.Connections.KeepAlive);
+      return tokens.contains(HTTPValues.Connections.KeepAlive) && getHeader(HTTPValues.Headers.TransferEncoding) == null;
     }
 
     return !tokens.contains(HTTPValues.Connections.Close);
