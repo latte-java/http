@@ -90,6 +90,13 @@ public class HTTP2FrameWriter {
     buffer[3] = (byte) type;
     buffer[4] = (byte) flags;
     writeInt32(buffer, 5, streamId & 0x7FFFFFFF);
+    if (9 + len > buffer.length) {
+      // The buffer was sized during the handshake. A peer that raises SETTINGS_MAX_FRAME_SIZE afterwards receives DATA
+      // frames larger than the buffer, so write the payload straight from the source instead of copying it in.
+      out.write(buffer, 0, 9);
+      out.write(src, srcOff, len);
+      return;
+    }
     System.arraycopy(src, srcOff, buffer, 9, len);
     out.write(buffer, 0, 9 + len);
   }

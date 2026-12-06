@@ -1180,6 +1180,50 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
    * PRIORITY frame, then a valid HEADERS request. The server should respond successfully.
    */
   @Test
+  public void peer_raising_max_frame_size_after_handshake_receives_full_response() throws Exception {
+    // Use case: A peer that raises SETTINGS_MAX_FRAME_SIZE after the handshake receives the whole response body in
+    // DATA frames larger than the handshake-time frame buffer.
+    int size = 60_000;
+    HTTPHandler handler = (req, res) -> {
+      res.setStatus(200);
+      res.getOutputStream().write(new byte[size]);
+      res.getOutputStream().close();
+    };
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Raise SETTINGS_MAX_FRAME_SIZE above the default, then request the body.
+      writeFrameHeader(out, 6, 0x4 /* SETTINGS */, 0, 0);
+      out.write(new byte[]{0, 0x5, 0, 0x1, 0, 0});
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+
+      // Collect DATA until END_STREAM.
+      long received = 0;
+      int largestFrame = 0;
+      while (true) {
+        int[] header = readFrameHeader(in);
+        in.readNBytes(header[3]);
+        assertNotEquals(header[0], 0x7 /* GOAWAY */);
+        if (header[0] == 0x0 /* DATA */) {
+          received += header[3];
+          largestFrame = Math.max(largestFrame, header[3]);
+          if ((header[1] & 0x1) != 0) {
+            break;
+          }
+        }
+      }
+      assertEquals(received, size);
+      assertTrue(largestFrame > 16_384, "Expected a DATA frame larger than the default max frame size; largest was [" + largestFrame + "]");
+    }
+  }
+
+  @Test
   public void priority_frame_silently_ignored() throws Exception {
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
