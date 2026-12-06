@@ -18,7 +18,8 @@ package org.lattejava.http.io;
 import module java.base;
 
 /**
- * A filter InputStream that reads a fixed length body.
+ * A filter InputStream that reads a fixed length body. Bytes read past the end of the body are pushed back to the
+ * delegate, and an {@link EOFException} is thrown if the delegate ends before the full body has been read.
  *
  * @author Daniel DeGroff
  */
@@ -41,12 +42,17 @@ public class FixedLengthInputStream extends InputStream {
     }
 
     int read = delegate.read(b, off, len);
+    if (read < 0) {
+      // RFC 9112 §8: a message that ends before Content-Length bytes arrive is incomplete, not a shorter body.
+      throw new EOFException("Unexpected end of stream with [" + bytesRemaining + "] bytes of the fixed length body remaining.");
+    }
+
     int reportBytesRead = read;
     if (read > 0) {
       int extraBytes = (int) (read - bytesRemaining);
       if (extraBytes > 0) {
         reportBytesRead -= extraBytes;
-        delegate.push(b, (int) bytesRemaining, extraBytes);
+        delegate.push(b, off + (int) bytesRemaining, extraBytes);
       }
 
       bytesRemaining -= reportBytesRead;

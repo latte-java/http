@@ -170,6 +170,70 @@ public class HTTPInputStreamTest extends BaseTest {
     assertReadWithPushback(bytes, content, contentLength, nextRequestBytes, request);
   }
 
+  @Test
+  public void read_fixedLength_withOffset_pushesBackTheRightBytes() throws Exception {
+    // Use case: A read into a non-zero offset that runs past the end of a fixed length body returns only the body and
+    // pushes back exactly the bytes of the next request.
+    String content = "These pretzels are making me thirsty.";
+    String nextRequest = "GET / HTTP/1.1\r\n";
+    byte[] bytes = (content + nextRequest).getBytes(StandardCharsets.UTF_8);
+
+    HTTPRequest request = new HTTPRequest();
+    request.setHeader(HTTPValues.Headers.ContentLength, String.valueOf(content.length()));
+    PushbackInputStream pushbackInputStream = new PushbackInputStream(new ByteArrayInputStream(bytes), null);
+    HTTPInputStream httpInputStream = new HTTPInputStream(new HTTPServerConfiguration(), request, pushbackInputStream, -1);
+
+    // Read the whole body and the next request into the buffer past a non-zero offset.
+    int offset = 7;
+    byte[] buffer = new byte[bytes.length + offset];
+    int read = httpInputStream.read(buffer, offset, bytes.length);
+    assertEquals(read, content.length());
+    assertEquals(new String(buffer, offset, read, StandardCharsets.UTF_8), content);
+    assertEquals(httpInputStream.read(buffer), -1);
+
+    // The pushed-back bytes are the start of the next request.
+    byte[] leftOver = new byte[100];
+    int leftOverRead = pushbackInputStream.read(leftOver);
+    assertEquals(new String(leftOver, 0, leftOverRead, StandardCharsets.UTF_8), nextRequest);
+  }
+
+  @Test
+  public void read_fixedLength_truncated() throws Exception {
+    // Use case: A fixed length body that ends before Content-Length bytes arrive is reported as an EOFException, not
+    // as a complete shorter body.
+    HTTPRequest request = new HTTPRequest();
+    request.setHeader(HTTPValues.Headers.ContentLength, "100");
+    PushbackInputStream pushbackInputStream = new PushbackInputStream(new ByteArrayInputStream(new byte[50]), null);
+    HTTPInputStream httpInputStream = new HTTPInputStream(new HTTPServerConfiguration(), request, pushbackInputStream, -1);
+
+    var e = expectThrows(EOFException.class, httpInputStream::readAllBytes);
+    assertEquals(e.getMessage(), "Unexpected end of stream with [50] bytes of the fixed length body remaining.");
+  }
+
+  @Test
+  public void read_fixedLength_truncatedByClient() throws Exception {
+    // Use case: A client that closes its side of the connection partway through a fixed length body causes the
+    // handler's read to fail with an EOFException.
+    var observed = new CompletableFuture<Object>();
+    HTTPHandler handler = (req, res) -> {
+      try {
+        observed.complete(req.getInputStream().readAllBytes().length);
+      } catch (IOException e) {
+        observed.complete(e);
+      }
+      res.setStatus(200);
+    };
+
+    try (var server = makeServer("http", handler).start(); var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      // Send half of the declared body, then close the write side.
+      socket.getOutputStream().write(("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n" + "x".repeat(50)).getBytes(StandardCharsets.US_ASCII));
+      socket.getOutputStream().flush();
+      socket.shutdownOutput();
+
+      assertTrue(observed.get(5, TimeUnit.SECONDS) instanceof EOFException, "Handler observed [" + observed.getNow(null) + "]");
+    }
+  }
+
   private HTTPInputStream compressedBody(byte[] compressed, long maximumContentLength) {
     HTTPRequest request = new HTTPRequest();
     request.setHeader(HTTPValues.Headers.ContentEncoding, HTTPValues.ContentEncodings.Gzip);
