@@ -94,15 +94,16 @@ public class HTTPResponse {
   }
 
   /**
-   * Adds a single trailer field to be emitted after the response body. Forbidden trailers (per RFC 9110 §6.5) are
-   * rejected with {@link IllegalArgumentException}. Trailers are emitted only if the client signaled support via
-   * {@code TE: trailers} ({@link HTTPRequest#acceptsTrailers()}).
+   * Adds a single trailer field to be emitted after the response body. Forbidden trailers (per RFC 9110 §6.5), names
+   * that aren't tokens, and values containing CR, LF, or NUL are rejected with {@link IllegalArgumentException}.
+   * Trailers are emitted only if the client signaled support via {@code TE: trailers}
+   * ({@link HTTPRequest#acceptsTrailers()}).
    *
    * @param name  The trailer field name.
    * @param value The trailer field value.
    */
   public void addTrailer(String name, String value) {
-    rejectIfForbiddenTrailer(name);
+    validateTrailer(name, value);
     if (trailers == null) {
       trailers = new HashMap<>();
     }
@@ -462,7 +463,16 @@ public class HTTPResponse {
    *     empty map if no trailers were added.
    */
   public Map<String, List<String>> getTrailers() {
-    return trailers == null ? Map.of() : trailers;
+    if (trailers == null) {
+      return Map.of();
+    }
+
+    // Trailer validation happens in addTrailer/setTrailer, so the view must not let callers add unvalidated values.
+    var view = new HashMap<String, List<String>>(trailers.size());
+    for (var entry : trailers.entrySet()) {
+      view.put(entry.getKey(), Collections.unmodifiableList(entry.getValue()));
+    }
+    return Collections.unmodifiableMap(view);
   }
 
   /**
@@ -690,8 +700,15 @@ public class HTTPResponse {
     headers.put(name.toLowerCase(Locale.ROOT), new ArrayList<>(List.of(value)));
   }
 
+  /**
+   * Sets a trailer field to be emitted after the response body, replacing any existing values for the name. Validated
+   * the same way as {@link #addTrailer(String, String)}.
+   *
+   * @param name  The trailer field name.
+   * @param value The trailer field value.
+   */
   public void setTrailer(String name, String value) {
-    rejectIfForbiddenTrailer(name);
+    validateTrailer(name, value);
     if (trailers == null) {
       trailers = new HashMap<>();
     }
@@ -711,10 +728,15 @@ public class HTTPResponse {
     return outputStream.willCompress();
   }
 
-  private void rejectIfForbiddenTrailer(String name) {
+  private void validateTrailer(String name, String value) {
     if (HTTPValues.ForbiddenTrailers.Names.contains(name.toLowerCase(Locale.ROOT))) {
       throw new IllegalArgumentException("Header name [" + name + "] is forbidden as a trailer per RFC 9110 §6.5.2");
     }
+
+    // Trailers bypass HTTPTools.validateResponse, so apply the same response-splitting checks here. getTrailers() only
+    // exposes an unmodifiable view, so validating on the way in covers both the HTTP/1.1 and HTTP/2 output paths.
+    HTTPTools.validateResponseHeaderName(name);
+    HTTPTools.validateResponseFieldValue(value, "value of response trailer [" + name + "]");
   }
 }
 
