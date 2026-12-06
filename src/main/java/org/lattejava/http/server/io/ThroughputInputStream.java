@@ -56,7 +56,7 @@ public class ThroughputInputStream extends InputStream {
   public int read() throws IOException {
     int read = delegate.read();
     if (read != -1) {
-      throughput.read(read);
+      throughput.read(1);
     }
     return read;
   }
