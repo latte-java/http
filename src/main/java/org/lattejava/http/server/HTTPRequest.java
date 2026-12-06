@@ -982,8 +982,14 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   /**
    * Returns the request path as received, still percent-encoded, without the query string. The path is not decoded:
-   * {@link #getReconstructedURL()} builds on it, and routers that match on raw path segments depend on it. Defaults to
-   * {@code "/"} until {@link #setPath(String)} is called.
+   * {@link #getReconstructedURL()} builds on it, and routers that match on raw path segments depend on it. A request for
+   * {@code /caf%C3%A9} returns {@code /caf%C3%A9}, and this is the same for HTTP/1.1 and HTTP/2.
+   * <p>
+   * This class has no accessor for the decoded path, so a caller that needs one must decode the value itself. Do not
+   * use {@link java.net.URLDecoder} for that without care: it follows form-encoding rules and turns {@code +} into a
+   * space, which is wrong for a path.
+   * <p>
+   * Defaults to {@code "/"} until {@link #setPath(String)} is called.
    *
    * @return The raw request path, never {@code null}.
    */

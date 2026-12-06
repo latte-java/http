@@ -626,6 +626,35 @@ public class CoreTest extends BaseTest {
     }
   }
 
+  @Test(dataProvider = "schemes")
+  public void percentEncodedPath(String scheme) throws Exception {
+    // Use case: the HTTP/1.1 parser hands the handler the path exactly as sent, still percent-encoded. Decoding is up
+    // to the caller; see HTTPRequestTest.path_isNotPercentDecoded for why there is no helper.
+    HTTPHandler handler = (req, res) -> {
+      res.setStatus(200);
+      res.getOutputStream().write(req.getPath().getBytes(StandardCharsets.UTF_8));
+      res.getOutputStream().close();
+    };
+
+    try (var client = makeClient(scheme, null); var ignore = makeServer(scheme, handler).start()) {
+      URI uri = URI.create("http://localhost:4242/caf%C3%A9/a%2Fb/hello%20world?name=value");
+      if (scheme.equals("https")) {
+        uri = URI.create("https://local.lattejava.org:4242/caf%C3%A9/a%2Fb/hello%20world?name=value");
+      }
+
+      var response = client.send(
+          HttpRequest.newBuilder()
+                     .uri(uri)
+                     .GET()
+                     .build(),
+          _ -> HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8)
+      );
+
+      assertEquals(response.statusCode(), 200);
+      assertEquals(response.body(), "/caf%C3%A9/a%2Fb/hello%20world");
+    }
+  }
+
   @Test(dataProvider = "schemes", groups = "performance")
   public void performance(String scheme) throws Exception {
     HTTPHandler handler = (_, res) -> {

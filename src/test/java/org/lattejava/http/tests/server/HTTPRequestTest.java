@@ -231,6 +231,36 @@ public class HTTPRequestTest {
   }
 
   @Test
+  public void path_isNotPercentDecoded() {
+    // Use case: a percent-encoded path is stored and returned as given, while the query string is still decoded.
+    //
+    // Decoding the path is currently up to the caller. A helper would be useful, but the existing pattern on this class
+    // is getX() for the processed value and getRawX() for the raw one (getHost/getRawHost, getPort/getRawPort). Following
+    // it means getPath() returns the decoded path and a new getRawPath() returns this value, which is a breaking change.
+    // If that break is ever made, this test is the one that changes.
+    HTTPRequest request = new HTTPRequest();
+
+    // Encoded space, encoded slash, and encoded non-ASCII all stay encoded
+    request.setPath("/caf%C3%A9/a%2Fb/hello%20world");
+    assertEquals(request.getPath(), "/caf%C3%A9/a%2Fb/hello%20world");
+
+    // A plus is literal in a path and is not turned into a space
+    request.setPath("/a+b");
+    assertEquals(request.getPath(), "/a+b");
+
+    // The path stays encoded when a query string is split off, and the query string parameters are decoded
+    request.setPath("/caf%C3%A9?name=hello%20world");
+    assertEquals(request.getPath(), "/caf%C3%A9");
+    assertEquals(request.getQueryString(), "name=hello%20world");
+    assertEquals(request.getURLParameters(), Map.of("name", List.of("hello world")));
+
+    // The reconstructed URL is built on the encoded path
+    request.setScheme("https");
+    request.addHeader("Host", "example.com");
+    assertEquals(request.getReconstructedURL(), "https://example.com/caf%C3%A9?name=hello%20world");
+  }
+
+  @Test
   public void queryString() {
     HTTPRequest request = new HTTPRequest();
     request.setPath("/path?name=value");

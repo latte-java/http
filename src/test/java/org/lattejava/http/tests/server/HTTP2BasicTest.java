@@ -155,6 +155,34 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
   }
 
   @Test
+  public void get_percent_encoded_path_h2() throws Exception {
+    // Use case: the HTTP/2 :path pseudo-header reaches the handler exactly as sent, still percent-encoded. Decoding is
+    // up to the caller; see HTTPRequestTest.path_isNotPercentDecoded for why there is no helper.
+    HTTPHandler handler = (req, res) -> {
+      res.setStatus(200);
+      res.getOutputStream().write(req.getPath().getBytes(StandardCharsets.UTF_8));
+      res.getOutputStream().close();
+    };
+
+    var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
+    try (var server = makeServer("https", handler, listener).start()) {
+      int port = server.getActualPort();
+      var sslContext = SecurityTools.clientContext(rootCertificate);
+      var client = HttpClient.newBuilder()
+                             .sslContext(sslContext)
+                             .version(HttpClient.Version.HTTP_2)
+                             .build();
+      var uri = URI.create("https://local.lattejava.org:" + port + "/caf%C3%A9/a%2Fb/hello%20world?name=value");
+      var resp = client.send(HttpRequest.newBuilder(uri).build(), HttpResponse.BodyHandlers.ofString());
+      assertEquals(resp.statusCode(), 200);
+      assertEquals(resp.version(), HttpClient.Version.HTTP_2,
+          "JDK HttpClient silently downgrades to h1.1 on ALPN failure — assert h2 explicitly");
+      assertEquals(resp.body(), "/caf%C3%A9/a%2Fb/hello%20world");
+    }
+  }
+
+  @Test
   public void large_body_exercises_flow_control() throws Exception {
     HTTPHandler handler = (req, res) -> {
       req.getInputStream().readAllBytes();
