@@ -45,8 +45,22 @@ public class MultipartTest extends BaseTest {
 
   public static final String ExpectedResponse = "{\"version\":\"42\"}";
 
+  public static final String TwoFileBody = """
+      ------WebKitFormBoundaryTWfMVJErBoLURJIe\r
+      Content-Disposition: form-data; name="first"; filename="first.txt"\r
+      \r
+      first\r
+      ------WebKitFormBoundaryTWfMVJErBoLURJIe\r
+      Content-Disposition: form-data; name="second"; filename="second.txt"\r
+      \r
+      second\r
+      ------WebKitFormBoundaryTWfMVJErBoLURJIe--""";
+
   @Test(dataProvider = "schemes")
   public void post(String scheme) throws Exception {
+    // Use case: A multipart body with a parameter and a file reaches the handler parsed, and the server deletes the
+    // temporary file once the request completes.
+    var uploaded = new AtomicReference<Path>();
     HTTPHandler handler = (req, res) -> {
       assertEquals(req.getContentType(), "multipart/form-data");
 
@@ -58,20 +72,14 @@ public class MultipartTest extends BaseTest {
       assertEquals(files.getFirst().encoding(), StandardCharsets.ISO_8859_1);
       assertEquals(files.getFirst().name(), "file");
       assertEquals(Files.readString(files.getFirst().file()), "filecontents");
-
-      Files.delete(files.getFirst().file());
+      uploaded.set(files.getFirst().file());
 
       res.setHeader(HTTPValues.Headers.ContentType, "text/plain");
       res.setHeader("Content-Length", "16");
       res.setStatus(200);
 
-      try {
-        OutputStream outputStream = res.getOutputStream();
-        outputStream.write(ExpectedResponse.getBytes());
-        outputStream.close();
-      } catch (IOException e) {
-        throw new RuntimeException(e);
-      }
+      // Leave the stream open so the server sends the response only after its temporary file cleanup has run.
+      res.getOutputStream().write(ExpectedResponse.getBytes());
     };
 
     CountingInstrumenter instrumenter = new CountingInstrumenter();
@@ -90,6 +98,152 @@ public class MultipartTest extends BaseTest {
 
       assertEquals(response.statusCode(), 200);
       assertEquals(response.body(), ExpectedResponse);
+      assertNotNull(uploaded.get());
+      assertFalse(Files.exists(uploaded.get()), "Expected the server to delete [" + uploaded.get() + "]");
+    }
+  }
+
+  @Test(dataProvider = "schemes")
+  public void post_invalidMultipartBody(String scheme) throws Exception {
+    // Use case: A multipart part without a Content-Disposition header is rejected with a 400.
+    String body = """
+        ------WebKitFormBoundaryTWfMVJErBoLURJIe\r
+        Content-Type: text/plain\r
+        \r
+        bar\r
+        ------WebKitFormBoundaryTWfMVJErBoLURJIe--""";
+
+    var response = postMultipart(scheme, new MultipartConfiguration(), body, (req, res) -> {
+      req.getFormData();
+      res.setStatus(200);
+    });
+    assertEquals(response.statusCode(), 400);
+  }
+
+  @Test(dataProvider = "schemes")
+  public void post_server_configuration_fileCount_atMaximum(String scheme) throws Exception {
+    // Use case: A request with exactly the maximum number of files is accepted and the handler sees every file.
+    withScheme(scheme)
+        .withFileCount(3)
+        .withConfiguration(config -> config.withMultipartConfiguration(
+            new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Allow).withMaxFileCount(3)))
+        .expectResponse("""
+            HTTP/1.1 200 \r
+            connection: keep-alive\r
+            content-type: application/json\r
+            content-length: 16\r
+            \r
+            {"version":"42"}""")
+        .expectNoExceptionOnWrite();
+  }
+
+  @Test(dataProvider = "schemes")
+  public void post_server_configuration_fileCount_unlimited(String scheme) throws Exception {
+    // Use case: Disabling the file count limit accepts more files than the default maximum allows.
+    int count = new MultipartConfiguration().getMaxFileCount() + 1;
+    withScheme(scheme)
+        .withFileCount(count)
+        .withConfiguration(config -> config.withMultipartConfiguration(
+            new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Allow).withMaxFileCount(-1)))
+        .expectResponse("""
+            HTTP/1.1 200 \r
+            connection: keep-alive\r
+            content-type: application/json\r
+            content-length: 16\r
+            \r
+            {"version":"42"}""")
+        .expectNoExceptionOnWrite();
+  }
+
+  @Test(dataProvider = "schemes")
+  public void post_server_configuration_fileSize_atMaximum(String scheme) throws Exception {
+    // Use case: A file exactly the maximum file size is accepted.
+    withScheme(scheme)
+        .withFileSize(1024)
+        .withConfiguration(config -> config.withMultipartConfiguration(
+            new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Allow).withMaxFileSize(1024)))
+        .expectResponse("""
+            HTTP/1.1 200 \r
+            connection: keep-alive\r
+            content-type: application/json\r
+            content-length: 16\r
+            \r
+            {"version":"42"}""")
+        .expectNoExceptionOnWrite();
+  }
+
+  @Test(dataProvider = "schemes")
+  public void post_server_configuration_fileSize_overMaximum(String scheme) throws Exception {
+    // Use case: A file one byte over the maximum file size is rejected with a 413 and the connection is closed.
+    withScheme(scheme)
+        .withFileSize(1024)
+        .withConfiguration(config -> config.withMultipartConfiguration(
+            new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Allow).withMaxFileSize(1023)))
+        .expectResponse("""
+            HTTP/1.1 413 \r
+            connection: close\r
+            content-length: 0\r
+            \r
+            """)
+        .expectNoExceptionOnWrite();
+  }
+
+  @Test(dataProvider = "schemes")
+  public void post_server_configuration_fileSize_overMaximum_ignorePolicy(String scheme) throws Exception {
+    // Use case: The maximum file size is still enforced with a 413 when the upload policy ignores files.
+    withScheme(scheme)
+        .withFileSize(1024)
+        .withConfiguration(config -> config.withMultipartConfiguration(
+            new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Ignore).withMaxFileSize(1023)))
+        .expectResponse("""
+            HTTP/1.1 413 \r
+            connection: close\r
+            content-length: 0\r
+            \r
+            """)
+        .expectNoExceptionOnWrite();
+  }
+
+  @Test(dataProvider = "schemes")
+  public void post_temporaryFiles_keptWhenDeletionDisabled(String scheme) throws Exception {
+    // Use case: With temporary file deletion turned off in the server configuration, uploaded files remain on disk
+    // after the request completes.
+    var configuration = new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Allow)
+                                                    .withDeleteTemporaryFiles(false);
+    assertUploadedFileKept(scheme, configuration, _ -> {
+    });
+  }
+
+  @Test(dataProvider = "schemes")
+  public void post_temporaryFiles_keptWhenRequestDisablesDeletion(String scheme) throws Exception {
+    // Use case: A handler that turns off temporary file deletion for its own request keeps the uploaded files on disk
+    // even though the server deletes them by default.
+    var configuration = new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Allow);
+    assertUploadedFileKept(scheme, configuration,
+        req -> req.getMultiPartStreamProcessor().getMultiPartConfiguration().withDeleteTemporaryFiles(false));
+  }
+
+  @Test(dataProvider = "schemes")
+  public void post_temporaryFiles_notDeletedByHandler_areDeletedByServer(String scheme) throws Exception {
+    // Use case: With the default configuration, the server deletes every uploaded temporary file after the handler
+    // returns, without the handler removing them.
+    List<Path> uploaded = new CopyOnWriteArrayList<>();
+    HTTPHandler handler = (req, res) -> {
+      for (FileInfo file : req.getFiles()) {
+        assertTrue(Files.exists(file.file()));
+        uploaded.add(file.file());
+      }
+      res.setStatus(200);
+    };
+
+    var configuration = new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Allow);
+    var response = postMultipart(scheme, configuration, TwoFileBody, handler);
+    assertEquals(response.statusCode(), 200);
+
+    // The handler saw both files and the server removed them before responding.
+    assertEquals(uploaded.size(), 2);
+    for (Path file : uploaded) {
+      assertFalse(Files.exists(file), "Expected the server to delete [" + file + "]");
     }
   }
 
@@ -217,6 +371,44 @@ public class MultipartTest extends BaseTest {
         .assertOptionalExceptionOnWrite(SocketException.class);
   }
 
+  private void assertUploadedFileKept(String scheme, MultipartConfiguration configuration,
+                                      Consumer<HTTPRequest> beforeParse) throws Exception {
+    var uploaded = new AtomicReference<Path>();
+    HTTPHandler handler = (req, res) -> {
+      beforeParse.accept(req);
+      uploaded.set(req.getFiles().getFirst().file());
+      res.setStatus(200);
+    };
+
+    try {
+      var response = postMultipart(scheme, configuration, Body, handler);
+      assertEquals(response.statusCode(), 200);
+
+      // The response is sent after the cleanup step, so the file is still present only if cleanup skipped it.
+      assertNotNull(uploaded.get());
+      assertEquals(Files.readString(uploaded.get()), "filecontents");
+    } finally {
+      if (uploaded.get() != null) {
+        Files.deleteIfExists(uploaded.get());
+      }
+    }
+  }
+
+  private HttpResponse<String> postMultipart(String scheme, MultipartConfiguration configuration, String body,
+                                             HTTPHandler handler) throws Exception {
+    try (var client = makeClient(scheme, null);
+         var ignore = makeServer(scheme, handler).withMultipartConfiguration(configuration).start()) {
+      return client.send(
+          HttpRequest.newBuilder()
+                     .uri(makeURI(scheme, ""))
+                     .header(HTTPValues.Headers.ContentType,
+                         "multipart/form-data; boundary=----WebKitFormBoundaryTWfMVJErBoLURJIe")
+                     .POST(HttpRequest.BodyPublishers.ofString(body))
+                     .build(),
+          _ -> HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8));
+    }
+  }
+
   private Builder withScheme(String scheme) {
     return new Builder(scheme);
   }
@@ -234,6 +426,8 @@ public class MultipartTest extends BaseTest {
     private String scheme;
 
     private Exception thrownOnWrite;
+
+    private final List<Path> uploadedFiles = new CopyOnWriteArrayList<>();
 
     public Builder(String scheme) {
       this.scheme = scheme;
@@ -270,20 +464,15 @@ public class MultipartTest extends BaseTest {
           assertEquals(file.encoding(), StandardCharsets.ISO_8859_1);
           assertEquals(file.name(), "file");
           assertEquals(Files.readString(file.file()), "X".repeat(fileSize));
-          Files.delete(file.file());
+          uploadedFiles.add(file.file());
         }
 
         res.setHeader(HTTPValues.Headers.ContentType, "application/json");
         res.setHeader("Content-Length", "16");
         res.setStatus(200);
 
-        try {
-          OutputStream outputStream = res.getOutputStream();
-          outputStream.write(ExpectedResponse.getBytes());
-          outputStream.close();
-        } catch (IOException e) {
-          throw new RuntimeException(e);
-        }
+        // Leave the stream open so the server sends the response only after its temporary file cleanup has run.
+        res.getOutputStream().write(ExpectedResponse.getBytes());
       };
 
       HTTPServer server = makeServer(scheme, handler, (Instrumenter) null)
@@ -349,6 +538,11 @@ public class MultipartTest extends BaseTest {
         }
 
         assertHTTPResponseEquals(socket, response);
+      }
+
+      // The server deletes every temporary file the handler saw.
+      for (Path file : uploadedFiles) {
+        assertFalse(Files.exists(file), "Expected the server to delete [" + file + "]");
       }
 
       return this;
