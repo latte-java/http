@@ -129,11 +129,27 @@ public class HTTPServerAcceptorThread extends Thread {
       }
     }
 
-    // Close all the client connections as cleanly as possible.
-    // HTTP/2 connections get a GOAWAY(NO_ERROR) so the peer knows the server is shutting down gracefully.
+    // Close all the client connections as cleanly as possible. HTTP/1.1 connections close when idle and finish the
+    // request in flight; HTTP/2 connections get a GOAWAY(NO_ERROR) so the peer knows the server is shutting down.
+    long deadline = System.currentTimeMillis() + configuration.getShutdownDuration().toMillis();
     for (ClientConnection client : clients) {
       client.connection().shutdown();
     }
+
+    // Give in-flight requests until the shutdown deadline to finish, then interrupt whatever is left.
+    for (ClientConnection client : clients) {
+      long remaining = deadline - System.currentTimeMillis();
+      if (remaining <= 0) {
+        break;
+      }
+
+      try {
+        client.thread().join(Duration.ofMillis(remaining));
+      } catch (InterruptedException e) {
+        break;
+      }
+    }
+
     for (ClientConnection client : clients) {
       client.thread().interrupt();
     }

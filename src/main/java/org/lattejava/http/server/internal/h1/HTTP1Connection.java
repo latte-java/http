@@ -45,6 +45,8 @@ public class HTTP1Connection extends BaseHTTPConnection {
 
   private long handledRequests;
 
+  private volatile boolean shuttingDown;
+
   private volatile State state;
 
   public HTTP1Connection(Socket socket, HTTPServerConfiguration configuration, HTTPContext context, Instrumenter instrumenter,
@@ -215,6 +217,11 @@ public class HTTP1Connection extends BaseHTTPConnection {
           response.setHeader(HTTPValues.Headers.Connection, HTTPValues.Connections.Close);
         }
 
+        // The server is shutting down: finish this request, but tell the client the connection won't be reused.
+        if (shuttingDown) {
+          response.setHeader(HTTPValues.Headers.Connection, HTTPValues.Connections.Close);
+        }
+
         response.close();
 
         boolean keepSocketAlive = keepSocketAlive(request, response);
@@ -227,6 +234,14 @@ public class HTTP1Connection extends BaseHTTPConnection {
 
         // Transition to Keep-Alive state and reset the SO timeout
         state = State.KeepAlive;
+
+        // shutdown() sets the flag and then reads the state, and this reads the flag after setting the state, so one of
+        // the two always sees the other and an idle connection can't outlive a shutdown that raced this transition.
+        if (shuttingDown) {
+          closeSocketOnly(CloseSocketReason.Expected);
+          return;
+        }
+
         int soTimeout = (int) configuration.getKeepAliveTimeoutDuration().toMillis();
         logger.log(Level.TRACE, "[{0}] Enter Keep-Alive state [{1}] Reset socket timeout [{2}].", Thread.currentThread().threadId(), state, soTimeout);
         socket.setSoTimeout(soTimeout);
@@ -305,11 +320,21 @@ public class HTTP1Connection extends BaseHTTPConnection {
   }
 
   /**
-   * HTTP/1.1 has no graceful in-band shutdown signal; the connection is torn down by the socket close and thread
-   * interrupt that {@link HTTPServerAcceptorThread} performs at server shutdown. Intentionally a no-op.
+   * HTTP/1.1 has no in-band shutdown signal. A connection that is idle between requests, or still waiting for a
+   * request's preamble, is closed now. A request that is being processed finishes, its response carries
+   * {@code Connection: close}, and the connection closes after it. {@link HTTPServerAcceptorThread} waits for that up to
+   * the configured shutdown duration before interrupting the thread.
    */
   @Override
   public void shutdown() {
+    shuttingDown = true;
+    State current = state;
+    if (current == State.KeepAlive || current == State.Read) {
+      try {
+        socket.close();
+      } catch (IOException ignore) {
+      }
+    }
   }
 
   @Override

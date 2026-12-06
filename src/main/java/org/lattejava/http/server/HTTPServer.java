@@ -54,17 +54,19 @@ public class HTTPServer implements Closeable, Configurable<HTTPServer> {
       thread.shutdown();
     }
 
-    // Next, try joining on them
+    // Next, try joining on them. Each listener waits up to the shutdown duration for its in-flight requests and then
+    // interrupts the rest, so allow a short grace past the deadline for that to finish.
+    long deadline = start + shutdownDuration + 1_000;
     for (Thread thread : servers) {
-      try {
-        thread.join(shutdownDuration);
-      } catch (InterruptedException e) {
-        // Ignore so we join on all the threads
+      long remaining = deadline - System.currentTimeMillis();
+      if (remaining <= 0) {
+        break;
       }
 
-      // Just bail
-      if (System.currentTimeMillis() - start > shutdownDuration) {
-        break;
+      try {
+        thread.join(remaining);
+      } catch (InterruptedException e) {
+        // Ignore so we join on all the threads
       }
     }
 

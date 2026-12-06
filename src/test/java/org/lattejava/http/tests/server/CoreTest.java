@@ -122,6 +122,84 @@ public class CoreTest extends BaseTest {
   }
 
   @Test
+  public void closeWaitsForInFlightRequest() throws Exception {
+    // Use case: Closing the server lets a request already in the handler finish and send its response with
+    // Connection: close, while an idle keep-alive connection is closed right away.
+    var started = new CountDownLatch(1);
+    var interrupted = new AtomicBoolean(false);
+    HTTPHandler handler = (req, res) -> {
+      if (req.getPath().equals("/slow")) {
+        started.countDown();
+        try {
+          Thread.sleep(1_500);
+        } catch (InterruptedException e) {
+          interrupted.set(true);
+        }
+      }
+      res.setStatus(200);
+    };
+
+    var server = makeServer("http", handler).withSendDateHeader(false).withShutdownDuration(Duration.ofSeconds(10)).start();
+    try (var idle = makeClientSocket("http"); var busy = makeClientSocket("http")) {
+      idle.setSoTimeout(10_000);
+      busy.setSoTimeout(10_000);
+
+      // Leave one connection idle in keep-alive after a completed request.
+      idle.getOutputStream().write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+      byte[] expected = "HTTP/1.1 200 \r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+      assertEquals(new String(idle.getInputStream().readNBytes(expected.length), StandardCharsets.US_ASCII), new String(expected, StandardCharsets.US_ASCII));
+
+      // Start a slow request on the other connection, then close the server while it is in the handler.
+      busy.getOutputStream().write("GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+      assertTrue(started.await(5, TimeUnit.SECONDS));
+      long start = System.currentTimeMillis();
+      server.close();
+      long closeMillis = System.currentTimeMillis() - start;
+
+      assertEquals(new String(busy.getInputStream().readAllBytes(), StandardCharsets.US_ASCII), "HTTP/1.1 200 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+      assertFalse(interrupted.get());
+      assertTrue(closeMillis >= 1_000, "close() returned after [" + closeMillis + "] ms");
+      assertTrue(closeMillis < 5_000, "close() returned after [" + closeMillis + "] ms");
+
+      // The idle connection was closed without a response.
+      assertEquals(idle.getInputStream().readAllBytes().length, 0);
+    } finally {
+      server.close();
+    }
+  }
+
+  @Test
+  public void closeInterruptsRequestPastShutdownDuration() throws Exception {
+    // Use case: A request still in the handler when the shutdown duration runs out is interrupted so close() returns
+    // close to that duration.
+    var started = new CountDownLatch(1);
+    var interrupted = new CountDownLatch(1);
+    HTTPHandler handler = (_, res) -> {
+      started.countDown();
+      try {
+        Thread.sleep(30_000);
+      } catch (InterruptedException e) {
+        interrupted.countDown();
+      }
+      res.setStatus(200);
+    };
+
+    var server = makeServer("http", handler).withShutdownDuration(Duration.ofMillis(500)).start();
+    try (var socket = makeClientSocket("http")) {
+      socket.getOutputStream().write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+      assertTrue(started.await(5, TimeUnit.SECONDS));
+      long start = System.currentTimeMillis();
+      server.close();
+      long closeMillis = System.currentTimeMillis() - start;
+
+      assertTrue(interrupted.await(5, TimeUnit.SECONDS));
+      assertTrue(closeMillis >= 400 && closeMillis < 3_000, "close() returned after [" + closeMillis + "] ms");
+    } finally {
+      server.close();
+    }
+  }
+
+  @Test
   public void startAfterBindFailure() throws Exception {
     // Use case: After start() fails because the port is taken, calling start() again once the port is free binds the
     // listener and serves requests.
