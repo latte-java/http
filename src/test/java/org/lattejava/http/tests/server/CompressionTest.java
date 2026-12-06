@@ -650,6 +650,31 @@ public class CompressionTest extends BaseTest {
     }
   }
 
+  @Test(dataProvider = "schemes")
+  public void xGzipAcceptEncoding(String scheme) throws Exception {
+    // Use case: A client that only accepts the x-gzip alias gets a gzip-compressed response.
+    HTTPHandler handler = (_, res) -> {
+      res.setCompress(true);
+      res.setHeader(HTTPValues.Headers.ContentType, "text/plain");
+      res.setStatus(200);
+      try (InputStream is = Files.newInputStream(file)) {
+        OutputStream outputStream = res.getOutputStream();
+        is.transferTo(outputStream);
+        outputStream.close();
+      }
+    };
+
+    try (var client = makeClient(scheme, null); var ignore = makeServer(scheme, handler).start()) {
+      var response = client.send(
+          HttpRequest.newBuilder().header(HTTPValues.Headers.AcceptEncoding, "x-gzip").uri(makeURI(scheme, "")).GET().build(),
+          _ -> HttpResponse.BodySubscribers.ofByteArray()
+      );
+      assertEquals(response.statusCode(), 200);
+      assertEquals(response.headers().firstValue(HTTPValues.Headers.ContentEncoding).orElse(null), HTTPValues.ContentEncodings.Gzip);
+      assertEquals(new String(new GZIPInputStream(new ByteArrayInputStream(response.body())).readAllBytes(), StandardCharsets.UTF_8), Files.readString(file));
+    }
+  }
+
   @Test(dataProvider = "chunkedSchemes")
   public void requestedButNotAccepted_unSupportedEncoding(String scheme, boolean chunked) throws Exception {
     // Use case: setCompress(true), and 'Accept-Encoding: br' which is valid, but not yet supported

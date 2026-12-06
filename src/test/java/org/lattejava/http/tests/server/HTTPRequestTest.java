@@ -664,6 +664,14 @@ public class HTTPRequestTest {
   }
 
   @Test
+  public void acceptEncodingXGzipNormalized() {
+    // Use case: The x-gzip alias in Accept-Encoding is treated as gzip in any letter case.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "X-Gzip, deflate;q=0.5");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "deflate"));
+  }
+
+  @Test
   public void decodeHeaders() {
     HTTPRequest request = new HTTPRequest();
     request.setHeader("coNTent-LENGTH", "42");
