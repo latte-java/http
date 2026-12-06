@@ -63,14 +63,17 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
 
   private final HTTP2RateLimitsTracker rateLimits;
 
-  // Set once the connection enters graceful drain: either a client GOAWAY arrived with streams still in flight, or the
-  // maxRequestsPerConnection bound was reached. While true, HTTP2HeaderFrameHandler refuses new streams with
+  // Set once the connection enters graceful drain: a client GOAWAY arrived with streams still in flight, the
+  // maxRequestsPerConnection bound was reached, or the server is shutting down. While true, HTTP2HeaderFrameHandler refuses new streams with
   // REFUSED_STREAM; the dispatch loop exits when the roster empties.
   private volatile boolean draining;
 
   private volatile boolean evicting;
 
-  private volatile boolean goawaySent;
+  private final AtomicBoolean goawaySent = new AtomicBoolean();
+
+  // Set by shutdown(): the server is closing, so the connection ends with the final shutdown GOAWAY.
+  private volatile boolean shuttingDown;
 
   // Instant of the last stream-addressed inbound frame (streamId != 0). Stream-0 traffic (PING, SETTINGS,
   // WINDOW_UPDATE) intentionally does NOT advance this: it proves the transport works but never extends a lifetime
@@ -325,6 +328,10 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
         logger.log(Level.ERROR, "Unhandled exception in HTTP/2 reader; emitting GOAWAY(INTERNAL_ERROR)", t);
         goAway(HTTP2ErrorCode.INTERNAL_ERROR);
       } finally {
+        // A server shutdown that ends here (the roster emptied while reading) still owes the peer its final GOAWAY.
+        if (shuttingDown) {
+          sendFinalShutdownGoaway(writer);
+        }
         // Signal the writer thread to exit cleanly. If the writer has already closed, this is a no-op.
         writer.requestStop();
       }
@@ -365,27 +372,81 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   }
 
   /**
-   * Initiates a graceful shutdown by enqueuing a {@code GOAWAY(NO_ERROR)} frame with the highest seen client stream-id,
-   * followed by the writer-shutdown sentinel, then waits (bounded) for the writer thread to flush the GOAWAY and exit.
+   * Starts a graceful shutdown (RFC 9113 §6.8) and returns without blocking. New streams are refused with
+   * REFUSED_STREAM, and a {@code GOAWAY(NO_ERROR)} with the maximum stream-id announces the shutdown at once. Streams
+   * already open keep running until their responses finish; then a final {@code GOAWAY(NO_ERROR)} carrying the highest
+   * stream-id the server processed is sent, the writer flushes, and the connection closes. The maximum-id announcement
+   * comes first because a HEADERS frame may be in the reader between its draining check and opening the stream; the
+   * final GOAWAY covers it.
    * <p>
-   * The wait is essential: this method is invoked from the acceptor thread, which interrupts the connection's thread
-   * immediately afterward. Interrupting a virtual thread blocked in a socket read closes the socket, which would
-   * otherwise race the writer and the peer would never see the GOAWAY. Blocking here until the writer has flushed and
-   * exited makes the GOAWAY-before-teardown ordering deterministic.
+   * {@link HTTPServerAcceptorThread} waits for the connection's thread until the shutdown duration runs out and then
+   * interrupts it, which is the hard stop for a stream that never finishes.
    */
   @Override
   public void shutdown() {
-    // shutdown() runs on the acceptor thread; writer is null until the SETTINGS exchange builds it. Snapshot + guard so
-    // an early shutdown cannot NPE. Nothing can be flushed before the writer exists anyway.
+    // shutdown() runs on the acceptor thread; writer is null until the SETTINGS exchange builds it. Before that no stream
+    // can exist, so just close.
     HTTP2WriterThread w = writer;
-    if (w != null) {
-      HTTP2StreamRegistry r = registry;
-      int lastStreamId = r != null ? r.highestSeenStreamId() : 0;
-      w.enqueueOrCloseWriter(new HTTP2Frame.GoawayFrame(lastStreamId, HTTP2ErrorCode.NO_ERROR.value, new byte[0]));
-      // Writer-shutdown sentinel so the writer flushes the GOAWAY above and then exits.
-      w.requestStop();
-      w.join(Duration.ofSeconds(1));
+    if (w == null) {
+      try {
+        socket.close();
+      } catch (IOException ignore) {
+      }
+      return;
     }
+
+    draining = true;
+    shuttingDown = true;
+    w.enqueueOrCloseWriter(new HTTP2Frame.GoawayFrame(Integer.MAX_VALUE, HTTP2ErrorCode.NO_ERROR.value, new byte[0]));
+    Thread.ofVirtual().name("h2-drain").start(() -> drainAndClose(w));
+  }
+
+  /**
+   * Waits for the open streams to finish, sends the final GOAWAY, flushes the writer, and then ends the reader's
+   * blocking read so run() tears the connection down. Stops early if the connection closes on its own first.
+   */
+  private void drainAndClose(HTTP2WriterThread w) {
+    while (!w.isClosed() && !socket.isClosed()) {
+      HTTP2StreamRegistry r = registry;
+      if (r != null && r.liveStreams().isEmpty()) {
+        break;
+      }
+      try {
+        Thread.sleep(20);
+      } catch (InterruptedException e) {
+        return;
+      }
+    }
+
+    if (w.isClosed() || socket.isClosed()) {
+      return;
+    }
+
+    sendFinalShutdownGoaway(w);
+    w.requestStop();
+    w.join(Duration.ofSeconds(1));
+
+    // Wake the reader. Half-closing the input ends its read with EOF so run() still performs its graceful TCP teardown;
+    // SSLSocket does not support that, so close it instead.
+    try {
+      socket.shutdownInput();
+    } catch (Exception e) {
+      try {
+        socket.close();
+      } catch (IOException ignore) {
+      }
+    }
+  }
+
+  // The final GOAWAY of a server shutdown, carrying the highest stream-id the server saw. Skipped if another GOAWAY
+  // already went out, since a later GOAWAY must not raise the last-stream-id.
+  private void sendFinalShutdownGoaway(HTTP2WriterThread w) {
+    if (!goawaySent.compareAndSet(false, true)) {
+      return;
+    }
+    HTTP2StreamRegistry r = registry;
+    int lastStreamId = r != null ? r.highestSeenStreamId() : 0;
+    w.enqueueOrCloseWriter(new HTTP2Frame.GoawayFrame(lastStreamId, HTTP2ErrorCode.NO_ERROR.value, new byte[0]));
   }
 
   @Override
@@ -415,10 +476,9 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   }
 
   private void goAway(HTTP2ErrorCode code) {
-    if (goawaySent) {
-      return; // Idempotent — only one GOAWAY per connection.
+    if (!goawaySent.compareAndSet(false, true)) {
+      return; // Idempotent — only one GOAWAY per connection, apart from the shutdown announcement.
     }
-    goawaySent = true;
     // Use the highest seen client stream-id.
     // lastStreamId == -1 is reserved as the writer-shutdown sentinel and must never be used for a real GOAWAY.
     HTTP2StreamRegistry r = registry;
