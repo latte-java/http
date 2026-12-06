@@ -532,6 +532,34 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     }
   }
 
+  @DataProvider
+  public Object[][] malformedHPACKBlocks() {
+    return new Object[][]{
+        // Indexed field past the end of an empty dynamic table.
+        {new byte[]{(byte) 0xBE}},
+        // Literal with an indexed name and no value string.
+        {new byte[]{(byte) 0x41}},
+        // Huffman value whose padding is not an EOS prefix.
+        {new byte[]{(byte) 0x01, (byte) 0x81, (byte) 0x00}},
+    };
+  }
+
+  @Test(dataProvider = "malformedHPACKBlocks")
+  public void malformed_hpack_block_triggers_compression_error(byte[] block) throws Exception {
+    // Use case: A HEADERS frame carrying a malformed HPACK block fails the connection with GOAWAY(COMPRESSION_ERROR).
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    try (var server = makeServer("http", (_, res) -> res.setStatus(200), listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      writeFrameHeader(out, block.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
+      out.write(block);
+      out.flush();
+
+      sock.setSoTimeout(5000);
+      assertEquals(readUntilGoaway(sock.getInputStream()), 0x9 /* COMPRESSION_ERROR */);
+    }
+  }
+
   /**
    * RFC 9113 §5.1 — a HEADERS frame on a recently-closed stream (one the client just RST'd) must produce
    * {@code GOAWAY(STREAM_CLOSED)} (error code {@code 0x5}).

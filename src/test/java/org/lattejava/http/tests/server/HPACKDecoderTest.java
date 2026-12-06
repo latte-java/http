@@ -151,6 +151,25 @@ public class HPACKDecoderTest {
     assertThrows(IOException.class, () -> decoder.decode(block));
   }
 
+  @DataProvider
+  public Object[][] malformedBlocks() {
+    return new Object[][]{
+        // Indexed field past the end of an empty dynamic table.
+        {new byte[]{(byte) 0xBE}},
+        // Literal with an indexed name and no value string.
+        {new byte[]{(byte) 0x41}},
+        // Huffman value whose padding is not an EOS prefix.
+        {new byte[]{(byte) 0x01, (byte) 0x81, (byte) 0x00}},
+    };
+  }
+
+  @Test(dataProvider = "malformedBlocks")
+  public void decode_malformed_block_throws_ioexception(byte[] block) {
+    // Use case: A malformed header block fails with a checked decoding error the connection maps to COMPRESSION_ERROR.
+    var decoder = new HPACKDecoder(new HPACKDynamicTable(4096));
+    assertThrows(IOException.class, () -> decoder.decode(block));
+  }
+
   private static byte[] hex(String h) {
     h = h.replace(" ", "");
     byte[] out = new byte[h.length() / 2];

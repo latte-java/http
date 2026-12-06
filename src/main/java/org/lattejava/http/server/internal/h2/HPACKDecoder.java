@@ -111,7 +111,12 @@ public class HPACKDecoder {
     if (index <= HPACKStaticTable.SIZE) {
       return HPACKStaticTable.lookup(index);
     }
-    return dynamicTable.get(index - HPACKStaticTable.SIZE - 1);
+    // RFC 7541 §2.3.3 — an index past the end of the dynamic table is a decoding error (COMPRESSION_ERROR).
+    int dynamicIndex = index - HPACKStaticTable.SIZE - 1;
+    if (dynamicIndex >= dynamicTable.entryCount()) {
+      throw new IOException("HPACK index [" + index + "] exceeds the static and dynamic table size [" + (HPACKStaticTable.SIZE + dynamicTable.entryCount()) + "]");
+    }
+    return dynamicTable.get(dynamicIndex);
   }
 
   private NameValuePair readNameValue(byte[] block, int start, int nameIndex) throws IOException {
@@ -129,6 +134,9 @@ public class HPACKDecoder {
   }
 
   private StringResult readString(byte[] block, int i) throws IOException {
+    if (i >= block.length) {
+      throw new IOException("HPACK string literal truncated: header block ended before the string length");
+    }
     boolean huffman = (block[i] & 0x80) != 0;
     long r = decodeInt(block, i, 7);
     int len = (int) (r >>> 32);
@@ -138,9 +146,17 @@ public class HPACKDecoder {
     }
     byte[] raw = new byte[len];
     System.arraycopy(block, start, raw, 0, len);
-    String s = huffman
-        ? new String(HPACKHuffman.decode(raw), StandardCharsets.UTF_8)
-        : new String(raw, StandardCharsets.UTF_8);
+    String s;
+    if (huffman) {
+      try {
+        s = new String(HPACKHuffman.decode(raw), StandardCharsets.UTF_8);
+      } catch (IllegalArgumentException e) {
+        // RFC 7541 §5.2 — an invalid code or padding is a decoding error (COMPRESSION_ERROR).
+        throw new IOException("HPACK Huffman string is invalid: " + e.getMessage(), e);
+      }
+    } else {
+      s = new String(raw, StandardCharsets.UTF_8);
+    }
     return new StringResult(s, start + len);
   }
 
