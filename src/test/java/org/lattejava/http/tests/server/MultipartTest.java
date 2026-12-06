@@ -327,6 +327,40 @@ public class MultipartTest extends BaseTest {
   }
 
   @Test(dataProvider = "schemes")
+  public void post_boundaryLength(String scheme) throws Exception {
+    // Use case: A boundary as long as the multipart buffer can hold is parsed, and one character longer is rejected with
+    // 400 instead of a server error.
+    var received = new AtomicReference<Map<String, List<String>>>();
+    HTTPHandler handler = (req, res) -> {
+      received.set(req.getFormData());
+      res.setStatus(200);
+    };
+
+    int maxBoundaryLength = new MultipartConfiguration().getMultipartBufferSize() / 2;
+    try (var client = makeClient(scheme, null); var ignore = makeServer(scheme, handler).start()) {
+      // The longest boundary the buffer can hold works.
+      assertEquals(postMultipart(client, scheme, "X".repeat(maxBoundaryLength)), 200);
+      assertEquals(received.get(), Map.of("foo", List.of("bar")));
+
+      // One character more is a bad request and the handler's form data is never produced.
+      received.set(null);
+      assertEquals(postMultipart(client, scheme, "X".repeat(maxBoundaryLength + 1)), 400);
+      assertNull(received.get());
+    }
+  }
+
+  private int postMultipart(HttpClient client, String scheme, String boundary) throws Exception {
+    String body = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"foo\"\r\n\r\nbar\r\n--" + boundary + "--";
+    return client.send(
+        HttpRequest.newBuilder()
+                   .uri(makeURI(scheme, ""))
+                   .header(HTTPValues.Headers.ContentType, "multipart/form-data; boundary=" + boundary)
+                   .POST(HttpRequest.BodyPublishers.ofString(body))
+                   .build(),
+        HttpResponse.BodyHandlers.discarding()).statusCode();
+  }
+
+  @Test(dataProvider = "schemes")
   public void post_server_configuration_requestTooBig(String scheme) throws Exception {
     // Request too big, file size is ok, overall request size too big.
     withScheme(scheme)
