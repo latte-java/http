@@ -507,7 +507,7 @@ public final class HTTPTools {
   public static void parseRequestPreamble(PushbackInputStream inputStream, int maxRequestHeaderSize, HTTPRequest request,
                                           byte[] requestBuffer, Runnable readObserver)
       throws IOException {
-    RequestPreambleState state = RequestPreambleState.RequestMethod;
+    RequestPreambleState state = RequestPreambleState.RequestMethodStart;
     // Local byte[]+int for the request-line tokens (method, path, protocol). The header block is accumulated separately
     // by the HTTPFieldParser below.
     byte[] valueBuffer = new byte[512];

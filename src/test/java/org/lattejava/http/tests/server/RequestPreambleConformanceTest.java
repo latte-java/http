@@ -51,6 +51,29 @@ public class RequestPreambleConformanceTest extends BaseSocketTest {
   }
 
   @Test
+  public void empty_method_rejected() throws Exception {
+    // Use case: A request line that starts with a space has no method, so it is rejected with 400 before the handler
+    // runs.
+    var handlerCalled = new AtomicBoolean(false);
+    withRequest("""
+         / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Length: 0\r
+        \r
+        """
+    ).withHandler((_, res) -> {
+      handlerCalled.set(true);
+      res.setStatus(200);
+    }).expectResponse("""
+        HTTP/1.1 400 \r
+        connection: close\r
+        content-length: 0\r
+        \r
+        """);
+    assertFalse(handlerCalled.get());
+  }
+
+  @Test
   public void header_value_surrounding_ows_stripped() throws Exception {
     // RFC 9112 §5: field-line = field-name ":" OWS field-value OWS — the surrounding OWS is not part of the value. The handler-side
     // assertions prove stored values arrive with edge SP/HTAB stripped (internal whitespace kept), including the Transfer-Encoding
