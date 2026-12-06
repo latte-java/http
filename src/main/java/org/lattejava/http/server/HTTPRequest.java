@@ -204,8 +204,6 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   /**
    * Adds the given cookies to the request, keyed by cookie name. Any existing cookies with the same name are replaced.
-   * This differs from the {@code Cookie} request header, where every cookie sent under a name is kept, see
-   * {@link #getCookies(String)}.
    *
    * <pre>{@code
    * HTTPRequest request = ...;
@@ -217,7 +215,9 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    */
   public void addCookies(Cookie... cookies) {
     for (Cookie cookie : cookies) {
-      this.cookies.put(cookie.name, new ArrayList<>(List.of(cookie)));
+      List<Cookie> named = new ArrayList<>(1);
+      named.add(cookie);
+      this.cookies.put(cookie.name, named);
     }
   }
 
@@ -233,7 +233,9 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
     }
 
     for (Cookie cookie : cookies) {
-      this.cookies.put(cookie.name, new ArrayList<>(List.of(cookie)));
+      List<Cookie> named = new ArrayList<>(1);
+      named.add(cookie);
+      this.cookies.put(cookie.name, named);
     }
   }
 
