@@ -39,8 +39,12 @@ public class HTTPServer implements Closeable, Configurable<HTTPServer> {
 
   private volatile HTTPContext context;
 
+  /**
+   * Shuts down every listener and resets the server so that {@link #start()} can be called again. Safe to call on a
+   * server that was never started or whose start failed.
+   */
   @Override
-  public void close() {
+  public synchronized void close() {
     long start = System.currentTimeMillis();
     long shutdownDuration = configuration.getShutdownDuration().toMillis();
     logger.log(Level.INFO, "HTTP server shutdown requested. Attempting to close each listener. Wait up to [{0}] ms.", shutdownDuration);
@@ -64,6 +68,10 @@ public class HTTPServer implements Closeable, Configurable<HTTPServer> {
       }
     }
 
+    // Reset so a later start() builds fresh listeners rather than returning early
+    servers.clear();
+    context = null;
+
     logger.log(Level.INFO, "HTTP server shutdown successfully.");
   }
 
@@ -84,13 +92,21 @@ public class HTTPServer implements Closeable, Configurable<HTTPServer> {
   }
 
   /**
-   * @return The HTTP Context or null if the server hasn't been started yet.
+   * @return The HTTP Context or null if the server hasn't been started yet, its start failed, or it was closed.
    */
   public HTTPContext getContext() {
     return context;
   }
 
-  public HTTPServer start() {
+  /**
+   * Binds every configured listener and starts accepting connections. Calling this on a server that is already running
+   * does nothing. If any listener fails to start, the listeners that did start are shut down, the server is left in the
+   * same state as one that was never started, and an {@link IllegalStateException} is thrown. The server can then be
+   * started again, for example after changing its listeners.
+   *
+   * @return This.
+   */
+  public synchronized HTTPServer start() {
     if (context != null) {
       return this;
     }
@@ -99,16 +115,18 @@ public class HTTPServer implements Closeable, Configurable<HTTPServer> {
 
     logger.log(Level.INFO, "Starting the HTTP server. Buckle up!");
 
-    context = new HTTPContext(configuration.getBaseDir());
+    // Only publish the context once every listener is bound, so a failed start leaves no stale context behind
+    HTTPContext newContext = new HTTPContext(configuration.getBaseDir());
 
     try {
       for (HTTPListenerConfiguration listener : configuration.getListeners()) {
-        HTTPServerAcceptorThread server = new HTTPServerAcceptorThread(configuration, context, listener);
+        HTTPServerAcceptorThread server = new HTTPServerAcceptorThread(configuration, newContext, listener);
         servers.add(server);
         server.start();
         logger.log(Level.INFO, "HTTP server listening on port [{0,number,#}]", listener.getPort());
       }
 
+      context = newContext;
       logger.log(Level.INFO, "HTTP server started successfully");
     } catch (Exception e) {
       logger.log(Level.ERROR, "Unable to start the HTTP server because one of the listeners threw an exception.", e);
