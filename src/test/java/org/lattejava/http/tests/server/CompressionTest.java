@@ -41,6 +41,73 @@ public class CompressionTest extends BaseTest {
     };
   }
 
+  @Test(dataProvider = "acceptEncodings")
+  public void acceptEncoding_wildcardAndNotAcceptable(String acceptEncoding, boolean compress, String expectedContentEncoding) throws Exception {
+    // Use case: the response coding follows the Accept-Encoding wildcard and the codings the client marked as not acceptable.
+    HTTPHandler handler = (_, res) -> {
+      res.setCompress(compress);
+      res.setHeader(HTTPValues.Headers.ContentType, "text/plain");
+      res.setStatus(200);
+
+      try (InputStream is = Files.newInputStream(file)) {
+        OutputStream outputStream = res.getOutputStream();
+        is.transferTo(outputStream);
+        outputStream.close();
+      } catch (IOException e) {
+        throw new RuntimeException(e);
+      }
+    };
+
+    try (var client = makeClient("http", null); var ignore = makeServer("http", handler).start()) {
+      var response = client.send(
+          HttpRequest.newBuilder().uri(makeURI("http", "")).header(HTTPValues.Headers.AcceptEncoding, acceptEncoding).GET().build(),
+          HttpResponse.BodyHandlers.ofByteArray()
+      );
+
+      assertEquals(response.statusCode(), 200);
+      assertEquals(response.headers().firstValue(HTTPValues.Headers.ContentEncoding).orElse(null), expectedContentEncoding);
+
+      byte[] body = response.body();
+      if ("gzip".equals(expectedContentEncoding)) {
+        body = new GZIPInputStream(new ByteArrayInputStream(body)).readAllBytes();
+      } else if ("deflate".equals(expectedContentEncoding)) {
+        body = new InflaterInputStream(new ByteArrayInputStream(body)).readAllBytes();
+      }
+
+      assertEquals(new String(body, StandardCharsets.UTF_8), Files.readString(file));
+    }
+  }
+
+  @DataProvider(name = "acceptEncodings")
+  public Object[][] acceptEncodings() {
+    return new Object[][]{
+        // Accept-Encoding, setCompress, expected Content-Encoding
+
+        // The wildcard stands for the server's codings, and gzip is preferred
+        {"*", true, "gzip"},
+        {"*, gzip;q=0", true, "deflate"},
+        {"br, *;q=0.5", true, "gzip"},
+
+        // A coding that is not acceptable is not used
+        {"gzip;q=0", true, null},
+        {"gzip;q=0, deflate", true, "deflate"},
+        {"gzip;q=0, deflate;q=0, *", true, null},
+
+        // Nothing the server supports is acceptable, so the body is sent as is
+        {"*;q=0", true, null},
+        {"br, identity;q=0", true, null},
+
+        // The client rules out a body with no coding, so compression being off doesn't apply
+        {"gzip, identity;q=0", false, "gzip"},
+        {"deflate, *;q=0", false, "deflate"},
+        {"*, identity;q=0", false, "gzip"},
+
+        // Compression is off and a body with no coding is acceptable
+        {"gzip", false, null},
+        {"*", false, null}
+    };
+  }
+
   @Test(dataProvider = "compressedChunkedSchemes")
   public void compress(String scheme, String contentEncoding, String acceptEncoding) throws Exception {
     HTTPHandler handler = (req, res) -> {

@@ -32,6 +32,7 @@ public class HTTPOutputStream extends OutputStream {
   private final List<String> acceptEncodings;
   private final Instrumenter instrumenter;
   private final HTTPOutputProtocol protocol;
+  private final HTTPRequest request;
   private final HTTPResponse response;
   private boolean bodySuppressed;
   private boolean closed;
@@ -44,6 +45,7 @@ public class HTTPOutputStream extends OutputStream {
     this.acceptEncodings = request.getAcceptEncodings();
     this.compress = configuration.isCompressByDefault();
     this.instrumenter = configuration.getInstrumenter();
+    this.request = request;
     this.response = response;
     this.protocol = protocol;
   }
@@ -121,7 +123,9 @@ public class HTTPOutputStream extends OutputStream {
   /**
    * Enables or disables compression of the response body. This may be called repeatedly, but only before the first byte
    * is written: once bytes have been written the body pipeline is fixed and this throws, because the gzip/deflate
-   * streams write header bytes during construction and cannot be installed retroactively.
+   * streams write header bytes during construction and cannot be installed retroactively. A request that rules out a
+   * body with no content coding, see {@link HTTPRequest#isIdentityEncodingAcceptable()}, is compressed even when this is
+   * {@code false}.
    *
    * @param compress {@code true} to write the body compressed when the client accepts a supported encoding.
    * @throws IllegalStateException if called after the response has been committed.
@@ -174,12 +178,14 @@ public class HTTPOutputStream extends OutputStream {
   /**
    * Indicates whether the body will actually be compressed when written. Unlike {@link #isCompress()}, which reports
    * only the configured intent, this also accounts for whether the client's accepted encodings include an encoding the
-   * server supports (gzip or deflate).
+   * server supports (gzip or deflate), and for a client that won't accept the body without a content coding.
    *
-   * @return {@code true} if compression has been requested and a supported content encoding was offered by the client.
+   * @return {@code true} if a supported content encoding was offered by the client, and either compression has been
+   *     requested or the client won't accept the body without one.
    */
   public boolean willCompress() {
-    if (compress) {
+    // A client that won't accept the body without a content coding gets one even when compression is off
+    if (compress || !request.isIdentityEncodingAcceptable()) {
       for (String encoding : acceptEncodings) {
         if (encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Gzip) || encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Deflate)) {
           return true;
@@ -248,7 +254,8 @@ public class HTTPOutputStream extends OutputStream {
 
     boolean gzip = false;
     boolean deflate = false;
-    if (framingBody && compress) {
+    // A client that won't accept the body without a content coding gets one even when compression is off
+    if (framingBody && (compress || !request.isIdentityEncodingAcceptable())) {
       for (String encoding : acceptEncodings) {
         if (encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Gzip)) {
           response.setHeader(HTTPValues.Headers.ContentEncoding, HTTPValues.ContentEncodings.Gzip);

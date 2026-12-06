@@ -93,6 +93,58 @@ public class HTTPRequestTest {
   }
 
   @Test
+  public void acceptEncoding_wildcard() {
+    // Use case: the wildcard stands for the encodings the server supports that the header doesn't name.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "*");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "deflate", "*"));
+
+    // An encoding named with a lower weight keeps its own place
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "deflate;q=0.5, *");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "*", "deflate"));
+
+    // An encoding named as not acceptable is not matched by the wildcard
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "*, GZIP;q=0");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate", "*"));
+
+    // The same across header lines
+    request.setHeaders(HTTPValues.Headers.AcceptEncoding, "deflate;q=0", "*;q=0.5");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "*"));
+
+    // A wildcard that is not acceptable adds nothing
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "br, *;q=0");
+    assertEquals(request.getAcceptEncodings(), List.of("br"));
+  }
+
+  @Test
+  public void acceptEncoding_identityNotAcceptable() {
+    // Use case: the client can rule out a response with no content coding, by name or with the wildcard.
+    HTTPRequest request = new HTTPRequest();
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip, deflate;q=0");
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "gzip, Identity;q=0");
+    assertFalse(request.isIdentityEncodingAcceptable());
+    assertEquals(request.getAcceptEncodings(), List.of("gzip"));
+
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "gzip, *;q=0");
+    assertFalse(request.isIdentityEncodingAcceptable());
+
+    // Naming identity as acceptable wins over the wildcard
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "gzip, identity;q=0.5, *;q=0");
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    // Across header lines
+    request.setHeaders(HTTPValues.Headers.AcceptEncoding, "gzip", "identity;q=0");
+    assertFalse(request.isIdentityEncodingAcceptable());
+
+    request.removeHeader(HTTPValues.Headers.AcceptEncoding);
+    assertTrue(request.isIdentityEncodingAcceptable());
+  }
+
+  @Test
   public void acceptLanguage_invalidHeaderLine() {
     // Use case: an Accept-Language header line that can't be parsed doesn't discard the locales from the other lines.
     HTTPRequest request = new HTTPRequest();

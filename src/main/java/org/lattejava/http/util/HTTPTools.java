@@ -171,6 +171,19 @@ public final class HTTPTools {
    * @return the encodings in priority order, never null
    */
   public static List<String> parseAcceptEncoding(String value) {
+    return parseAcceptEncoding(value, null);
+  }
+
+  /**
+   * Parse an Accept-Encoding header value the same way as {@link #parseAcceptEncoding(String)}, and also collect the
+   * codings the client marked as not acceptable with a q-value of zero. A caller needs these to work out what {@code *}
+   * stands for and whether a response with no content coding is acceptable.
+   *
+   * @param value         the raw header value, e.g. {@code "*, gzip;q=0"}
+   * @param notAcceptable receives the codings with a q-value of zero in the order sent, may be {@code null}
+   * @return the acceptable encodings in priority order, never null
+   */
+  public static List<String> parseAcceptEncoding(String value, List<String> notAcceptable) {
     int cap = 4;
     String[] encodings = new String[cap];
     double[] weights = new double[cap];
@@ -243,6 +256,8 @@ public final class HTTPTools {
           encodings[count] = value.substring(start, encEnd);
           weights[count] = weight;
           count++;
+        } else if (notAcceptable != null) {
+          notAcceptable.add(value.substring(start, encEnd));
         }
       }
 
@@ -253,7 +268,7 @@ public final class HTTPTools {
     }
 
     if (count == 0) {
-      return List.of();
+      return new ArrayList<>(0);
     }
 
     // Insertion sort: weight DESC, original index ASC. Stable on equal weights because we only swap on strict less-than. O(N) on the common

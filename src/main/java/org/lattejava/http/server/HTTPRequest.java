@@ -35,6 +35,11 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   private static final Comparator<Locale.LanguageRange> LANGUAGE_RANGE_BY_WEIGHT_DESC =
       (a, b) -> Double.compare(b.getWeight(), a.getWeight());
 
+  private static final String IDENTITY = "identity";
+
+  // The content codings the server can write, in the order it prefers them. These stand in for the Accept-Encoding wildcard.
+  private static final List<String> SUPPORTED_ENCODINGS = List.of(HTTPValues.ContentEncodings.Gzip, HTTPValues.ContentEncodings.Deflate);
+
   private final List<String> acceptEncodings = new LinkedList<>();
 
   private final Map<String, Object> attributes = new HashMap<>();
@@ -70,6 +75,8 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   private Map<String, List<String>> formData;
 
   private String host;
+
+  private boolean identityEncodingAcceptable = true;
 
   private InputStream inputStream;
 
@@ -389,8 +396,9 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   /**
    * Returns the list of encodings the client will accept in the response body, ordered by priority (highest q-value
-   * first). This is parsed from the {@code Accept-Encoding} request header. The returned list is the live backing
-   * list.
+   * first). This is parsed from the {@code Accept-Encoding} request header. An encoding sent with a q-value of zero is
+   * not acceptable and is left out. When the client sent {@code *}, the encodings the server supports that the header
+   * doesn't name are listed just ahead of it. The returned list is the live backing list.
    *
    * @return The accept-encodings, never {@code null}.
    */
@@ -781,6 +789,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   public void setHeaders(Map<String, List<String>> parameters) {
     this.headers.clear();
     this.acceptEncodings.clear();
+    this.identityEncodingAcceptable = true;
     this.contentEncodings.clear();
     this.cookies.clear();
     this.locales.clear();
@@ -1336,6 +1345,17 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   }
 
   /**
+   * Indicates whether the client will accept a response body with no content coding. This is true unless the
+   * {@code Accept-Encoding} request header rules it out, either with {@code identity;q=0} or with {@code *;q=0} and no
+   * entry for {@code identity} (RFC 9110 section 12.5.3).
+   *
+   * @return {@code true} if a response with no content coding is acceptable.
+   */
+  public boolean isIdentityEncodingAcceptable() {
+    return identityEncodingAcceptable;
+  }
+
+  /**
    * Determines if the request is asking for the server to keep the connection alive. This is based on the Connection
    * header.
    * <p>
@@ -1535,6 +1555,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
     switch (lowerName) {
       case HTTPValues.Headers.AcceptEncodingLower:
         acceptEncodings.clear();
+        identityEncodingAcceptable = true;
         return true;
       case HTTPValues.Headers.AcceptLanguageLower:
         locales.clear();
@@ -1548,6 +1569,16 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
       default:
         return false;
     }
+  }
+
+  private static boolean containsIgnoreCase(List<String> values, String value) {
+    for (String candidate : values) {
+      if (candidate.equalsIgnoreCase(value)) {
+        return true;
+      }
+    }
+
+    return false;
   }
 
   private Set<String> connectionTokens() {
@@ -1582,7 +1613,24 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
       case HTTPValues.Headers.AcceptEncodingLower:
         List<String> acceptEncodingValues = headers.get(name);
         boolean oneValue = acceptEncodingValues == null || acceptEncodingValues.size() < 2;
-        setAcceptEncodings(HTTPTools.parseAcceptEncoding(oneValue ? value : String.join(",", acceptEncodingValues)));
+        List<String> notAcceptable = new ArrayList<>(0);
+        List<String> acceptable = HTTPTools.parseAcceptEncoding(oneValue ? value : String.join(",", acceptEncodingValues), notAcceptable);
+
+        // The wildcard matches every coding the header doesn't name (RFC 9110 section 12.5.3). Put the codings the server supports
+        // that it matches in its place, so that a coding named with a weight of zero stays excluded.
+        int wildcard = acceptable.indexOf("*");
+        if (wildcard != -1) {
+          for (String supported : SUPPORTED_ENCODINGS) {
+            if (!containsIgnoreCase(acceptable, supported) && !containsIgnoreCase(notAcceptable, supported)) {
+              acceptable.add(wildcard++, supported);
+            }
+          }
+        }
+
+        // No content coding is acceptable unless the header rules out identity, or rules out everything it doesn't name
+        identityEncodingAcceptable = notAcceptable.isEmpty()
+            || !(containsIgnoreCase(notAcceptable, IDENTITY) || (notAcceptable.contains("*") && !containsIgnoreCase(acceptable, IDENTITY)));
+        setAcceptEncodings(acceptable);
         break;
       case HTTPValues.Headers.AcceptLanguageLower:
         List<String> acceptLanguageValues = headers.get(name);
