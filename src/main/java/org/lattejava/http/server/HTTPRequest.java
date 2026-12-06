@@ -981,10 +981,11 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   }
 
   /**
-   * Returns the decoded request path, without the query string. Defaults to {@code "/"} until {@link #setPath(String)}
-   * is called.
+   * Returns the request path as received, still percent-encoded, without the query string. The path is not decoded:
+   * {@link #getReconstructedURL()} builds on it, and routers that match on raw path segments depend on it. Defaults to
+   * {@code "/"} until {@link #setPath(String)} is called.
    *
-   * @return The request path, never {@code null}.
+   * @return The raw request path, never {@code null}.
    */
   public String getPath() {
     return path;
@@ -993,7 +994,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   /**
    * Sets the request path. If the given value contains a query string ({@code ?...}), it is split off: the query string
    * is stored (see {@link #getQueryString()}) and parsed into the URL parameters, while only the path portion is
-   * retained. This clears any previously set URL parameters.
+   * retained, as given, without percent-decoding. This clears any previously set URL parameters.
    *
    * <pre>{@code
    * HTTPRequest request = ...;
@@ -1016,7 +1017,6 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
       HTTPTools.parseEncodedData(chars, questionMark + 1, chars.length, urlParameters);
     }
 
-    // Only save the path portion and ensure we decode it properly
     this.path = questionMark > 0 ? new String(chars, 0, questionMark) : path;
   }
 
