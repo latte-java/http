@@ -62,8 +62,14 @@ public class HTTPServerAcceptorThread extends Thread {
       this.socket = new ServerSocket();
     }
 
-    socket.setSoTimeout(0); // Always block
-    socket.bind(new InetSocketAddress(listener.getBindAddress(), listener.getPort()), configuration.getMaxPendingSocketConnections());
+    try {
+      socket.setSoTimeout(0); // Always block
+      socket.bind(new InetSocketAddress(listener.getBindAddress(), listener.getPort()), configuration.getMaxPendingSocketConnections());
+    } catch (IOException e) {
+      // Release the unbound socket so a failed start leaks nothing
+      socket.close();
+      throw e;
+    }
 
     if (instrumenter != null) {
       instrumenter.serverStarted();
