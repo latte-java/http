@@ -36,6 +36,38 @@ public class HTTPRequestTest {
     assertEquals(request.getAcceptEncodings(), List.of("foo", "bar", "baz"));
   }
 
+  @DataProvider
+  public Object[][] undecodableContentTypes() {
+    return new Object[][]{
+        // Unknown charset.
+        {"text/plain; charset=bogus"},
+        // Illegal charset name.
+        {"text/plain; charset=bad/name"},
+        // Multipart without a boundary.
+        {"multipart/form-data"},
+        // Multipart with an empty boundary.
+        {"multipart/form-data; boundary="},
+    };
+  }
+
+  @Test(dataProvider = "undecodableContentTypes")
+  public void content_type_that_cannot_be_decoded_is_bad_request(String contentType) {
+    // Use case: A Content-Type with an unusable charset or a multipart type with no boundary is rejected as a 400.
+    var request = new HTTPRequest();
+    var e = expectThrows(BadRequestException.class, () -> request.setHeader(HTTPValues.Headers.ContentType, contentType));
+    assertEquals(e.getStatus(), 400);
+  }
+
+  @Test
+  public void content_type_charset_and_boundary_are_decoded() {
+    // Use case: A known charset and a multipart boundary are decoded from the Content-Type.
+    var request = new HTTPRequest();
+    request.setHeader(HTTPValues.Headers.ContentType, "multipart/form-data; boundary=abc; charset=ISO-8859-1");
+    assertEquals(request.getCharacterEncoding(), StandardCharsets.ISO_8859_1);
+    assertEquals(request.getMultipartBoundary(), "abc");
+    assertTrue(request.isMultipart());
+  }
+
   @Test
   public void acceptEncoding_invalidQValue() {
     // Use case: an Accept-Encoding weight that is not a valid qvalue is ignored, so it neither rules a coding out nor moves

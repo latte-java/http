@@ -244,6 +244,12 @@ public class HTTPToolsTest extends BaseTest {
   }
 
   @Test
+  public void parseHeaderValue_unsupported_extended_charset_falls_back_to_utf8() {
+    // Use case: An RFC 8187 extended parameter naming an unsupported charset is decoded as UTF-8 instead of failing.
+    assertEquals(HTTPTools.parseHeaderValue("form-data; filename*=bogus''foo.jpg"), new HTTPTools.HeaderValue("form-data", Map.of("filename", "foo.jpg")));
+  }
+
+  @Test
   public void parseHeaderValue() {
     assertEquals(HTTPTools.parseHeaderValue("text/plain; charset=iso8859-1"), new HTTPTools.HeaderValue("text/plain", Map.of("charset", "iso8859-1")));
     assertEquals(HTTPTools.parseHeaderValue("text/plain; charset=iso-8859-1"), new HTTPTools.HeaderValue("text/plain", Map.of("charset", "iso-8859-1")));

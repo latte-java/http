@@ -74,6 +74,44 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
     }
   }
 
+  @DataProvider
+  public Object[][] undecodableContentTypes() {
+    return new Object[][]{
+        // Unknown charset.
+        {"text/plain; charset=bogus"},
+        // Multipart without a boundary.
+        {"multipart/form-data"},
+    };
+  }
+
+  @Test(dataProvider = "undecodableContentTypes")
+  public void content_type_that_cannot_be_decoded_resets_only_that_stream(String contentType) throws Exception {
+    // Use case: A Content-Type the request can't decode resets its stream with PROTOCOL_ERROR and the connection keeps
+    // serving new streams.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    HTTPHandler handler = (_, res) -> res.setStatus(200);
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // The stream with the bad Content-Type is reset.
+      byte[] block = hpackWith(List.of(new HPACKDynamicTable.HeaderField("content-type", contentType)));
+      writeFrameHeader(out, block.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
+      out.write(block);
+      out.flush();
+      assertEquals(readUntilRstStream(in), 0x1 /* PROTOCOL_ERROR */);
+
+      // A following request on the same connection is answered.
+      block = hpackWith(List.of());
+      writeFrameHeader(out, block.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3);
+      out.write(block);
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 3);
+    }
+  }
+
   // ─── §8.1.2.1: pseudo-header rules ──────────────────────────────────────────────────────────────
 
   /**

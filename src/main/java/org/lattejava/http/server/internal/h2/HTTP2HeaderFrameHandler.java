@@ -118,9 +118,17 @@ public class HTTP2HeaderFrameHandler {
       return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
     }
 
-    HTTPRequest request = HTTP2Tools.buildRequest(fields, context, configuration.getContextPath(),
-        listener.getCertificate() != null ? "https" : "http", listener.getPort(),
-        socket.getInetAddress().getHostAddress());
+    HTTPRequest request;
+    try {
+      request = HTTP2Tools.buildRequest(fields, context, configuration.getContextPath(),
+          listener.getCertificate() != null ? "https" : "http", listener.getPort(),
+          socket.getInetAddress().getHostAddress());
+    } catch (BadRequestException e) {
+      // A header value the request can't decode (e.g. an unknown charset) fails this stream only.
+      logger.log(Level.DEBUG, "Rejecting stream [{0}]: [{1}]", stream.streamId(), e.getMessage());
+      stream.deregister();
+      return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
+    }
     stream.setRequest(request);
 
     // §8.1.2.6: track declared content-length for DATA frame validation.

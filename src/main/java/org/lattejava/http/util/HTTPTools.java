@@ -795,7 +795,8 @@ public final class HTTPTools {
         String charsetName = new String(chars, start, i - start);
         try {
           charset = Charset.forName(charsetName);
-        } catch (IllegalCharsetNameException e) {
+        } catch (IllegalArgumentException e) {
+          // Covers both IllegalCharsetNameException and UnsupportedCharsetException.
           charset = StandardCharsets.UTF_8; // Fallback to UTF-8
         }
         start = i + 1;

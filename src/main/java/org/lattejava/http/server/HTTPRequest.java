@@ -285,6 +285,8 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    *
    * @param name  The header name.
    * @param value The header value.
+   * @throws BadRequestException If the value is a {@code Content-Type} with an unknown or illegal charset, or a multipart
+   *                             type without a boundary.
    */
   public void addHeader(String name, String value) {
     name = HTTPTools.asciiLowerCase(name);
@@ -1507,6 +1509,8 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    *
    * @param name  The header name.
    * @param value The header value.
+   * @throws BadRequestException If the value is a {@code Content-Type} with an unknown or illegal charset, or a multipart
+   *                             type without a boundary.
    */
   public void setHeader(String name, String value) {
     name = name.toLowerCase(Locale.ROOT);
@@ -1750,11 +1754,20 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
         if (headerValue.value().startsWith(HTTPValues.ContentTypes.MultipartPrefix)) {
           this.multipart = true;
           this.multipartBoundary = headerValue.parameters().get(HTTPValues.ContentTypes.BoundaryParameter);
+          if (multipartBoundary == null || multipartBoundary.isEmpty()) {
+            // RFC 2046 §5.1.1 — the boundary parameter is required for every multipart type.
+            throw new BadRequestException("The multipart Content-Type header is missing the boundary parameter");
+          }
         }
 
         String charset = headerValue.parameters().get(HTTPValues.ContentTypes.CharsetParameter);
         if (charset != null) {
-          this.encoding = Charset.forName(charset);
+          try {
+            this.encoding = Charset.forName(charset);
+          } catch (IllegalArgumentException e) {
+            // Covers both IllegalCharsetNameException and UnsupportedCharsetException.
+            throw new BadRequestException("The Content-Type header has an unknown or illegal charset [" + charset + "]");
+          }
         }
 
         break;

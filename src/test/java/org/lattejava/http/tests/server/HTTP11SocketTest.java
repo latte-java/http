@@ -426,6 +426,35 @@ public class HTTP11SocketTest extends BaseSocketTest {
         """);
   }
 
+  @DataProvider
+  public Object[][] undecodableContentTypes() {
+    return new Object[][]{
+        // Unknown charset.
+        {"text/plain; charset=bogus"},
+        // Multipart without a boundary.
+        {"multipart/form-data"},
+    };
+  }
+
+  @Test(dataProvider = "undecodableContentTypes")
+  public void content_type_that_cannot_be_decoded(String contentType) throws Exception {
+    // Use case: A Content-Type with an unknown charset or a multipart type with no boundary gets a 400 and the
+    // connection is closed.
+    withRequest("""
+        POST / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Type: %s\r
+        Content-Length: {contentLength}\r
+        \r
+        {body}""".formatted(contentType)
+    ).expectResponse("""
+        HTTP/1.1 400 \r
+        connection: close\r
+        content-length: 0\r
+        \r
+        """);
+  }
+
   @Test
   public void duplicate_cookie_name_first_wins() throws Exception {
     // Use case: Two cookies with the same name in one Cookie header reach the handler in the order sent, and the first
