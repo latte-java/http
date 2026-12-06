@@ -44,6 +44,13 @@ public final class HTTP1Validator {
       return HTTPValues.Status.BadRequest;
     }
 
+    // RFC 9110 §2.5: a higher minor version of a supported major version is processed as the highest minor version we
+    // support, so HTTP/1.2 through HTTP/1.9 are handled (and reported to the handler) as HTTP/1.1.
+    if (protocol.length() == 8 && protocol.startsWith("HTTP/1.") && protocol.charAt(7) >= '2' && protocol.charAt(7) <= '9') {
+      request.setProtocol(HTTPValues.Protocols.HTTTP1_1);
+      protocol = HTTPValues.Protocols.HTTTP1_1;
+    }
+
     // Minor versions less than 1 are allowed per spec. For example, HTTP/1.0 should be allowed and is considered to be compatible enough.
     if (!protocol.equals("HTTP/1.0") && !protocol.equals("HTTP/1.1")) {
       if (debugEnabled) {

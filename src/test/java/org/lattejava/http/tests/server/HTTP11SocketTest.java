@@ -1020,9 +1020,9 @@ public class HTTP11SocketTest extends BaseSocketTest {
         \r
         """);
 
-    // Invalid: HTTP/1.2
+    // Invalid: HTTP/2.1 (unsupported major version over HTTP/1 framing)
     withRequest("""
-        GET / HTTP/1.2\r
+        GET / HTTP/2.1\r
         Host: cyberdyne-systems.com\r
         Content-Type: plain/text\r
         Content-Length: {contentLength}\r
@@ -1049,6 +1049,22 @@ public class HTTP11SocketTest extends BaseSocketTest {
         content-length: 0\r
         \r
         """);
+  }
+
+  @Test
+  public void higher_minor_version_accepted() throws Exception {
+    // Use case: A request with a higher HTTP/1 minor version is processed as HTTP/1.1 instead of being rejected, and the
+    // handler sees HTTP/1.1.
+    for (String version : List.of("HTTP/1.2", "HTTP/1.9")) {
+      var protocol = new AtomicReference<String>();
+      withRequest("GET / " + version + "\r\nHost: cyberdyne-systems.com\r\n\r\n")
+          .withHandler((req, res) -> {
+            protocol.set(req.getProtocol());
+            res.setStatus(200);
+          })
+          .expectResponse("HTTP/1.1 200 \r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n");
+      assertEquals(protocol.get(), "HTTP/1.1", version);
+    }
   }
 
   @Test(invocationCount = 100)
