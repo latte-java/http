@@ -32,6 +32,15 @@ public class HTTP1ConfigurationTest extends BaseTest {
   }
 
   @Test
+  public void chunked_buffer_size_minimum() {
+    // Use case: The documented minimum chunked buffer size is accepted and anything smaller is rejected.
+    assertEquals(new HTTP1Configuration().withChunkedBufferSize(1024).getChunkedBufferSize(), 1024);
+
+    var e = expectThrows(IllegalArgumentException.class, () -> new HTTP1Configuration().withChunkedBufferSize(1023));
+    assertEquals(e.getMessage(), "The chunked buffer size must be greater than or equal to 1024 bytes");
+  }
+
+  @Test
   public void defaults_are_populated() {
     var c = new HTTP1Configuration();
     assertEquals(c.getChunkedBufferSize(), 4 * 1024);
