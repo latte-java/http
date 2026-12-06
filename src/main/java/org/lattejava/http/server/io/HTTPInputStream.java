@@ -167,17 +167,24 @@ public class HTTPInputStream extends InputStream {
       return 0;
     }
 
-    if (!initialized) {
-      initialize();
-    }
-
     // When a maximum content length has been specified, read at most one byte past the maximum so the streaming check
     // below can trip with a single boundary read. maximumContentLength is a long so the +1 cannot overflow at the int
     // boundary, but we still clamp against len via Math.min before casting back to int.
-    int maxReadLen = maximumContentLength == -1
-        ? len
-        : (int) Math.min(len, maximumContentLength - bytesRead + 1L);
-    int read = delegate.read(b, off, maxReadLen);
+    int read;
+    try {
+      if (!initialized) {
+        initialize();
+      }
+
+      int maxReadLen = maximumContentLength == -1
+          ? len
+          : (int) Math.min(len, maximumContentLength - bytesRead + 1L);
+      read = delegate.read(b, off, maxReadLen);
+    } catch (ZipException e) {
+      // The gzip or deflate decoder rejected the body. That's bad client data, not a server failure.
+      throw new ContentDecodingException("Unable to decode the request body using the Content-Encoding " + request.getContentEncodings() + ".", e);
+    }
+
     if (read > 0) {
       bytesRead += read;
     }
