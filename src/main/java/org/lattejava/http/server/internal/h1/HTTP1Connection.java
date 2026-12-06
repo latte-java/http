@@ -43,6 +43,10 @@ public class HTTP1Connection extends BaseHTTPConnection {
 
   private final HTTPListenerConfiguration listener;
 
+  // The current request's body stream, or null for a bodyless request. Used to tell a truncated request body apart from
+  // other IO failures.
+  private volatile HTTPInputStream bodyInputStream;
+
   private long handledRequests;
 
   private volatile boolean shuttingDown;
@@ -133,6 +137,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
         if (request.hasBody()) {
           httpInputStream = new HTTPInputStream(configuration, request, inputStream, maximumContentLength);
           request.setInputStream(httpInputStream);
+          bodyInputStream = httpInputStream;
         } else {
           // Bodyless requests (the GET/HEAD common case): give the handler a zero-allocation empty stream so
           // readAllBytes() returns a shared empty byte[] instead of the JDK default's 16 KB-allocate-then-discard pattern.
@@ -140,6 +145,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
           // is false), so skipping the wrapper here is behaviour-preserving.
           httpInputStream = null;
           request.setInputStream(EmptyHTTPInputStream.INSTANCE);
+          bodyInputStream = null;
         }
 
         // Set the Connection response header as soon as possible
@@ -290,8 +296,16 @@ public class HTTP1Connection extends BaseHTTPConnection {
       }
       closeSocketOnly(CloseSocketReason.Expected);
     } catch (IOException e) {
-      logger.log(Level.DEBUG, MessageFormat.format("[{0}] Closing socket with status [{1}]. An IO exception was thrown during processing. These are pretty common.", Thread.currentThread().threadId(), HTTPValues.Status.InternalServerError), e);
-      closeSocketOnError(response, HTTPValues.Status.InternalServerError);
+      HTTPInputStream body = bodyInputStream;
+      if (e instanceof EOFException && body != null && !body.isFinished()) {
+        // The client closed the connection before sending the whole request body. There is no one to answer and it isn't
+        // a server error, so close without writing a response.
+        logger.log(Level.DEBUG, "[{0}] Closing socket. The client closed the connection before sending the entire request body. Reason [{1}].", Thread.currentThread().threadId(), e.getMessage());
+        closeSocketOnly(CloseSocketReason.Expected);
+      } else {
+        logger.log(Level.DEBUG, MessageFormat.format("[{0}] Closing socket with status [{1}]. An IO exception was thrown during processing. These are pretty common.", Thread.currentThread().threadId(), HTTPValues.Status.InternalServerError), e);
+        closeSocketOnError(response, HTTPValues.Status.InternalServerError);
+      }
     } catch (Throwable e) {
       ExceptionHandlerContext context = new ExceptionHandlerContext(request, HTTPValues.Status.InternalServerError, e);
       try {

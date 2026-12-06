@@ -234,6 +234,26 @@ public class HTTPInputStreamTest extends BaseTest {
     }
   }
 
+  @Test
+  public void read_fixedLength_truncatedByClient_closesWithoutResponse() throws Exception {
+    // Use case: When the handler lets the failure from a truncated fixed length body propagate, the server closes the
+    // connection without writing a response.
+    HTTPHandler handler = (req, res) -> {
+      req.getInputStream().readAllBytes();
+      res.setStatus(200);
+    };
+
+    try (var server = makeServer("http", handler).start(); var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      // Send half of the declared body, then close the write side.
+      socket.setSoTimeout(5_000);
+      socket.getOutputStream().write(("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n" + "x".repeat(50)).getBytes(StandardCharsets.US_ASCII));
+      socket.getOutputStream().flush();
+      socket.shutdownOutput();
+
+      assertEquals(socket.getInputStream().readAllBytes().length, 0);
+    }
+  }
+
   private HTTPInputStream compressedBody(byte[] compressed, long maximumContentLength) {
     HTTPRequest request = new HTTPRequest();
     request.setHeader(HTTPValues.Headers.ContentEncoding, HTTPValues.ContentEncodings.Gzip);
