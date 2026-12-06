@@ -43,18 +43,36 @@ public class HTTPRequestTest {
         {"text/plain; charset=bogus"},
         // Illegal charset name.
         {"text/plain; charset=bad/name"},
-        // Multipart without a boundary.
-        {"multipart/form-data"},
-        // Multipart with an empty boundary.
-        {"multipart/form-data; boundary="},
     };
   }
 
   @Test(dataProvider = "undecodableContentTypes")
   public void content_type_that_cannot_be_decoded_is_bad_request(String contentType) {
-    // Use case: A Content-Type with an unusable charset or a multipart type with no boundary is rejected as a 400.
+    // Use case: A Content-Type with an unusable charset is rejected as a 400 when the header is set.
     var request = new HTTPRequest();
     var e = expectThrows(BadRequestException.class, () -> request.setHeader(HTTPValues.Headers.ContentType, contentType));
+    assertEquals(e.getStatus(), 400);
+  }
+
+  @DataProvider
+  public Object[][] multipartWithoutBoundary() {
+    return new Object[][]{
+        // No boundary parameter.
+        {"multipart/form-data"},
+        // An empty boundary parameter.
+        {"multipart/form-data; boundary="},
+    };
+  }
+
+  @Test(dataProvider = "multipartWithoutBoundary")
+  public void multipart_without_boundary_is_bad_request_only_when_parsed(String contentType) {
+    // Use case: A multipart Content-Type with no usable boundary is accepted as a header, and is rejected as a 400 only
+    // when the body is parsed as form data.
+    var request = new HTTPRequest();
+    request.setHeader(HTTPValues.Headers.ContentType, contentType);
+    assertTrue(request.isMultipart());
+
+    var e = expectThrows(BadRequestException.class, request::getFormData);
     assertEquals(e.getStatus(), 400);
   }
 

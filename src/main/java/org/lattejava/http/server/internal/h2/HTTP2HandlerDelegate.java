@@ -29,6 +29,9 @@ public class HTTP2HandlerDelegate implements Runnable {
 
   private final HTTP2Settings peerSettings;
 
+  // Set when the request headers couldn't be decoded. The handler is skipped and this is answered as a response.
+  private final HTTPProcessingException rejection;
+
   private final HTTPRequest request;
 
   private final HTTPResponse response;
@@ -39,12 +42,14 @@ public class HTTP2HandlerDelegate implements Runnable {
 
   public HTTP2HandlerDelegate(HTTPServerConfiguration configuration, HTTP2Window connectionSendWindow,
                               HPACKEncoder encoder, Set<Thread> handlerThreads, HTTP2Settings peerSettings,
-                              HTTPRequest request, HTTPResponse response, HTTP2Stream stream, HTTP2WriterThread writer) {
+                              HTTPProcessingException rejection, HTTPRequest request, HTTPResponse response,
+                              HTTP2Stream stream, HTTP2WriterThread writer) {
     this.configuration = configuration;
     this.connectionSendWindow = connectionSendWindow;
     this.encoder = encoder;
     this.handlerThreads = handlerThreads;
     this.peerSettings = peerSettings;
+    this.rejection = rejection;
     this.request = request;
     this.response = response;
     this.stream = stream;
@@ -68,6 +73,10 @@ public class HTTP2HandlerDelegate implements Runnable {
       // them and the stream ends with an empty DATA frame.
       outputStream.setSuppressBody(suppressBody);
       response.setOutputStream(outputStream);
+
+      if (rejection != null) {
+        throw rejection;
+      }
 
       configuration.getHandler().handle(request, response);
 

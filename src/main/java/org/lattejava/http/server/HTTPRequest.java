@@ -285,8 +285,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    *
    * @param name  The header name.
    * @param value The header value.
-   * @throws BadRequestException If the value is a {@code Content-Type} with an unknown or illegal charset, or a multipart
-   *                             type without a boundary.
+   * @throws BadRequestException If the value is a {@code Content-Type} with an unknown or illegal charset.
    */
   public void addHeader(String name, String value) {
     name = HTTPTools.asciiLowerCase(name);
@@ -772,6 +771,12 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
         byte[] body = getBodyBytes();
         HTTPTools.parseEncodedData(body, 0, body.length, getCharacterEncoding(), formData);
       } else if (isMultipart()) {
+        // RFC 2046 §5.1.1 — the boundary parameter is required for every multipart type. It is only needed to parse the
+        // body, so a request whose body is never parsed as form data is not rejected for lacking one.
+        if (multipartBoundary == null || multipartBoundary.isEmpty()) {
+          throw new BadRequestException("The multipart Content-Type header is missing the boundary parameter");
+        }
+
         try {
           multipartStreamProcessor.process(inputStream, formData, files, multipartBoundary.getBytes());
         } catch (IOException e) {
@@ -1509,8 +1514,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    *
    * @param name  The header name.
    * @param value The header value.
-   * @throws BadRequestException If the value is a {@code Content-Type} with an unknown or illegal charset, or a multipart
-   *                             type without a boundary.
+   * @throws BadRequestException If the value is a {@code Content-Type} with an unknown or illegal charset.
    */
   public void setHeader(String name, String value) {
     name = name.toLowerCase(Locale.ROOT);
@@ -1754,10 +1758,6 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
         if (headerValue.value().startsWith(HTTPValues.ContentTypes.MultipartPrefix)) {
           this.multipart = true;
           this.multipartBoundary = headerValue.parameters().get(HTTPValues.ContentTypes.BoundaryParameter);
-          if (multipartBoundary == null || multipartBoundary.isEmpty()) {
-            // RFC 2046 §5.1.1 — the boundary parameter is required for every multipart type.
-            throw new BadRequestException("The multipart Content-Type header is missing the boundary parameter");
-          }
         }
 
         String charset = headerValue.parameters().get(HTTPValues.ContentTypes.CharsetParameter);

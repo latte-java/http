@@ -426,27 +426,16 @@ public class HTTP11SocketTest extends BaseSocketTest {
         """);
   }
 
-  @DataProvider
-  public Object[][] undecodableContentTypes() {
-    return new Object[][]{
-        // Unknown charset.
-        {"text/plain; charset=bogus"},
-        // Multipart without a boundary.
-        {"multipart/form-data"},
-    };
-  }
-
-  @Test(dataProvider = "undecodableContentTypes")
-  public void content_type_that_cannot_be_decoded(String contentType) throws Exception {
-    // Use case: A Content-Type with an unknown charset or a multipart type with no boundary gets a 400 and the
-    // connection is closed.
+  @Test
+  public void content_type_with_unknown_charset() throws Exception {
+    // Use case: A Content-Type with an unknown charset gets a 400 and the connection is closed.
     withRequest("""
         POST / HTTP/1.1\r
         Host: cyberdyne-systems.com\r
-        Content-Type: %s\r
+        Content-Type: text/plain; charset=bogus\r
         Content-Length: {contentLength}\r
         \r
-        {body}""".formatted(contentType)
+        {body}"""
     ).expectResponse("""
         HTTP/1.1 400 \r
         connection: close\r
@@ -517,6 +506,47 @@ public class HTTP11SocketTest extends BaseSocketTest {
     assertEquals(first.get(), "first");
     assertEquals(all.get(), List.of("first", "second"));
     assertEquals(headerValues.get(), List.of("session=first; theme=dark", "session=second"));
+  }
+
+  @Test
+  public void multipart_without_boundary_body_not_parsed() throws Exception {
+    // Use case: A multipart Content-Type with no boundary is served normally when the handler never parses the body as
+    // form data.
+    withRequest("""
+        POST / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Type: multipart/form-data\r
+        Content-Length: {contentLength}\r
+        \r
+        {body}"""
+    ).expectResponse("""
+        HTTP/1.1 200 \r
+        connection: keep-alive\r
+        content-length: 0\r
+        \r
+        """);
+  }
+
+  @Test
+  public void multipart_without_boundary_body_parsed() throws Exception {
+    // Use case: A multipart Content-Type with no boundary gets a 400 and the connection is closed when the handler
+    // parses the body as form data.
+    withRequest("""
+        POST / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Type: multipart/form-data\r
+        Content-Length: {contentLength}\r
+        \r
+        {body}"""
+    ).withHandler((req, res) -> {
+      req.getFormData();
+      res.setStatus(200);
+    }).expectResponse("""
+        HTTP/1.1 400 \r
+        connection: close\r
+        content-length: 0\r
+        \r
+        """);
   }
 
   @Test

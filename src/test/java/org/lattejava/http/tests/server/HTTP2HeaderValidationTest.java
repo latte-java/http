@@ -74,34 +74,30 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
     }
   }
 
-  @DataProvider
-  public Object[][] undecodableContentTypes() {
-    return new Object[][]{
-        // Unknown charset.
-        {"text/plain; charset=bogus"},
-        // Multipart without a boundary.
-        {"multipart/form-data"},
-    };
-  }
-
-  @Test(dataProvider = "undecodableContentTypes")
-  public void content_type_that_cannot_be_decoded_resets_only_that_stream(String contentType) throws Exception {
-    // Use case: A Content-Type the request can't decode resets its stream with PROTOCOL_ERROR and the connection keeps
-    // serving new streams.
+  @Test
+  public void content_type_with_unknown_charset_is_bad_request_on_that_stream() throws Exception {
+    // Use case: A Content-Type whose charset can't be decoded is answered with a 400 on its own stream without calling
+    // the handler, and the connection keeps serving new streams.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
-    HTTPHandler handler = (_, res) -> res.setStatus(200);
+    var handlerCalls = new AtomicInteger();
+    HTTPHandler handler = (_, res) -> {
+      handlerCalls.incrementAndGet();
+      res.setStatus(200);
+    };
     try (var server = makeServer("http", handler, listener).start();
          var sock = openH2CConnection(server.getActualPort())) {
       sock.setSoTimeout(5000);
       var out = sock.getOutputStream();
       var in = sock.getInputStream();
 
-      // The stream with the bad Content-Type is reset.
-      byte[] block = hpackWith(List.of(new HPACKDynamicTable.HeaderField("content-type", contentType)));
+      // The stream with the bad Content-Type gets a 400 response.
+      byte[] block = hpackWith(List.of(new HPACKDynamicTable.HeaderField("content-type", "text/plain; charset=bogus")));
       writeFrameHeader(out, block.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
       out.write(block);
       out.flush();
-      assertEquals(readUntilRstStream(in), 0x1 /* PROTOCOL_ERROR */);
+      byte[] responseBlock = awaitFrame(in, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */);
+      assertEquals(responseBlock[0], (byte) 0x8C, "Expected the indexed [:status: 400] field first");
+      assertEquals(handlerCalls.get(), 0);
 
       // A following request on the same connection is answered.
       block = hpackWith(List.of());
@@ -109,6 +105,27 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
       out.write(block);
       out.flush();
       assertEquals(readUntilResponseHeaders(in), 3);
+      assertEquals(handlerCalls.get(), 1);
+    }
+  }
+
+  @Test
+  public void multipart_without_boundary_is_served_when_the_body_is_not_parsed() throws Exception {
+    // Use case: A multipart Content-Type with no boundary is not rejected when the handler never parses the body as
+    // form data, so the request gets the handler's response.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    HTTPHandler handler = (_, res) -> res.setStatus(200);
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+
+      byte[] block = hpackWith(List.of(new HPACKDynamicTable.HeaderField("content-type", "multipart/form-data")));
+      writeFrameHeader(out, block.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
+      out.write(block);
+      out.flush();
+      byte[] responseBlock = awaitFrame(sock.getInputStream(), 0x1 /* HEADERS */, 0x4 /* END_HEADERS */);
+      assertEquals(responseBlock[0], (byte) 0x88, "Expected the indexed [:status: 200] field first");
     }
   }
 
