@@ -612,6 +612,44 @@ public class CompressionTest extends BaseTest {
     }
   }
 
+  @Test(dataProvider = "schemes")
+  public void notAcceptableEncodingSkipped(String scheme) throws Exception {
+    // Use case: An encoding the client marks with a zero q-value is never applied; the server falls back to the next
+    // acceptable encoding, or to no compression when none remain.
+    HTTPHandler handler = (_, res) -> {
+      res.setCompress(true);
+      res.setHeader(HTTPValues.Headers.ContentType, "text/plain");
+      res.setStatus(200);
+      try (InputStream is = Files.newInputStream(file)) {
+        OutputStream outputStream = res.getOutputStream();
+        is.transferTo(outputStream);
+        outputStream.close();
+      }
+    };
+
+    try (var client = makeClient(scheme, null); var ignore = makeServer(scheme, handler).start()) {
+      URI uri = makeURI(scheme, "");
+
+      // The only listed encoding is not acceptable, so the body is sent uncompressed.
+      var response = client.send(
+          HttpRequest.newBuilder().header(HTTPValues.Headers.AcceptEncoding, "gzip;q=0").uri(uri).GET().build(),
+          _ -> HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8)
+      );
+      assertEquals(response.statusCode(), 200);
+      assertNull(response.headers().firstValue(HTTPValues.Headers.ContentEncoding).orElse(null));
+      assertEquals(response.body(), Files.readString(file));
+
+      // The first listed encoding is not acceptable, so the next one is used.
+      var compressed = client.send(
+          HttpRequest.newBuilder().header(HTTPValues.Headers.AcceptEncoding, "gzip;q=0, deflate").uri(uri).GET().build(),
+          _ -> HttpResponse.BodySubscribers.ofByteArray()
+      );
+      assertEquals(compressed.statusCode(), 200);
+      assertEquals(compressed.headers().firstValue(HTTPValues.Headers.ContentEncoding).orElse(null), HTTPValues.ContentEncodings.Deflate);
+      assertEquals(new String(new InflaterInputStream(new ByteArrayInputStream(compressed.body())).readAllBytes(), StandardCharsets.UTF_8), Files.readString(file));
+    }
+  }
+
   @Test(dataProvider = "chunkedSchemes")
   public void requestedButNotAccepted_unSupportedEncoding(String scheme, boolean chunked) throws Exception {
     // Use case: setCompress(true), and 'Accept-Encoding: br' which is valid, but not yet supported

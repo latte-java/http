@@ -200,7 +200,7 @@ public final class HTTPTools {
    * {@code x-gzip} is returned as {@code gzip} (RFC 9110 section 8.4.1.3).
    *
    * @param value the raw header value, e.g. {@code "gzip, deflate, br;q=0.5"}
-   * @return the encodings in priority order, never null
+   * @return the acceptable encodings in priority order, never null
    */
   public static List<String> parseAcceptEncoding(String value) {
     return parseAcceptEncoding(value, null);

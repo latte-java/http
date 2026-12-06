@@ -651,6 +651,19 @@ public class HTTPRequestTest {
   }
 
   @Test
+  public void acceptEncodingQZeroExcluded() {
+    // Use case: Encodings the client marks with a zero q-value are not acceptable and are left out of the parsed list,
+    // while the remaining encodings keep their priority order.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip;q=0, br;q=0.5, deflate, identity;q=0.000");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate", "br"));
+
+    request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip;q=0");
+    assertEquals(request.getAcceptEncodings(), List.of());
+  }
+
+  @Test
   public void decodeHeaders() {
     HTTPRequest request = new HTTPRequest();
     request.setHeader("coNTent-LENGTH", "42");
