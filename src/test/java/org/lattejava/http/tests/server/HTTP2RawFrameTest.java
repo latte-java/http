@@ -1273,6 +1273,46 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
    * PRIORITY frame, then a valid HEADERS request. The server should respond successfully.
    */
   @Test
+  public void response_header_frames_respect_peer_max_frame_size() throws Exception {
+    // Use case: When the server's own max frame size is larger than the peer's, response HEADERS and CONTINUATION frames
+    // still fit the peer's limit.
+    var random = new Random(42);
+    var value = new StringBuilder();
+    for (int i = 0; i < 30_000; i++) {
+      value.append((char) ('a' + random.nextInt(26))); // random so HPACK can't compress it below one frame
+    }
+    HTTPHandler handler = (req, res) -> {
+      res.setHeader("X-Big", value.toString());
+      res.setStatus(200);
+    };
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    try (var server = makeServer("http", handler, listener).withHTTP2(h2 -> h2.withMaxFrameSize(65_536)).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+
+      // Every frame of the header block fits the peer's default limit, and the block spans more than one frame.
+      int headerBlockFrames = 0;
+      while (true) {
+        int[] header = readFrameHeader(in);
+        in.readNBytes(header[3]);
+        if (header[0] == 0x1 || header[0] == 0x9) {
+          headerBlockFrames++;
+          assertTrue(header[3] <= 16_384, "Header block frame of [" + header[3] + "] bytes exceeds the peer's max frame size");
+          if ((header[1] & 0x4) != 0) {
+            break;
+          }
+        }
+      }
+      assertTrue(headerBlockFrames > 1, "Expected the header block to be split into CONTINUATION frames");
+    }
+  }
+
+  @Test
   public void peer_raising_max_frame_size_after_handshake_receives_full_response() throws Exception {
     // Use case: A peer that raises SETTINGS_MAX_FRAME_SIZE after the handshake receives the whole response body in
     // DATA frames larger than the handshake-time frame buffer.

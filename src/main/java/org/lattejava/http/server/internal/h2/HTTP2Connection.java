@@ -156,7 +156,7 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
       buffers.ensureFrameReadCapacity(localSettings.maxFrameSize());
       buffers.ensureFrameWriteCapacity(localSettings.maxFrameSize());
 
-      var frameWriter = new HTTP2FrameWriter(out, buffers.frameWriteBuffer());
+      var frameWriter = new HTTP2FrameWriter(out, buffers.frameWriteBuffer(), peerSettings::maxFrameSize);
       reader = new HTTP2FrameReader(inputStream, buffers.frameReadBuffer(), localSettings.maxHeaderListSize());
 
       // Perform the SETTINGS exchange. The client connection preface was already read and validated by ProtocolSelector.
@@ -179,7 +179,7 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
       // rebuilt to pick up the new buffer. Safe here — the writer thread has not started yet.
       if (peerSettings.maxFrameSize() > localSettings.maxFrameSize()) {
         buffers.ensureFrameWriteCapacity(peerSettings.maxFrameSize());
-        frameWriter = new HTTP2FrameWriter(out, buffers.frameWriteBuffer());
+        frameWriter = new HTTP2FrameWriter(out, buffers.frameWriteBuffer(), peerSettings::maxFrameSize);
       }
 
       // Start the writer: it drains its private queue and serializes frames to the socket, exiting on the

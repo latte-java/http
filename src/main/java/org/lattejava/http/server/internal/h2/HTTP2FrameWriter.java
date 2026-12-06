@@ -19,9 +19,23 @@ public class HTTP2FrameWriter {
 
   private final OutputStream out;
 
+  private final IntSupplier peerMaxFrameSize;
+
+  /**
+   * Creates a writer that splits header blocks at the buffer's payload capacity.
+   */
   public HTTP2FrameWriter(OutputStream out, byte[] buffer) {
+    this(out, buffer, () -> buffer.length - 9);
+  }
+
+  /**
+   * @param peerMaxFrameSize The peer's current SETTINGS_MAX_FRAME_SIZE, read for each header block so a later SETTINGS
+   *                         change applies.
+   */
+  public HTTP2FrameWriter(OutputStream out, byte[] buffer, IntSupplier peerMaxFrameSize) {
     this.out = out;
     this.buffer = buffer;
+    this.peerMaxFrameSize = peerMaxFrameSize;
   }
 
   private static void writeInt32(byte[] dst, int off, int v) {
@@ -108,7 +122,9 @@ public class HTTP2FrameWriter {
    * ride on the first frame so the receiver applies them to the stream as a whole.
    */
   private void writeHeaderBlock(int callerFlags, int streamId, byte[] block) throws IOException {
-    int maxPayload = buffer.length - 9;
+    // RFC 9113 §4.2 — no frame may exceed the peer's SETTINGS_MAX_FRAME_SIZE, which can be smaller than our buffer when
+    // our own advertised maximum is larger.
+    int maxPayload = Math.min(buffer.length - 9, peerMaxFrameSize.getAsInt());
     if (block.length <= maxPayload) {
       writeFromBlock(HTTP2Frame.FRAME_TYPE_HEADERS, callerFlags | FLAG_END_HEADERS, streamId, block, 0, block.length);
       return;
