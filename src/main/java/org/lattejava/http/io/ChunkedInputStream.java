@@ -32,8 +32,11 @@ public class ChunkedInputStream extends InputStream {
   // See docs/design/2026-04-20-audit.md Vuln 2.
   private static final int MaxHeaderSizeHexLength = 7;
 
-  private static final Set<ChunkedBodyState> ChunkExtensionStates = EnumSet.of(ChunkedBodyState.ChunkExtensionStart,
-      ChunkedBodyState.ChunkExtensionName, ChunkedBodyState.ChunkExtensionValueSep, ChunkedBodyState.ChunkExtensionValue);
+  private static final Set<ChunkedBodyState> ChunkExtensionStates = EnumSet.of(ChunkedBodyState.ChunkExtensionBWS,
+      ChunkedBodyState.ChunkExtensionStart, ChunkedBodyState.ChunkExtensionName, ChunkedBodyState.ChunkExtensionNameBWS,
+      ChunkedBodyState.ChunkExtensionValueSep, ChunkedBodyState.ChunkExtensionValue,
+      ChunkedBodyState.ChunkExtensionQuotedValue, ChunkedBodyState.ChunkExtensionQuotedPair,
+      ChunkedBodyState.ChunkExtensionQuotedValueEnd);
 
   private final byte[] b1 = new byte[1];
 
@@ -279,12 +282,34 @@ public class ChunkedInputStream extends InputStream {
   }
 
 
+  /**
+   * Parser states for a chunked body. Chunk extensions follow RFC 9112 §7.1.1:
+   * {@code chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )} where
+   * {@code chunk-ext-val = token / quoted-string}. Extensions are validated and discarded.
+   */
   public enum ChunkedBodyState {
+    /**
+     * Whitespace (BWS) after the chunk size or an extension, which must be followed by {@code ;}.
+     */
+    ChunkExtensionBWS {
+      @Override
+      public ChunkedBodyState next(byte ch, long length, long bytesRead) {
+        if (ch == ';') {
+          return ChunkExtensionStart;
+        } else if (isWhitespace(ch)) {
+          return ChunkExtensionBWS;
+        }
+
+        throw HTTPTools.makeParseException(ch, this);
+      }
+    },
     ChunkExtensionStart {
       @Override
       public ChunkedBodyState next(byte ch, long length, long bytesRead) {
         if (ch == '\r') {
           return ChunkExtensionCR;
+        } else if (isWhitespace(ch)) {
+          return ChunkExtensionStart;
         } else if (HTTPTools.isTokenCharacter(ch)) {
           return ChunkExtensionName;
         }
@@ -301,8 +326,27 @@ public class ChunkedInputStream extends InputStream {
           return ChunkExtensionValueSep;
         } else if (ch == ';') {
           return ChunkExtensionStart;
+        } else if (isWhitespace(ch)) {
+          return ChunkExtensionNameBWS;
         } else if (HTTPTools.isTokenCharacter(ch)) {
           return ChunkExtensionName;
+        }
+
+        throw HTTPTools.makeParseException(ch, this);
+      }
+    },
+    /**
+     * Whitespace (BWS) after an extension name, which must be followed by {@code =} or {@code ;}.
+     */
+    ChunkExtensionNameBWS {
+      @Override
+      public ChunkedBodyState next(byte ch, long length, long bytesRead) {
+        if (ch == '=') {
+          return ChunkExtensionValueSep;
+        } else if (ch == ';') {
+          return ChunkExtensionStart;
+        } else if (isWhitespace(ch)) {
+          return ChunkExtensionNameBWS;
         }
 
         throw HTTPTools.makeParseException(ch, this);
@@ -315,6 +359,10 @@ public class ChunkedInputStream extends InputStream {
           return ChunkExtensionCR;
         } else if (ch == ';') {
           return ChunkExtensionStart;
+        } else if (ch == '"') {
+          return ChunkExtensionQuotedValue;
+        } else if (isWhitespace(ch)) {
+          return ChunkExtensionValueSep;
         } else if (HTTPTools.isTokenCharacter(ch)) {
           return ChunkExtensionValue;
         }
@@ -329,8 +377,56 @@ public class ChunkedInputStream extends InputStream {
           return ChunkExtensionCR;
         } else if (ch == ';') {
           return ChunkExtensionStart;
+        } else if (isWhitespace(ch)) {
+          return ChunkExtensionBWS;
         } else if (HTTPTools.isTokenCharacter(ch)) {
           return ChunkExtensionValue;
+        }
+
+        throw HTTPTools.makeParseException(ch, this);
+      }
+    },
+    /**
+     * Inside a quoted-string extension value: {@code qdtext = HTAB / SP / %x21 / %x23-5B / %x5D-7E / obs-text}.
+     */
+    ChunkExtensionQuotedValue {
+      @Override
+      public ChunkedBodyState next(byte ch, long length, long bytesRead) {
+        int b = ch & 0xFF;
+        if (b == '"') {
+          return ChunkExtensionQuotedValueEnd;
+        } else if (b == '\\') {
+          return ChunkExtensionQuotedPair;
+        } else if (b == '\t' || (b >= 0x20 && b != 0x7F)) {
+          return ChunkExtensionQuotedValue;
+        }
+
+        throw HTTPTools.makeParseException(ch, this);
+      }
+    },
+    /**
+     * The character after a backslash in a quoted-string: {@code quoted-pair = "\" ( HTAB / SP / VCHAR / obs-text )}.
+     */
+    ChunkExtensionQuotedPair {
+      @Override
+      public ChunkedBodyState next(byte ch, long length, long bytesRead) {
+        int b = ch & 0xFF;
+        if (b == '\t' || (b >= 0x20 && b != 0x7F)) {
+          return ChunkExtensionQuotedValue;
+        }
+
+        throw HTTPTools.makeParseException(ch, this);
+      }
+    },
+    ChunkExtensionQuotedValueEnd {
+      @Override
+      public ChunkedBodyState next(byte ch, long length, long bytesRead) {
+        if (ch == '\r') {
+          return ChunkExtensionCR;
+        } else if (ch == ';') {
+          return ChunkExtensionStart;
+        } else if (isWhitespace(ch)) {
+          return ChunkExtensionBWS;
         }
 
         throw HTTPTools.makeParseException(ch, this);
@@ -357,6 +453,8 @@ public class ChunkedInputStream extends InputStream {
           return ChunkSizeCR;
         } else if (ch == ';') {
           return ChunkExtensionStart;
+        } else if (isWhitespace(ch)) {
+          return ChunkExtensionBWS;
         } else if (HTTPTools.isHexadecimalCharacter(ch)) {
           return ChunkSize;
         }
@@ -461,6 +559,10 @@ public class ChunkedInputStream extends InputStream {
         }
       }
     };
+
+    private static boolean isWhitespace(byte ch) {
+      return ch == ' ' || ch == '\t';
+    }
 
     public abstract ChunkedInputStream.ChunkedBodyState next(byte ch, long length, long bytesRead);
   }

@@ -143,6 +143,46 @@ public class ChunkedInputStreamTest {
   }
 
   @Test
+  public void chunkExtensionsQuotedStringAndWhitespace() throws Exception {
+    // Use case: Quoted-string extension values, including escaped characters, and whitespace around the separators are
+    // accepted and discarded so the body is read intact.
+    withBody(
+        """
+            3;foo="bar baz"\r
+            Hi \r
+            4;a="x\\"y\\\\";b=c\r
+            mom!\r
+            3 ;foo\r
+             Lo\r
+            2; foo = bar ;baz\r
+            ok\r
+            1\t;\tfoo\t=\t"v" ; bar\r
+            !\r
+            0;last=""\r
+            \r
+            """)
+        .assertResult("Hi mom! Look!")
+        .assertLeftOverBytes(0);
+  }
+
+  @DataProvider
+  public Object[][] invalidChunkExtensions() {
+    return new Object[][]{
+        {"3;foo=\"bar\r\nABC\r\n0\r\n\r\n"},      // unterminated quoted-string
+        {"3;foo=\"a\u0001b\"\r\nABC\r\n0\r\n\r\n"}, // control character inside the quotes
+        {"3;foo=\"a\"b\r\nABC\r\n0\r\n\r\n"},     // characters after the closing quote
+        {"3 \r\nABC\r\n0\r\n\r\n"},                // whitespace after the size without an extension
+        {"3;foo \r\nABC\r\n0\r\n\r\n"},            // whitespace after a name without = or ;
+    };
+  }
+
+  @Test(dataProvider = "invalidChunkExtensions")
+  public void chunkExtensionsInvalid(String body) {
+    // Use case: Extensions that break the chunk-ext grammar are rejected with a parse error.
+    expectThrows(ParseException.class, () -> withBody(body).assertResult("ABC"));
+  }
+
+  @Test
   public void chunkSizeAtConfiguredMaxIsAccepted() throws Exception {
     // Exactly at the boundary — 16 bytes with maxChunkSize=16. Should be accepted.
     var body = "10\r\n" + "A".repeat(16) + "\r\n0\r\n\r\n";

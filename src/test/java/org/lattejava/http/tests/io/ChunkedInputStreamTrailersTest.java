@@ -116,6 +116,19 @@ public class ChunkedInputStreamTrailersTest {
   }
 
   @Test
+  public void quoted_chunk_extensions_count_toward_metadata_size() throws Exception {
+    // Use case: Quoted-string extension values and the whitespace around them count toward the metadata limit like any
+    // other extension bytes.
+    String extension = " ; name = \"a \\\" b\" ";
+    String wire = "5" + extension + ";x\r\nhello\r\n0\r\n\r\n";
+    // The extension, the trailing ";x", and the trailer section's terminating CRLF.
+    int limit = extension.length() + 2 + 2;
+
+    assertEquals(new String(chunked(wire, limit).readAllBytes()), "hello");
+    expectThrows(RequestHeadersTooLargeException.class, () -> chunked(wire, limit - 1).readAllBytes());
+  }
+
+  @Test
   public void metadata_size_unlimited() throws Exception {
     // Use case: With no metadata limit, a trailer section far larger than any read buffer is accepted.
     String value = "a".repeat(64 * 1024);
