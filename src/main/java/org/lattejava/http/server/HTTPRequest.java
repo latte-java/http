@@ -41,7 +41,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   private final List<String> contentEncodings = new LinkedList<>();
 
-  private final Map<String, Cookie> cookies = new HashMap<>();
+  private final Map<String, List<Cookie>> cookies = new LinkedHashMap<>();
 
   private final List<FileInfo> files = new LinkedList<>();
 
@@ -203,7 +203,9 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   }
 
   /**
-   * Adds the given cookies to the request, keyed by cookie name. An existing cookie with the same name is replaced.
+   * Adds the given cookies to the request, keyed by cookie name. Any existing cookies with the same name are replaced.
+   * This differs from the {@code Cookie} request header, where every cookie sent under a name is kept, see
+   * {@link #getCookies(String)}.
    *
    * <pre>{@code
    * HTTPRequest request = ...;
@@ -215,13 +217,13 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    */
   public void addCookies(Cookie... cookies) {
     for (Cookie cookie : cookies) {
-      this.cookies.put(cookie.name, cookie);
+      this.cookies.put(cookie.name, new ArrayList<>(List.of(cookie)));
     }
   }
 
   /**
-   * Adds the given cookies to the request, keyed by cookie name. An existing cookie with the same name is replaced. A
-   * {@code null} collection is silently ignored.
+   * Adds the given cookies to the request, keyed by cookie name. Any existing cookies with the same name are replaced.
+   * A {@code null} collection is silently ignored.
    *
    * @param cookies The cookies to add, may be {@code null}.
    */
@@ -231,7 +233,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
     }
 
     for (Cookie cookie : cookies) {
-      this.cookies.put(cookie.name, cookie);
+      this.cookies.put(cookie.name, new ArrayList<>(List.of(cookie)));
     }
   }
 
@@ -376,7 +378,8 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   }
 
   /**
-   * Deletes the cookie with the given name from this request, if it exists.
+   * Deletes every cookie with the given name from this request, if any exist. The {@code Cookie} header is left as it
+   * was.
    *
    * @param name The name of the cookie to delete.
    */
@@ -601,7 +604,10 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   }
 
   /**
-   * Returns the cookie with the given name, or {@code null} if no such cookie was sent with the request.
+   * Returns the cookie with the given name, or {@code null} if no such cookie was sent with the request. When the
+   * client sent more than one cookie with this name, this is the first one in the {@code Cookie} header. Browsers put
+   * cookies with longer paths first and, among equal paths, older cookies first (RFC 6265 section 5.4), so the first
+   * one is the most specific. Use {@link #getCookies(String)} to see all of them.
    *
    * <pre>{@code
    * HTTPRequest request = ...;
@@ -613,17 +619,44 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    * @return The cookie, or {@code null}.
    */
   public Cookie getCookie(String name) {
-    return cookies.get(name);
+    List<Cookie> named = cookies.get(name);
+    return named != null ? named.getFirst() : null;
   }
 
   /**
-   * Returns a snapshot list of all the cookies sent with the request. The returned list is a copy, so modifying it does
-   * not affect the request.
+   * Returns a snapshot list of the cookies sent with the request, one per name, in the order the names first appeared.
+   * When the client sent more than one cookie with the same name, the list holds the first, as {@link #getCookie}
+   * returns it. The returned list is a copy, so modifying it does not affect the request.
    *
    * @return The cookies, never {@code null}.
    */
   public List<Cookie> getCookies() {
-    return new ArrayList<>(cookies.values());
+    List<Cookie> result = new ArrayList<>(cookies.size());
+    for (List<Cookie> named : cookies.values()) {
+      result.add(named.getFirst());
+    }
+
+    return result;
+  }
+
+  /**
+   * Returns a snapshot list of every cookie sent with the given name, in the order they appeared in the {@code Cookie}
+   * header. A client sends more than one when cookies with the same name are set for different paths or domains. The
+   * returned list is a copy, so modifying it does not affect the request.
+   *
+   * <pre>{@code
+   * HTTPRequest request = ...;
+   * // Cookie: session=fromAdminPath; session=fromRoot
+   * request.getCookie("session").value; // => "fromAdminPath"
+   * request.getCookies("session").size(); // => 2
+   * }</pre>
+   *
+   * @param name The name of the cookies.
+   * @return The cookies, never {@code null}.
+   */
+  public List<Cookie> getCookies(String name) {
+    List<Cookie> named = cookies.get(name);
+    return named != null ? new ArrayList<>(named) : new ArrayList<>();
   }
 
   /**
@@ -739,12 +772,14 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   /**
    * Replaces all the request's headers with the entries in the given Map. Each value is also decoded into the
-   * corresponding parsed request state.
+   * corresponding parsed request state. The request's cookies are replaced by those in the Map's {@code Cookie}
+   * header, or removed if it has none.
    *
    * @param parameters The headers to set, keyed by header name.
    */
   public void setHeaders(Map<String, List<String>> parameters) {
     this.headers.clear();
+    this.cookies.clear();
     parameters.forEach(this::setHeaders);
   }
 
@@ -1344,25 +1379,42 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   }
 
   /**
-   * Removes the named header and all of its values. The header name is matched case-insensitively.
+   * Removes the named header and all of its values. The header name is matched case-insensitively. Removing the
+   * {@code Cookie} header also removes the request's cookies.
    *
    * @param name The header name.
    */
   public void removeHeader(String name) {
-    headers.remove(name.toLowerCase(Locale.ROOT));
+    name = name.toLowerCase(Locale.ROOT);
+    headers.remove(name);
+
+    if (name.equals(HTTPValues.Headers.CookieLower)) {
+      cookies.clear();
+    }
   }
 
   /**
    * Removes the given values from the named header, leaving any other values for that header in place. The header name
-   * is matched case-insensitively. Does nothing if the header is absent.
+   * is matched case-insensitively. Does nothing if the header is absent. Removing values from the {@code Cookie} header
+   * leaves the request with the cookies in the values that remain.
    *
    * @param name   The header name.
    * @param values The specific values to remove.
    */
   public void removeHeader(String name, String... values) {
-    List<String> actual = headers.get(name.toLowerCase(Locale.ROOT));
-    if (actual != null) {
-      actual.removeAll(List.of(values));
+    name = name.toLowerCase(Locale.ROOT);
+    List<String> actual = headers.get(name);
+    if (actual == null) {
+      return;
+    }
+
+    actual.removeAll(List.of(values));
+
+    if (name.equals(HTTPValues.Headers.CookieLower)) {
+      cookies.clear();
+      for (String value : actual) {
+        decodeHeader(name, value);
+      }
     }
   }
 
@@ -1378,7 +1430,8 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   /**
    * Sets the named header to a single value, replacing any existing values. The header name is lower-cased before
-   * storage, and the value is decoded into the corresponding parsed request state.
+   * storage, and the value is decoded into the corresponding parsed request state. Setting the {@code Cookie} header
+   * replaces the request's cookies with those in the value.
    *
    * @param name  The header name.
    * @param value The header value.
@@ -1386,12 +1439,14 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   public void setHeader(String name, String value) {
     name = name.toLowerCase(Locale.ROOT);
     this.headers.put(name, new ArrayList<>(List.of(value)));
+    clearCookiesIfCookieHeader(name);
     decodeHeader(name, value);
   }
 
   /**
    * Sets the named header to the given values, replacing any existing values. The header name is lower-cased before
-   * storage, and each value is decoded into the corresponding parsed request state.
+   * storage, and each value is decoded into the corresponding parsed request state. Setting the {@code Cookie} header
+   * replaces the request's cookies with those in the values.
    *
    * @param name   The header name.
    * @param values The header values.
@@ -1399,6 +1454,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   public void setHeaders(String name, String... values) {
     name = name.toLowerCase(Locale.ROOT);
     this.headers.put(name, new ArrayList<>(List.of(values)));
+    clearCookiesIfCookieHeader(name);
 
     for (String value : values) {
       decodeHeader(name, value);
@@ -1407,7 +1463,8 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   /**
    * Sets the named header to the given values, replacing any existing values. The header name is lower-cased before
-   * storage, and each value is decoded into the corresponding parsed request state.
+   * storage, and each value is decoded into the corresponding parsed request state. Setting the {@code Cookie} header
+   * replaces the request's cookies with those in the values.
    *
    * @param name   The header name.
    * @param values The header values.
@@ -1415,6 +1472,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   public void setHeaders(String name, Collection<String> values) {
     name = name.toLowerCase(Locale.ROOT);
     this.headers.put(name, new ArrayList<>(values));
+    clearCookiesIfCookieHeader(name);
 
     for (String value : values) {
       decodeHeader(name, value);
@@ -1457,6 +1515,12 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
           .forEach(list::add);
 
     combinedParameters = null;
+  }
+
+  private void clearCookiesIfCookieHeader(String lowerName) {
+    if (lowerName.equals(HTTPValues.Headers.CookieLower)) {
+      cookies.clear();
+    }
   }
 
   private Set<String> connectionTokens() {
@@ -1558,7 +1622,10 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
         }
         break;
       case HTTPValues.Headers.CookieLower:
-        addCookies(Cookie.fromRequestHeader(value));
+        // Keep every cookie in the order sent. A name can repeat, and the first one is the most specific (RFC 6265 section 5.4).
+        for (Cookie cookie : Cookie.fromRequestHeader(value)) {
+          cookies.computeIfAbsent(cookie.name, key -> new ArrayList<>(1)).add(cookie);
+        }
         break;
       case HTTPValues.Headers.HostLower:
         int colon = value.indexOf(':');
