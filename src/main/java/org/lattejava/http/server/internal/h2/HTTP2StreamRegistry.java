@@ -70,10 +70,15 @@ public class HTTP2StreamRegistry {
 
   /**
    * Removes {@code streamId} from the roster and records it in recently-closed memory (the RST_STREAM path and
-   * fully-closed handler completion). Contrast with {@link #remove}, which leaves no memory.
+   * fully-closed handler completion). A no-op when the stream is no longer in the roster. Contrast with
+   * {@link #remove}, which leaves no memory.
    */
   public void close(int streamId) {
-    openStreams.remove(streamId);
+    // Only a live stream gains closed-stream memory. A stream already removed without memory (deregistered after the
+    // server reset it) stays forgotten when its handler finishes, so the peer's in-flight frames are ignored.
+    if (openStreams.remove(streamId) == null) {
+      return;
+    }
     if (openStreams.isEmpty()) {
       emptySince = System.currentTimeMillis();
     }
@@ -100,6 +105,13 @@ public class HTTP2StreamRegistry {
 
   public int highestSeenStreamId() {
     return highestSeenStreamId.get();
+  }
+
+  /**
+   * @return The live stream for {@code streamId}, or {@code null} if it is not in the roster.
+   */
+  public HTTP2Stream live(int streamId) {
+    return openStreams.get(streamId);
   }
 
   public Collection<HTTP2Stream> liveStreams() {

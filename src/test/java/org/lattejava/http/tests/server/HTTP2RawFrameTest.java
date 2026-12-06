@@ -577,6 +577,88 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
   }
 
   @DataProvider
+  public Object[][] streamErrorsOnOpenRequest() throws Exception {
+    // DATA past the declared content-length.
+    var overflow = new ByteArrayOutputStream();
+    writeFrameHeader(overflow, 10, 0x0 /* DATA */, 0, 1);
+    overflow.write(new byte[10]);
+
+    // END_STREAM before the declared content-length arrives.
+    var underflow = new ByteArrayOutputStream();
+    writeFrameHeader(underflow, 2, 0x0 /* DATA */, 0x1 /* END_STREAM */, 1);
+    underflow.write(new byte[2]);
+
+    // DATA past the stream receive window.
+    var windowOverrun = new ByteArrayOutputStream();
+    writeFrameHeader(windowOverrun, 2048, 0x0 /* DATA */, 0, 1);
+    windowOverrun.write(new byte[2048]);
+
+    // WINDOW_UPDATE with a zero increment.
+    var zeroIncrement = new ByteArrayOutputStream();
+    writeFrameHeader(zeroIncrement, 4, 0x8 /* WINDOW_UPDATE */, 0, 1);
+    zeroIncrement.write(new byte[4]);
+
+    return new Object[][]{
+        {"5", overflow.toByteArray(), 0x1 /* PROTOCOL_ERROR */},
+        {"5", underflow.toByteArray(), 0x1 /* PROTOCOL_ERROR */},
+        {"4096", windowOverrun.toByteArray(), 0x3 /* FLOW_CONTROL_ERROR */},
+        {"5", zeroIncrement.toByteArray(), 0x1 /* PROTOCOL_ERROR */},
+    };
+  }
+
+  @Test(dataProvider = "streamErrorsOnOpenRequest")
+  public void stream_error_on_open_request_releases_handler_and_stream(String contentLength, byte[] frames,
+                                                                        int expectedCode) throws Exception {
+    // Use case: A stream reset for a DATA or WINDOW_UPDATE violation unblocks the handler reading its body, sends no
+    // response on the reset stream, and frees its concurrency slot for the next stream.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var released = new CountDownLatch(1);
+    HTTPHandler handler = (req, res) -> {
+      try {
+        req.getInputStream().readAllBytes();
+      } catch (Exception ignore) {
+        // A reset stream may end the body early.
+      } finally {
+        if (req.getMethod().is(HTTPMethod.POST)) {
+          released.countDown();
+        }
+      }
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener)
+        .withHTTP2(h2 -> h2.withInitialWindowSize(1024).withMaxConcurrentStreams(1)).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Open stream 1 as a POST with a declared content-length and a body still to come.
+      var block = new ByteArrayOutputStream();
+      block.write(0x83); // :method POST
+      block.writeBytes(Arrays.copyOfRange(MINIMAL_HPACK_GET, 1, MINIMAL_HPACK_GET.length));
+      block.write(0x0F); // literal without indexing, name from static index 28 (content-length)
+      block.write(0x0D);
+      block.write(contentLength.length());
+      block.writeBytes(contentLength.getBytes(StandardCharsets.US_ASCII));
+      writeFrameHeader(out, block.size(), 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1);
+      out.write(block.toByteArray());
+      out.flush();
+
+      // Send the violating frame and expect the stream to be reset.
+      out.write(frames);
+      out.flush();
+      assertEquals(readUntilRstStream(in), expectedCode);
+      assertTrue(released.await(5, TimeUnit.SECONDS), "The handler is still blocked reading the body of a reset stream");
+
+      // The only concurrency slot is free, and the first response on the connection is for the new stream.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 3);
+    }
+  }
+
+  @DataProvider
   public Object[][] malformedHPACKBlocks() {
     return new Object[][]{
         // Indexed field past the end of an empty dynamic table.

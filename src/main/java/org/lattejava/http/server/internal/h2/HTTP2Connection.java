@@ -437,6 +437,12 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
    */
   private void rstStream(int streamId, HTTP2ErrorCode code) {
     writer.enqueueOrCloseWriter(new HTTP2Frame.RSTStreamFrame(streamId, code.value));
+    // Sending RST_STREAM closes the stream. A stream still in the roster has a handler that may be blocked reading the
+    // body; release it and the concurrency slot.
+    HTTP2Stream stream = registry.live(streamId);
+    if (stream != null) {
+      stream.reset();
+    }
   }
 
   /**

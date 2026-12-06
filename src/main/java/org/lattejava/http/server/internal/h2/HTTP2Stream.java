@@ -117,6 +117,26 @@ public class HTTP2Stream implements HTTP2FrameHandler {
   }
 
   /**
+   * Closes this stream after the server sent RST_STREAM (RFC 9113 §5.4.2). Marks it CLOSED so the handler's response
+   * is suppressed, removes it from the roster without closed-stream memory so frames the peer already had in flight are
+   * ignored (§5.1), and releases a handler blocked reading the body by replacing any queued body with EOF. Called from
+   * the reader thread, the only producer on the pipe, so the offer after the clear always has room.
+   */
+  public void reset() {
+    synchronized (this) {
+      if (state != State.CLOSED) {
+        state = transition(state, Event.SEND_RST_STREAM);
+      }
+    }
+    deregister();
+    BlockingQueue<byte[]> pipe = this.pipe;
+    if (pipe != null) {
+      pipe.clear();
+      pipe.offer(HTTP2InputStream.eofSentinel());
+    }
+  }
+
+  /**
    * Returns {@code true} if the total received DATA bytes match the declared content-length (or no content-length was
    * declared). Called when END_STREAM arrives to detect under-delivery.
    */
