@@ -695,6 +695,31 @@ public class CoreTest extends BaseTest {
     }
   }
 
+  @Test
+  public void partialWriteThenException_responseBufferDisabled() throws Exception {
+    // Use case: With response buffering disabled, body bytes go straight to the socket, so the response reports
+    // committed and a handler that then throws leaves the started response truncated with no second status line.
+    var committed = new AtomicBoolean();
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(200);
+      res.setContentLength(1024L);
+      var out = res.getOutputStream();
+      out.write("partial".getBytes(StandardCharsets.UTF_8));
+      committed.set(res.isCommitted());
+      throw new IllegalStateException("Failure");
+    };
+
+    try (var ignore = makeServer("http", handler).withResponseBufferSize(-1).withSendDateHeader(false).start();
+         var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+      socket.getOutputStream().write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+      assertEquals(response, "HTTP/1.1 200 \r\nconnection: keep-alive\r\ncontent-length: 1024\r\n\r\npartial");
+      assertTrue(committed.get());
+    }
+  }
+
   @Test(dataProvider = "schemes")
   public void partialWriteThenFlushThenException(String scheme) throws Exception {
     HTTPHandler handler = (_, res) -> {

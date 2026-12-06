@@ -220,6 +220,8 @@ public class HTTP1OutputProtocol implements HTTPOutputProtocol {
       writeObserver.run();
 
       if (buffer == null) {
+        // Unbuffered: the bytes go straight to the socket, so the response is committed now.
+        wroteToClient = true;
         delegate.write(b, offset, length);
       } else {
         do {
