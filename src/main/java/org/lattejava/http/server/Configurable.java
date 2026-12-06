@@ -70,7 +70,7 @@ public interface Configurable<T extends Configurable<T>> {
    * but if a context path is set, it can assist the application with building URIs (in HTML for example). This value
    * will be accessible via the {@link HTTPRequest#getContextPath()} method.
    *
-   * @param contextPath The context path for the server.
+   * @param contextPath The context path for the server. Must not be null.
    * @return This.
    */
   default T withContextPath(String contextPath) {

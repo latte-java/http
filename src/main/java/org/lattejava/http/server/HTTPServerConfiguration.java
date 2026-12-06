@@ -349,6 +349,7 @@ public class HTTPServerConfiguration implements Configurable<HTTPServerConfigura
    */
   @Override
   public HTTPServerConfiguration withContextPath(String contextPath) {
+    Objects.requireNonNull(contextPath, "You cannot set the context path to null");
     this.contextPath = contextPath;
     return this;
   }

@@ -70,6 +70,15 @@ public class HTTPServerConfigurationValidationTest {
       HTTPServerConfiguration::withWriteThroughputCalculationDelayDuration, HTTPServerConfiguration::getWriteThroughputCalculationDelay);
 
   @Test
+  public void contextPath_rejects_null() {
+    // Use case: A null context path is rejected when it is configured, on both the configuration and the server.
+    var e = expectThrows(NullPointerException.class, () -> new HTTPServerConfiguration().withContextPath(null));
+    assertEquals(e.getMessage(), "You cannot set the context path to null");
+    expectThrows(NullPointerException.class, () -> new HTTPServer().withContextPath(null));
+    assertEquals(new HTTPServerConfiguration().withContextPath("/app").getContextPath(), "/app");
+  }
+
+  @Test
   public void keepAliveTimeout_defaults_to_20_seconds() {
     assertEquals(new HTTPServerConfiguration().getKeepAliveTimeoutDuration(), Duration.ofSeconds(20));
   }
