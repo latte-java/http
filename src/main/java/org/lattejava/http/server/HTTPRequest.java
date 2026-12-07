@@ -179,23 +179,33 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   /**
    * Adds a single accept-encoding to the list of encodings the client will accept in the response body. These are
-   * normally populated automatically from the {@code Accept-Encoding} request header.
+   * normally populated automatically from the {@code Accept-Encoding} request header. Adding {@code identity} makes a
+   * response with no content coding acceptable, see {@link #isIdentityEncodingAcceptable()}.
    *
    * @param encoding The accept-encoding to add, e.g. {@code "gzip"}.
    */
   public void addAcceptEncoding(String encoding) {
     decodeAcceptEncodings();
     this.acceptEncodings.add(encoding);
+
+    if (IDENTITY.equalsIgnoreCase(encoding)) {
+      identityEncodingAcceptable = true;
+    }
   }
 
   /**
-   * Adds all the given accept-encodings to the list of encodings the client will accept in the response body.
+   * Adds all the given accept-encodings to the list of encodings the client will accept in the response body. Adding
+   * {@code identity} makes a response with no content coding acceptable, see {@link #isIdentityEncodingAcceptable()}.
    *
    * @param encodings The accept-encodings to add.
    */
   public void addAcceptEncodings(List<String> encodings) {
     decodeAcceptEncodings();
     this.acceptEncodings.addAll(encodings);
+
+    if (containsIgnoreCase(encodings, IDENTITY)) {
+      identityEncodingAcceptable = true;
+    }
   }
 
   /**
@@ -423,13 +433,16 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   }
 
   /**
-   * Replaces the request's accept-encodings with the given list.
+   * Replaces the request's accept-encodings with the given list. This discards everything decoded from the
+   * {@code Accept-Encoding} header, so a response with no content coding is acceptable afterward, see
+   * {@link #isIdentityEncodingAcceptable()}.
    *
    * @param encodings The accept-encodings to set.
    */
   public void setAcceptEncodings(List<String> encodings) {
     // This replaces what the header decodes to, so there is nothing left to decode
     this.acceptEncodingsStale = false;
+    this.identityEncodingAcceptable = true;
     this.acceptEncodings.clear();
     this.acceptEncodings.addAll(encodings);
   }
@@ -1371,7 +1384,8 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   /**
    * Indicates whether the client will accept a response body with no content coding. This is true unless the
    * {@code Accept-Encoding} request header rules it out, either with {@code identity;q=0} or with {@code *;q=0} and no
-   * entry for {@code identity} (RFC 9110 section 12.5.3).
+   * entry for {@code identity} (RFC 9110 section 12.5.3). It is true again once the accept-encodings are replaced with
+   * {@link #setAcceptEncodings(List)} or {@code identity} is added to them, and until the header next changes.
    *
    * @return {@code true} if a response with no content coding is acceptable.
    */

@@ -145,6 +145,37 @@ public class HTTPRequestTest {
   }
 
   @Test
+  public void acceptEncoding_identityNotAcceptable_directChanges() {
+    // Use case: replacing the accept-encodings directly, or adding identity to them, makes a response with no content
+    // coding acceptable again after the header ruled it out.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip, identity;q=0");
+    assertFalse(request.isIdentityEncodingAcceptable());
+
+    // Adding some other encoding changes nothing
+    request.addAcceptEncoding("deflate");
+    request.addAcceptEncodings(List.of("br"));
+    assertFalse(request.isIdentityEncodingAcceptable());
+
+    // Replacing the list drops everything the header said
+    request.setAcceptEncodings(List.of("gzip"));
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    // Adding identity by name, one at a time or in a list
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "gzip, identity;q=0");
+    request.addAcceptEncoding("Identity");
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "gzip, *;q=0");
+    request.addAcceptEncodings(List.of("br", "identity"));
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    // The header rules it out again the next time it changes
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "deflate");
+    assertFalse(request.isIdentityEncodingAcceptable());
+  }
+
+  @Test
   public void acceptLanguage_excludedWithWildcard() {
     // Use case: the client accepts any language except the ones it gave a weight of zero.
     //     Result: no locales, so the preferred locale is the server's default.
