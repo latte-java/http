@@ -81,8 +81,6 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   private String multipartBoundary;
 
-  private HTTPMethod originalMethod;
-
   private String path = "/";
 
   private int port = -1;
@@ -907,8 +905,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   }
 
   /**
-   * Returns the effective HTTP method for this request. This may differ from the original wire method if it was
-   * rewritten via {@link #setMethod(HTTPMethod)} (e.g. the server's HEAD-to-GET rewrite).
+   * Returns the HTTP method for this request. The server never changes it, so a HEAD request reports {@code HEAD}.
    *
    * @return The HTTP method, or {@code null} if it has not been set.
    */
@@ -917,16 +914,12 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   }
 
   /**
-   * Sets the effective HTTP method for this request. The first call also fixes the original wire method, which is
-   * exposed via {@link #isHeadRequest()}. Subsequent calls update only the effective method and do not affect
-   * {@link #isHeadRequest()}.
+   * Sets the HTTP method for this request. The server decides whether to suppress the response body before it calls
+   * the handler, so changing the method of a HEAD request inside a handler does not cause a body to be sent.
    *
    * @param method The method to set.
    */
   public void setMethod(HTTPMethod method) {
-    if (this.originalMethod == null) {
-      this.originalMethod = method;
-    }
     this.method = method;
   }
 
@@ -1331,12 +1324,11 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   }
 
   /**
-   * @return True if the original wire method of this request was HEAD, regardless of any later
-   *     {@link #setMethod(HTTPMethod)} call (e.g., the server's HEAD-to-GET rewrite). Handlers can use this to
-   *     short-circuit body generation while still writing correct response headers.
+   * @return True if the method of this request is HEAD. The server drops the response body for a HEAD request, so
+   *     handlers can use this to short-circuit body generation while still writing correct response headers.
    */
   public boolean isHeadRequest() {
-    return originalMethod != null && originalMethod.is(HTTPMethod.HEAD);
+    return HTTPMethod.HEAD.is(method);
   }
 
   /**
