@@ -95,6 +95,19 @@ public class HTTPToolsTest extends BaseTest {
   }
 
   @Test
+  public void parseAcceptEncoding_xGzip() {
+    // Use case: the x-gzip alias is reported as gzip in any letter case, both when it is acceptable and when it is not.
+    List<String> notAcceptable = new ArrayList<>();
+    assertEquals(HTTPTools.parseAcceptEncoding("deflate;q=0.5, X-Gzip", notAcceptable), List.of("gzip", "deflate"));
+    assertEquals(notAcceptable, List.of());
+
+    assertEquals(HTTPTools.parseAcceptEncoding("deflate, x-GZIP;q=0", notAcceptable), List.of("deflate"));
+    assertEquals(notAcceptable, List.of("gzip"));
+
+    assertEquals(HTTPTools.parseAcceptEncoding("x-gzip"), List.of("gzip"));
+  }
+
+  @Test
   public void parseEncodedData() {
     // Happy path
     assertEncodedData("bar", "bar", StandardCharsets.UTF_8);

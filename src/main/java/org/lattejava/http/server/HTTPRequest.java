@@ -421,9 +421,9 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   /**
    * Returns the list of encodings the client will accept in the response body, ordered by priority (highest q-value
    * first). This is parsed from the {@code Accept-Encoding} request header. An encoding sent with a q-value of zero is
-   * not acceptable and is left out. When the client sent {@code *}, the encodings the server supports that the header
-   * doesn't name are listed just ahead of it. The returned list is the live backing list, and it is brought up to date with
-   * the header each time this method is called.
+   * not acceptable and is left out, and {@code x-gzip} is listed as {@code gzip}. When the client sent {@code *}, the
+   * encodings the server supports that the header doesn't name are listed just ahead of it. The returned list is the live
+   * backing list, and it is brought up to date with the header each time this method is called.
    *
    * @return The accept-encodings, never {@code null}.
    */

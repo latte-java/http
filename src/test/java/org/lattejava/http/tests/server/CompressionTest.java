@@ -157,6 +157,11 @@ public class CompressionTest extends BaseTest {
         {"deflate, *;q=0", false, "deflate"},
         {"*, identity;q=0", false, "gzip"},
 
+        // The x-gzip alias means gzip, whether the client accepts it or refuses it
+        {"x-gzip", true, "gzip"},
+        {"*, x-gzip;q=0", true, "deflate"},
+        {"X-Gzip, identity;q=0", false, "gzip"},
+
         // Compression is off and a body with no coding is acceptable
         {"gzip", false, null},
         {"*", false, null}

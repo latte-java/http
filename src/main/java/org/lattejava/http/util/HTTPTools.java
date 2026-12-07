@@ -172,6 +172,8 @@ public final class HTTPTools {
    * optionally followed by a decimal point and up to three digits, which must all be zero after {@code 1}. Anything else
    * (a sign, a value above one, more digits, an exponent, {@code NaN}) is ignored, and the coding gets the default weight
    * of one as if it had no {@code q} parameter.
+   * <p>
+   * {@code x-gzip} is returned as {@code gzip} (RFC 9110 section 8.4.1.3).
    *
    * @param value the raw header value, e.g. {@code "gzip, deflate, br;q=0.5"}
    * @return the encodings in priority order, never null
@@ -182,8 +184,9 @@ public final class HTTPTools {
 
   /**
    * Parse an Accept-Encoding header value the same way as {@link #parseAcceptEncoding(String)}, and also collect the
-   * codings the client marked as not acceptable with a q-value of zero. A caller needs these to work out what {@code *}
-   * stands for and whether a response with no content coding is acceptable.
+   * codings the client marked as not acceptable with a q-value of zero, with {@code x-gzip} given as {@code gzip} there
+   * too. A caller needs these to work out what {@code *} stands for and whether a response with no content coding is
+   * acceptable.
    *
    * @param value         the raw header value, e.g. {@code "*, gzip;q=0"}
    * @param notAcceptable receives the codings with a q-value of zero in the order sent, may be {@code null}
@@ -248,6 +251,12 @@ public final class HTTPTools {
           }
         }
 
+        // Recipients should treat x-gzip as gzip (RFC 9110 section 8.4.1.3), whether the client accepts it or refuses it.
+        String encoding = value.substring(start, encEnd);
+        if (encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.XGzip)) {
+          encoding = HTTPValues.ContentEncodings.Gzip;
+        }
+
         // A weight of zero means the coding is not acceptable (RFC 9110 section 12.4.2), so it is left out.
         if (weight > 0) {
           if (count == cap) {
@@ -255,11 +264,11 @@ public final class HTTPTools {
             encodings = Arrays.copyOf(encodings, cap);
             weights = Arrays.copyOf(weights, cap);
           }
-          encodings[count] = value.substring(start, encEnd);
+          encodings[count] = encoding;
           weights[count] = weight;
           count++;
         } else if (notAcceptable != null) {
-          notAcceptable.add(value.substring(start, encEnd));
+          notAcceptable.add(encoding);
         }
       }
 

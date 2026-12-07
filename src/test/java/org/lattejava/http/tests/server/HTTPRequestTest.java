@@ -137,6 +137,26 @@ public class HTTPRequestTest {
   }
 
   @Test
+  public void acceptEncoding_xGzip() {
+    // Use case: the x-gzip alias in Accept-Encoding means gzip, so accepting it offers gzip and refusing it keeps the
+    // wildcard from standing for gzip.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "X-Gzip, deflate;q=0.5");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "deflate"));
+
+    // Refused under its alias, on the same line as the wildcard and on another line
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "*, x-gzip;q=0");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate", "*"));
+
+    request.setHeaders(HTTPValues.Headers.AcceptEncoding, "x-gzip;q=0", "*");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate", "*"));
+
+    // Accepted under its alias, so the wildcard doesn't add gzip a second time
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "*, x-gzip;q=0.5");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate", "*", "gzip"));
+  }
+
+  @Test
   public void acceptEncoding_identityNotAcceptable() {
     // Use case: the client can rule out a response with no content coding, by name or with the wildcard.
     HTTPRequest request = new HTTPRequest();
