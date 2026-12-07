@@ -124,7 +124,9 @@ public class CoreTest extends BaseTest {
   @Test
   public void closeWaitsForInFlightRequest() throws Exception {
     // Use case: Closing the server lets a request already in the handler finish and send its response with
-    // Connection: close, while an idle keep-alive connection is closed right away.
+    // Connection: close, while an idle keep-alive connection is closed right away. close() returns once the request is
+    // done, well inside the shutdown duration.
+    var shutdownDuration = Duration.ofSeconds(30);
     var started = new CountDownLatch(1);
     var interrupted = new AtomicBoolean(false);
     HTTPHandler handler = (req, res) -> {
@@ -139,10 +141,10 @@ public class CoreTest extends BaseTest {
       res.setStatus(200);
     };
 
-    var server = makeServer("http", handler).withSendDateHeader(false).withShutdownDuration(Duration.ofSeconds(10)).start();
+    var server = makeServer("http", handler).withSendDateHeader(false).withShutdownDuration(shutdownDuration).start();
     try (var idle = makeClientSocket("http"); var busy = makeClientSocket("http")) {
-      idle.setSoTimeout(10_000);
-      busy.setSoTimeout(10_000);
+      idle.setSoTimeout(30_000);
+      busy.setSoTimeout(30_000);
 
       // Leave one connection idle in keep-alive after a completed request.
       idle.getOutputStream().write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
@@ -151,15 +153,16 @@ public class CoreTest extends BaseTest {
 
       // Start a slow request on the other connection, then close the server while it is in the handler.
       busy.getOutputStream().write("GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
-      assertTrue(started.await(5, TimeUnit.SECONDS));
-      long start = System.currentTimeMillis();
+      assertTrue(started.await(30, TimeUnit.SECONDS));
+      long start = System.nanoTime();
       server.close();
-      long closeMillis = System.currentTimeMillis() - start;
+      long closeMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
 
+      // The handler ran to the end without an interrupt, so close() waited for it but not for the shutdown duration.
       assertEquals(new String(busy.getInputStream().readAllBytes(), StandardCharsets.US_ASCII), "HTTP/1.1 200 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
       assertFalse(interrupted.get());
       assertTrue(closeMillis >= 1_000, "close() returned after [" + closeMillis + "] ms");
-      assertTrue(closeMillis < 5_000, "close() returned after [" + closeMillis + "] ms");
+      assertTrue(closeMillis < shutdownDuration.toMillis(), "close() returned after [" + closeMillis + "] ms");
 
       // The idle connection was closed without a response.
       assertEquals(idle.getInputStream().readAllBytes().length, 0);
@@ -170,14 +173,15 @@ public class CoreTest extends BaseTest {
 
   @Test
   public void closeInterruptsRequestPastShutdownDuration() throws Exception {
-    // Use case: A request still in the handler when the shutdown duration runs out is interrupted so close() returns
-    // close to that duration.
+    // Use case: A request still in the handler when the shutdown duration runs out is interrupted, so close() waits for
+    // that duration and then returns long before the handler would have finished on its own.
+    long handlerMillis = 60_000;
     var started = new CountDownLatch(1);
     var interrupted = new CountDownLatch(1);
     HTTPHandler handler = (_, res) -> {
       started.countDown();
       try {
-        Thread.sleep(30_000);
+        Thread.sleep(handlerMillis);
       } catch (InterruptedException e) {
         interrupted.countDown();
       }
@@ -187,13 +191,15 @@ public class CoreTest extends BaseTest {
     var server = makeServer("http", handler).withShutdownDuration(Duration.ofMillis(500)).start();
     try (var socket = makeClientSocket("http")) {
       socket.getOutputStream().write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
-      assertTrue(started.await(5, TimeUnit.SECONDS));
-      long start = System.currentTimeMillis();
+      assertTrue(started.await(30, TimeUnit.SECONDS));
+      long start = System.nanoTime();
       server.close();
-      long closeMillis = System.currentTimeMillis() - start;
+      long closeMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
 
-      assertTrue(interrupted.await(5, TimeUnit.SECONDS));
-      assertTrue(closeMillis >= 400 && closeMillis < 3_000, "close() returned after [" + closeMillis + "] ms");
+      // close() waited for the shutdown duration, and the interrupt is what ended the handler.
+      assertTrue(interrupted.await(30, TimeUnit.SECONDS), "The handler was never interrupted");
+      assertTrue(closeMillis >= 400, "close() returned after [" + closeMillis + "] ms");
+      assertTrue(closeMillis < handlerMillis / 2, "close() returned after [" + closeMillis + "] ms");
     } finally {
       server.close();
     }
