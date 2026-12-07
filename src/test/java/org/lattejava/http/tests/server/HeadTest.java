@@ -134,14 +134,15 @@ public class HeadTest extends BaseSocketTest {
   }
 
   @Test
-  public void head_handlerThrowsAfterWritingBody_errorStatus_noBody() throws Exception {
-    // Use case: An unexpected handler failure on a HEAD produces a server error response with no body, and the
-    // connection is closed.
-    HTTPHandler handler = (_, res) -> {
+  public void head_handlerRewritesMethodToGET_bodyStillSuppressed() throws Exception {
+    // Use case: A handler that changes the method of a HEAD request still has the body dropped, with the headers a GET
+    // would produce.
+    HTTPHandler handler = (req, res) -> {
+      req.setMethod(HTTPMethod.GET);
+      byte[] body = "Hello World".getBytes(StandardCharsets.UTF_8);
       res.setStatus(200);
-      res.setContentType("text/plain");
-      res.getOutputStream().write("Hello World".getBytes(StandardCharsets.UTF_8));
-      throw new IllegalStateException("Nope");
+      res.setContentLength(body.length);
+      res.getOutputStream().write(body);
     };
 
     withRequest("""
@@ -151,30 +152,9 @@ public class HeadTest extends BaseSocketTest {
         """)
         .withHandler(handler)
         .expectResponse("""
-            HTTP/1.1 500 \r
-            connection: close\r
-            content-length: 0\r
-            \r
-            """);
-  }
-
-  @Test
-  public void head_handlerThrowsProcessingException_errorStatus_noBody() throws Exception {
-    // Use case: An error response to a HEAD carries the error status and no body, and the connection is closed.
-    HTTPHandler handler = (_, _) -> {
-      throw new UnprocessableContentException("Nope");
-    };
-
-    withRequest("""
-        HEAD / HTTP/1.1\r
-        Host: cyberdyne-systems.com\r
-        \r
-        """)
-        .withHandler(handler)
-        .expectResponse("""
-            HTTP/1.1 422 \r
-            connection: close\r
-            content-length: 0\r
+            HTTP/1.1 200 \r
+            connection: keep-alive\r
+            content-length: 11\r
             \r
             """);
   }
@@ -288,6 +268,52 @@ public class HeadTest extends BaseSocketTest {
             HTTP/1.1 200 \r
             connection: keep-alive\r
             transfer-encoding: chunked\r
+            \r
+            """);
+  }
+
+  @Test
+  public void head_handlerThrowsAfterWritingBody_errorStatus_noBody() throws Exception {
+    // Use case: An unexpected handler failure on a HEAD produces a server error response with no body, and the
+    // connection is closed.
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(200);
+      res.setContentType("text/plain");
+      res.getOutputStream().write("Hello World".getBytes(StandardCharsets.UTF_8));
+      throw new IllegalStateException("Nope");
+    };
+
+    withRequest("""
+        HEAD / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        \r
+        """)
+        .withHandler(handler)
+        .expectResponse("""
+            HTTP/1.1 500 \r
+            connection: close\r
+            content-length: 0\r
+            \r
+            """);
+  }
+
+  @Test
+  public void head_handlerThrowsProcessingException_errorStatus_noBody() throws Exception {
+    // Use case: An error response to a HEAD carries the error status and no body, and the connection is closed.
+    HTTPHandler handler = (_, _) -> {
+      throw new UnprocessableContentException("Nope");
+    };
+
+    withRequest("""
+        HEAD / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        \r
+        """)
+        .withHandler(handler)
+        .expectResponse("""
+            HTTP/1.1 422 \r
+            connection: close\r
+            content-length: 0\r
             \r
             """);
   }

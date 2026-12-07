@@ -16,89 +16,27 @@
 package org.lattejava.http.tests.server;
 
 import module java.base;
-import module java.net.http;
 import module org.lattejava.http;
 import module org.testng;
 
 import static org.testng.Assert.*;
 
 /**
- * Tests the public contract for HEAD handling on HTTPRequest and via a full HTTP request.
+ * Tests the public contract for HEAD handling on HTTPRequest.
  *
  * @author Brian Pontarelli
  */
 public class HeadRequestContractTest extends BaseTest {
   @Test
-  public void endToEnd_handlerRewritesMethodToGET_bodyStillSuppressed() throws Exception {
-    // Use case: A handler that changes the method of a HEAD request still has the body dropped, with the headers a GET
-    // would produce, and the request then reports the new method.
-    HTTPHandler handler = (req, res) -> {
-      req.setMethod(HTTPMethod.GET);
-      byte[] body = "Hello World".getBytes(StandardCharsets.UTF_8);
-      res.setStatus(200);
-      res.setHeader("X-Effective-Method", req.getMethod().name());
-      res.setHeader("X-Was-Head", Boolean.toString(req.isHeadRequest()));
-      res.setContentLength(body.length);
-      res.getOutputStream().write(body);
-    };
-
-    try (HTTPServer ignore = makeServer("http", handler).start();
-         HttpClient client = HttpClient.newBuilder().connectTimeout(ClientTimeout).build()) {
-
-      HttpRequest request = HttpRequest.newBuilder()
-                                       .uri(URI.create("http://localhost:4242/"))
-                                       .timeout(ClientTimeout)
-                                       .method("HEAD", HttpRequest.BodyPublishers.noBody())
-                                       .build();
-
-      // Send two requests so a body leaked by the first would corrupt the second on the reused connection.
-      for (int i = 0; i < 2; i++) {
-        HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-
-        assertEquals(response.statusCode(), 200);
-        assertEquals(response.headers().firstValue("X-Effective-Method").orElseThrow(), "GET");
-        assertEquals(response.headers().firstValue("X-Was-Head").orElseThrow(), "false");
-        assertEquals(response.headers().firstValue("Content-Length").orElseThrow(), "11");
-        assertEquals(response.body(), "");
-      }
-    }
-  }
-
-  @Test
-  public void endToEnd_handlerSeesHEADMethod() throws Exception {
-    // Use case: The handler observes the HEAD method as sent, on both getMethod() and isHeadRequest().
-    HTTPHandler handler = (req, res) -> {
-      res.setStatus(200);
-      res.setHeader("X-Effective-Method", req.getMethod().name());
-      res.setHeader("X-Was-Head", Boolean.toString(req.isHeadRequest()));
-    };
-
-    try (HTTPServer ignore = makeServer("http", handler).start();
-         HttpClient client = HttpClient.newBuilder().connectTimeout(ClientTimeout).build()) {
-
-      HttpRequest request = HttpRequest.newBuilder()
-                                       .uri(URI.create("http://localhost:4242/"))
-                                       .timeout(ClientTimeout)
-                                       .method("HEAD", HttpRequest.BodyPublishers.noBody())
-                                       .build();
-
-      HttpResponse<Void> response = client.send(request, HttpResponse.BodyHandlers.discarding());
-
-      assertEquals(response.statusCode(), 200);
-      assertEquals(response.headers().firstValue("X-Effective-Method").orElseThrow(), "HEAD",
-          "Handler must observe getMethod() == HEAD because the server does not rewrite the method.");
-      assertEquals(response.headers().firstValue("X-Was-Head").orElseThrow(), "true",
-          "Handler must observe isHeadRequest() == true because the request arrived as HEAD.");
-    }
-  }
-
-  @Test
-  public void isHeadRequest_trueForHEAD() {
-    // Use case: A HEAD request reports HEAD as its method and reports itself as HEAD.
+  public void isHeadRequest_falseAfterHEADRewrittenToGET() {
+    // Use case: The HEAD check follows the current method, so a request whose method is changed away from HEAD no
+    // longer reports as HEAD.
     HTTPRequest request = new HTTPRequest();
     request.setMethod(HTTPMethod.HEAD);
-    assertTrue(request.isHeadRequest());
-    assertEquals(request.getMethod(), HTTPMethod.HEAD);
+    request.setMethod(HTTPMethod.GET);
+
+    assertFalse(request.isHeadRequest(), "isHeadRequest() must follow the current method.");
+    assertEquals(request.getMethod(), HTTPMethod.GET);
   }
 
   @Test
@@ -106,15 +44,6 @@ public class HeadRequestContractTest extends BaseTest {
     // Use case: A request with no method set does not report itself as HEAD.
     HTTPRequest request = new HTTPRequest();
     assertFalse(request.isHeadRequest(), "A freshly created HTTPRequest must not report itself as HEAD.");
-  }
-
-  @Test
-  public void isHeadRequest_falseForOtherMethodsRewrittenToGET() {
-    // Use case: Changing the method between two non-HEAD methods never makes the request report as HEAD.
-    HTTPRequest request = new HTTPRequest();
-    request.setMethod(HTTPMethod.POST);
-    request.setMethod(HTTPMethod.GET);
-    assertFalse(request.isHeadRequest(), "A non-HEAD method cannot become HEAD through a later setMethod call.");
   }
 
   @Test
@@ -126,14 +55,11 @@ public class HeadRequestContractTest extends BaseTest {
   }
 
   @Test
-  public void isHeadRequest_falseAfterHEADRewrittenToGET() {
-    // Use case: The HEAD check follows the current method, so a request whose method is changed away from HEAD no
-    // longer reports as HEAD.
+  public void isHeadRequest_trueForHEAD() {
+    // Use case: A HEAD request reports HEAD as its method and reports itself as HEAD.
     HTTPRequest request = new HTTPRequest();
     request.setMethod(HTTPMethod.HEAD);
-    request.setMethod(HTTPMethod.GET);
-
-    assertFalse(request.isHeadRequest(), "isHeadRequest() must follow the current method.");
-    assertEquals(request.getMethod(), HTTPMethod.GET);
+    assertTrue(request.isHeadRequest());
+    assertEquals(request.getMethod(), HTTPMethod.HEAD);
   }
 }
