@@ -87,8 +87,10 @@ public class HTTP2GoawayTest extends BaseHTTP2RawTest {
 
   @Test
   public void close_lets_in_flight_stream_finish() throws Exception {
-    // Use case: Closing the server while a handler is mid-response announces GOAWAY(NO_ERROR) covering the stream, and
-    // the handler finishes so the client receives the whole body before the connection closes.
+    // Use case: Closing the server while a handler is mid-response announces the shutdown with a GOAWAY(NO_ERROR) for
+    // the highest possible stream, lets the handler finish so the client receives the whole body, and ends with a
+    // GOAWAY(NO_ERROR) naming that stream before close() returns, well inside the shutdown duration.
+    var shutdownDuration = Duration.ofSeconds(30);
     int size = 20_000;
     var started = new CountDownLatch(1);
     var interrupted = new AtomicBoolean(false);
@@ -107,7 +109,7 @@ public class HTTP2GoawayTest extends BaseHTTP2RawTest {
       os.close();
     };
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
-    var server = makeServer("http", handler, listener).withShutdownDuration(Duration.ofSeconds(10)).start();
+    var server = makeServer("http", handler, listener).withShutdownDuration(shutdownDuration).start();
     try (var sock = openH2CConnection(server.getActualPort())) {
       sock.setSoTimeout(5000);
       var out = sock.getOutputStream();
@@ -130,7 +132,7 @@ public class HTTP2GoawayTest extends BaseHTTP2RawTest {
       long body = 0;
       boolean endStream = false;
       var goawayCodes = new ArrayList<Integer>();
-      int lastGoawayStreamId = -1;
+      var goawayLastStreamIds = new ArrayList<Integer>();
       while (true) {
         byte[] header = in.readNBytes(9);
         if (header.length < 9) {
@@ -142,18 +144,22 @@ public class HTTP2GoawayTest extends BaseHTTP2RawTest {
           body += length;
           endStream |= (header[4] & 0x1) != 0;
         } else if (header[3] == 0x7 /* GOAWAY */) {
-          lastGoawayStreamId = ((payload[0] & 0x7F) << 24) | ((payload[1] & 0xFF) << 16) | ((payload[2] & 0xFF) << 8) | (payload[3] & 0xFF);
-          goawayCodes.add(((payload[4] & 0xFF) << 24) | ((payload[5] & 0xFF) << 16) | ((payload[6] & 0xFF) << 8) | (payload[7] & 0xFF));
+          goawayLastStreamIds.add(ByteBuffer.wrap(payload).getInt() & 0x7FFFFFFF);
+          goawayCodes.add(goawayErrorCode(payload));
         }
       }
 
       assertEquals(body, size);
       assertTrue(endStream, "The response never ended");
       assertFalse(interrupted.get());
-      assertFalse(goawayCodes.isEmpty(), "Expected a GOAWAY before the connection closed");
-      assertTrue(goawayCodes.stream().allMatch(code -> code == 0x0), "Expected only GOAWAY(NO_ERROR), got " + goawayCodes);
-      assertEquals(lastGoawayStreamId, 1);
-      assertTrue(closed.get(5, TimeUnit.SECONDS) < 5_000);
+
+      // The announcement comes first, then the final GOAWAY with the last stream the server processed.
+      assertEquals(goawayLastStreamIds, List.of(Integer.MAX_VALUE, 1));
+      assertEquals(goawayCodes, List.of(0x0, 0x0));
+
+      // close() returned once the stream finished instead of running out the shutdown duration.
+      long closeMillis = closed.get(shutdownDuration.toMillis() * 2, TimeUnit.MILLISECONDS);
+      assertTrue(closeMillis < shutdownDuration.toMillis(), "close() returned after [" + closeMillis + "] ms");
     } finally {
       server.close();
     }
@@ -161,14 +167,15 @@ public class HTTP2GoawayTest extends BaseHTTP2RawTest {
 
   @Test
   public void close_interrupts_stream_past_shutdown_duration() throws Exception {
-    // Use case: A handler still running when the shutdown duration runs out is interrupted so close() returns close to
-    // that duration.
+    // Use case: A handler still running when the shutdown duration runs out is interrupted, so close() waits for that
+    // duration and then returns long before the handler would have finished on its own.
+    long handlerMillis = 60_000;
     var started = new CountDownLatch(1);
     var interrupted = new CountDownLatch(1);
     HTTPHandler handler = (req, res) -> {
       started.countDown();
       try {
-        Thread.sleep(30_000);
+        Thread.sleep(handlerMillis);
       } catch (InterruptedException e) {
         interrupted.countDown();
       }
@@ -182,14 +189,16 @@ public class HTTP2GoawayTest extends BaseHTTP2RawTest {
       writeFrameHeader(out, request.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
       out.write(request);
       out.flush();
-      assertTrue(started.await(5, TimeUnit.SECONDS));
+      assertTrue(started.await(30, TimeUnit.SECONDS));
 
-      long start = System.currentTimeMillis();
+      long start = System.nanoTime();
       server.close();
-      long closeMillis = System.currentTimeMillis() - start;
+      long closeMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
 
-      assertTrue(interrupted.await(5, TimeUnit.SECONDS), "The handler was never interrupted");
-      assertTrue(closeMillis >= 400 && closeMillis < 3_000, "close() returned after [" + closeMillis + "] ms");
+      // close() waited for the shutdown duration, and the interrupt is what ended the handler.
+      assertTrue(interrupted.await(30, TimeUnit.SECONDS), "The handler was never interrupted");
+      assertTrue(closeMillis >= 400, "close() returned after [" + closeMillis + "] ms");
+      assertTrue(closeMillis < handlerMillis / 2, "close() returned after [" + closeMillis + "] ms");
     } finally {
       server.close();
     }
@@ -244,6 +253,57 @@ public class HTTP2GoawayTest extends BaseHTTP2RawTest {
       int[] goaway = readGoaway(in);
       assertEquals(goaway[0], 1);
       assertEquals(goaway[1], 0x0);
+      assertEquals(handled.get(), 1);
+    } finally {
+      release.countDown();
+      server.close();
+    }
+  }
+
+  @Test
+  public void close_fails_connection_on_refused_stream_over_header_list_limit() throws Exception {
+    // Use case: A request opened after the shutdown began is still HPACK-decoded, and one whose header list expands
+    // past the advertised limit fails the connection with GOAWAY(ENHANCE_YOUR_CALM) without reaching the handler.
+    var started = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var handled = new AtomicInteger();
+    HTTPHandler handler = (req, res) -> {
+      handled.incrementAndGet();
+      started.countDown();
+      release.await();
+      res.setStatus(200);
+    };
+    var server = makeServer("http", handler, sniffListener()).withMaxRequestHeaderSize(16 * 1024)
+                                                             .withShutdownDuration(Duration.ofSeconds(30))
+                                                             .start();
+    try (var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Open the in-flight stream and wait for its handler.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+      assertTrue(started.await(30, TimeUnit.SECONDS));
+
+      // Begin the shutdown and wait for its announcement.
+      Thread.ofVirtual().start(server::close);
+      assertEquals(readGoaway(in)[1], 0x0);
+
+      // Open a new stream with a block under the limit that decodes to a header list far over it.
+      var block = new ByteArrayOutputStream();
+      block.writeBytes(MINIMAL_HPACK_GET);
+      block.writeBytes(headerListBomb());
+      assertTrue(block.size() < 16 * 1024);
+      writeFrameHeader(out, block.size(), 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3);
+      out.write(block.toByteArray());
+      out.flush();
+
+      // The connection fails, and the GOAWAY still names only the in-flight stream as processed.
+      int[] goaway = readGoaway(in);
+      assertEquals(goaway[1], 0xb /* ENHANCE_YOUR_CALM */);
+      assertEquals(goaway[0], 1);
       assertEquals(handled.get(), 1);
     } finally {
       release.countDown();

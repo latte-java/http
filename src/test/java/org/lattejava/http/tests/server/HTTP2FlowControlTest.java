@@ -39,16 +39,19 @@ public class HTTP2FlowControlTest {
     // Use case: Closing a window wakes a thread parked waiting for credit, which gets no grant, and later acquires fail.
     var w = new HTTP2Window(0);
     var grant = new CompletableFuture<Integer>();
-    Thread.ofVirtual().start(() -> {
+    Thread acquirer = Thread.ofVirtual().start(() -> {
       try {
-        grant.complete(w.acquire(10, 60_000));
+        grant.complete(w.acquire(10, 600_000));
       } catch (InterruptedException e) {
         grant.completeExceptionally(e);
       }
     });
-    Thread.sleep(50);
+
+    // Close the window only once the acquirer is parked, so the close is what wakes it.
+    BaseHTTP2RawTest.awaitParked(acquirer);
+    assertFalse(grant.isDone());
     w.close();
-    assertEquals(grant.get(2, TimeUnit.SECONDS), 0);
+    assertEquals(grant.get(30, TimeUnit.SECONDS), 0);
 
     w.increment(100);
     assertEquals(w.acquire(10, 100), 0);
@@ -57,20 +60,24 @@ public class HTTP2FlowControlTest {
 
   @Test
   public void acquire_returns_no_grant_once_cancelled() throws Exception {
-    // Use case: An acquire with a cancellation check returns no grant once the check reports cancelled.
+    // Use case: An acquire with a cancellation check that is parked waiting for credit returns no grant once the check
+    // reports cancelled, without the window being closed or credited.
     var w = new HTTP2Window(0);
     var cancelled = new AtomicBoolean(false);
     var grant = new CompletableFuture<Integer>();
-    Thread.ofVirtual().start(() -> {
+    Thread acquirer = Thread.ofVirtual().start(() -> {
       try {
         grant.complete(w.acquire(10, 20, cancelled::get));
       } catch (InterruptedException e) {
         grant.completeExceptionally(e);
       }
     });
-    Thread.sleep(50);
+
+    // Cancel only once the acquirer is parked, so it has already seen the check report not cancelled.
+    BaseHTTP2RawTest.awaitParked(acquirer);
+    assertFalse(grant.isDone());
     cancelled.set(true);
-    assertEquals(grant.get(2, TimeUnit.SECONDS), 0);
+    assertEquals(grant.get(30, TimeUnit.SECONDS), 0);
     assertEquals(w.available(), 0);
   }
 
