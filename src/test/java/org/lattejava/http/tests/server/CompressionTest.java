@@ -168,6 +168,42 @@ public class CompressionTest extends BaseTest {
     };
   }
 
+  @Test(dataProvider = "schemes")
+  public void contentEncoding_multipleHeaderLines(String scheme) throws Exception {
+    // Use case: a request body encoded twice, with each coding on its own Content-Encoding header line, is decoded in the
+    // reverse of the order applied and the handler reads the original bytes.
+    String body = "Hello world! ".repeat(500);
+    var headerLines = new AtomicReference<List<String>>();
+    var contentEncodings = new AtomicReference<List<String>>();
+    var received = new AtomicReference<String>();
+    HTTPHandler handler = (req, res) -> {
+      headerLines.set(List.copyOf(req.getHeaders(HTTPValues.Headers.ContentEncoding)));
+      contentEncodings.set(List.copyOf(req.getContentEncodings()));
+      received.set(new String(req.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+      res.setStatus(200);
+    };
+
+    // Deflate first, then gzip
+    byte[] encoded = gzip(deflate(body.getBytes(StandardCharsets.UTF_8)));
+
+    try (var client = makeClient(scheme, null); var ignore = makeServer(scheme, handler).start()) {
+      var response = client.send(
+          HttpRequest.newBuilder()
+                     .uri(makeURI(scheme, ""))
+                     .header(HTTPValues.Headers.ContentEncoding, "deflate")
+                     .header(HTTPValues.Headers.ContentEncoding, "gzip")
+                     .POST(HttpRequest.BodyPublishers.ofByteArray(encoded))
+                     .build(),
+          HttpResponse.BodyHandlers.ofString()
+      );
+
+      assertEquals(response.statusCode(), 200);
+      assertEquals(headerLines.get(), List.of("deflate", "gzip"));
+      assertEquals(contentEncodings.get(), List.of("deflate", "gzip"));
+      assertEquals(received.get(), body);
+    }
+  }
+
   @Test(dataProvider = "compressedChunkedSchemes")
   public void compress(String scheme, String contentEncoding, String acceptEncoding) throws Exception {
     HTTPHandler handler = (req, res) -> {

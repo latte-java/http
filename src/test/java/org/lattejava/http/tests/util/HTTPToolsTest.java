@@ -70,6 +70,46 @@ public class HTTPToolsTest extends BaseTest {
   }
 
   @Test
+  public void parseAcceptEncoding() {
+    // Use case: the acceptable codings come back ordered by weight, in the order sent where the weights are equal, and
+    // the codings with a weight of zero are collected separately in the order sent.
+    List<String> notAcceptable = new ArrayList<>();
+    assertEquals(HTTPTools.parseAcceptEncoding("gzip, deflate, br", notAcceptable), List.of("gzip", "deflate", "br"));
+    assertEquals(notAcceptable, List.of());
+
+    // Every valid form of the weight, from the lowest to the highest
+    List<String> acceptable = HTTPTools.parseAcceptEncoding(
+        "a;q=0.001, b;q=0.999, c;q=1.000, d;q=0.5, e;q=1., f;q=0., g;q=0.0, h;q=0.000, i;q=0, j;q=1, k;q=1.0, l;q=0.50, m",
+        notAcceptable);
+    assertEquals(acceptable, List.of("c", "e", "j", "k", "m", "b", "d", "l", "a"));
+    assertEquals(notAcceptable, List.of("f", "g", "h", "i"));
+
+    // Whitespace, empty list members, parameters other than the weight and an uppercase weight name
+    notAcceptable.clear();
+    acceptable = HTTPTools.parseAcceptEncoding(" gzip ;\tQ=0.5 ,, \t, deflate; level=9; q=0.8 ,br ; Q=0;x=y,zstd;level=3,", notAcceptable);
+    assertEquals(acceptable, List.of("zstd", "deflate", "gzip"));
+    assertEquals(notAcceptable, List.of("br"));
+
+    // More codings than the parser first makes room for
+    notAcceptable.clear();
+    acceptable = HTTPTools.parseAcceptEncoding("a;q=0.1, b;q=0.2, c;q=0.3, d;q=0.4, e;q=0.5, f;q=0, g;q=0.6", notAcceptable);
+    assertEquals(acceptable, List.of("g", "e", "d", "c", "b", "a"));
+    assertEquals(notAcceptable, List.of("f"));
+
+    // Nothing acceptable
+    notAcceptable.clear();
+    assertEquals(HTTPTools.parseAcceptEncoding("", notAcceptable), List.of());
+    assertEquals(HTTPTools.parseAcceptEncoding(" , ", notAcceptable), List.of());
+    assertEquals(notAcceptable, List.of());
+    assertEquals(HTTPTools.parseAcceptEncoding("gzip;q=0, *;q=0", notAcceptable), List.of());
+    assertEquals(notAcceptable, List.of("gzip", "*"));
+
+    // The codings with a weight of zero are dropped when there is nowhere to collect them
+    assertEquals(HTTPTools.parseAcceptEncoding("gzip;q=0, deflate", null), List.of("deflate"));
+    assertEquals(HTTPTools.parseAcceptEncoding("gzip;Q=0, deflate;Q=0.5, br"), List.of("br", "deflate"));
+  }
+
+  @Test
   public void parseAcceptEncoding_conflictingDuplicates() {
     // Use case: a coding named more than once is acceptable when any of its entries has a weight above zero, whichever
     // order they come in and whatever their letter case. It is then not reported as not acceptable.

@@ -66,6 +66,16 @@ public class HTTPRequestTest {
   }
 
   @Test
+  public void acceptEncoding_multipleHeaderLines_equalWeights() {
+    // Use case: encodings with the same weight stay in the order sent, counting the header lines in the order they arrived.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip;q=0.5, br");
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "deflate;Q=0.5, zstd");
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "identity;q=0.5");
+    assertEquals(request.getAcceptEncodings(), List.of("br", "zstd", "gzip", "deflate", "identity"));
+  }
+
+  @Test
   public void acceptEncoding_notAcceptable() {
     // Use case: a coding with a weight of zero is not acceptable to the client and is left out.
     HTTPRequest request = new HTTPRequest();
@@ -278,6 +288,17 @@ public class HTTPRequestTest {
     request.addHeader(HTTPValues.Headers.AcceptLanguage, "fr;q=0.9");
     assertEquals(request.getLocales(), List.of(Locale.forLanguageTag("fr"), Locale.forLanguageTag("en"), Locale.forLanguageTag("de")));
     assertEquals(request.getLocale(), Locale.forLanguageTag("fr"));
+  }
+
+  @Test
+  public void acceptLanguage_multipleHeaderLines_equalWeights() {
+    // Use case: languages with the same weight stay in the order sent, counting the header lines in the order they arrived.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "en;q=0.5, fr");
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "de;Q=0.5, es");
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "it;q=0.5");
+    assertEquals(request.getLocales(), List.of(Locale.forLanguageTag("fr"), Locale.forLanguageTag("es"), Locale.forLanguageTag("en"),
+        Locale.forLanguageTag("de"), Locale.forLanguageTag("it")));
   }
 
   @Test
