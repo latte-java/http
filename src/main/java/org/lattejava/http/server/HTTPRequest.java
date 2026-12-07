@@ -1403,8 +1403,8 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   /**
    * Removes the given values from the named header, leaving any other values for that header in place. The header name
-   * is matched case-insensitively. Does nothing if the header is absent. Removing values from the {@code Cookie} header
-   * leaves the request with the cookies in the values that remain.
+   * is matched case-insensitively. Does nothing if the header is absent or has none of the given values. Removing
+   * values from the {@code Cookie} header leaves the request with the cookies in the values that remain.
    *
    * @param name   The header name.
    * @param values The specific values to remove.
@@ -1416,7 +1416,9 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
       return;
     }
 
-    actual.removeAll(List.of(values));
+    if (!actual.removeAll(List.of(values))) {
+      return;
+    }
 
     if (name.equals(HTTPValues.Headers.CookieLower)) {
       cookies.clear();
