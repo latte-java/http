@@ -690,6 +690,54 @@ public class CompressionTest extends BaseTest {
     }
   }
 
+  @DataProvider
+  public Object[][] truncatedCompressedBodies() {
+    return new Object[][]{
+        {HTTPValues.ContentEncodings.Gzip, false},
+        {HTTPValues.ContentEncodings.Gzip, true},
+        {HTTPValues.ContentEncodings.Deflate, false},
+        {HTTPValues.ContentEncodings.Deflate, true},
+    };
+  }
+
+  @Test(dataProvider = "truncatedCompressedBodies")
+  public void truncatedCompressedRequestBody(String contentEncoding, boolean chunked) throws Exception {
+    // Use case: A request body that arrives whole but whose compressed data ends early is rejected with 400, and the
+    // handler sees a ContentDecodingException.
+    var thrown = new AtomicReference<Throwable>();
+    HTTPHandler handler = (req, res) -> {
+      try {
+        req.getInputStream().readAllBytes();
+      } catch (Throwable t) {
+        thrown.set(t);
+        throw t;
+      }
+      res.setStatus(200);
+    };
+
+    // Compress a body and cut off its end.
+    byte[] body = "This body is compressed and then cut short. ".repeat(100).getBytes(StandardCharsets.UTF_8);
+    byte[] compressed = contentEncoding.equals(HTTPValues.ContentEncodings.Gzip) ? gzip(body) : deflate(body);
+    byte[] truncated = Arrays.copyOf(compressed, compressed.length - 12);
+    var publisher = chunked
+        ? HttpRequest.BodyPublishers.ofInputStream(() -> new ByteArrayInputStream(truncated))
+        : HttpRequest.BodyPublishers.ofByteArray(truncated);
+
+    try (var client = makeClient("http", null); var ignore = makeServer("http", handler).start()) {
+      var response = client.send(
+          HttpRequest.newBuilder()
+                     .uri(makeURI("http", ""))
+                     .header(HTTPValues.Headers.ContentEncoding, contentEncoding)
+                     .header(HTTPValues.Headers.ContentType, "application/octet-stream")
+                     .POST(publisher)
+                     .build(),
+          _ -> HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8));
+      assertEquals(response.statusCode(), 400);
+      assertTrue(thrown.get() instanceof ContentDecodingException, String.valueOf(thrown.get()));
+      assertTrue(thrown.get().getCause() instanceof EOFException, String.valueOf(thrown.get().getCause()));
+    }
+  }
+
   @Test
   public void repeatedContentEncodingLinesDecodeEachEncoding() throws Exception {
     // Use case: A body encoded twice and labeled with one Content-Encoding line per encoding is decoded twice, the same

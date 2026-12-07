@@ -297,9 +297,10 @@ public class HTTP1Connection extends BaseHTTPConnection {
       closeSocketOnly(CloseSocketReason.Expected);
     } catch (IOException e) {
       HTTPInputStream body = bodyInputStream;
-      if (e instanceof EOFException && body != null && !body.isFinished()) {
+      if (e instanceof EOFException && body != null && body.isTruncated()) {
         // The client closed the connection before sending the whole request body. There is no one to answer and it isn't
-        // a server error, so close without writing a response.
+        // a server error, so close without writing a response. The body stream says so itself, because the handler's
+        // own I/O can throw an EOFException that is a server error.
         logger.log(Level.DEBUG, "[{0}] Closing socket. The client closed the connection before sending the entire request body. Reason [{1}].", Thread.currentThread().threadId(), e.getMessage());
         closeSocketOnly(CloseSocketReason.Expected);
       } else {

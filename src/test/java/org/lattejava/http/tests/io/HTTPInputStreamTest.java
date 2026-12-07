@@ -254,6 +254,63 @@ public class HTTPInputStreamTest extends BaseTest {
     }
   }
 
+  @Test
+  public void read_fixedLength_compressed_truncatedByClient_closesWithoutResponse() throws Exception {
+    // Use case: A compressed fixed length body the client stops sending part way through fails the read with an
+    // EOFException, not a decoding error, and the server closes the connection without writing a response.
+    var thrown = new AtomicReference<Throwable>();
+    var done = new CountDownLatch(1);
+    HTTPHandler handler = (req, res) -> {
+      try {
+        req.getInputStream().readAllBytes();
+      } catch (Throwable t) {
+        thrown.set(t);
+        throw t;
+      } finally {
+        done.countDown();
+      }
+      res.setStatus(200);
+    };
+
+    byte[] body = "This body is compressed and only half of it is sent. ".repeat(100).getBytes(StandardCharsets.UTF_8);
+    byte[] compressed = gzip(body);
+    String preamble = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: gzip\r\nContent-Length: "
+        + compressed.length + "\r\n\r\n";
+
+    try (var server = makeServer("http", handler).start(); var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      // Send half of the declared body, then close the write side.
+      socket.setSoTimeout(5_000);
+      var out = socket.getOutputStream();
+      out.write(preamble.getBytes(StandardCharsets.US_ASCII));
+      out.write(compressed, 0, compressed.length / 2);
+      out.flush();
+      socket.shutdownOutput();
+
+      assertEquals(socket.getInputStream().readAllBytes().length, 0);
+      assertTrue(done.await(5, TimeUnit.SECONDS));
+      assertTrue(thrown.get() instanceof EOFException, String.valueOf(thrown.get()));
+    }
+  }
+
+  @Test
+  public void handlerEOFException_withUnreadBody_returns500() throws Exception {
+    // Use case: An EOFException from the handler's own I/O, thrown while the request body is still unread, is a server
+    // error answered with a 500. It is not mistaken for a client that stopped sending its body.
+    HTTPHandler handler = (req, res) -> {
+      throw new EOFException("The handler's own stream ended early.");
+    };
+
+    try (var server = makeServer("http", handler).start(); var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      // Send a complete request with a body the handler never reads.
+      socket.setSoTimeout(5_000);
+      socket.getOutputStream().write(postWithBody(100));
+      socket.getOutputStream().flush();
+
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+      assertTrue(response.startsWith("HTTP/1.1 500 "), response);
+    }
+  }
+
   private HTTPInputStream compressedBody(byte[] compressed, long maximumContentLength) {
     HTTPRequest request = new HTTPRequest();
     request.setHeader(HTTPValues.Headers.ContentEncoding, HTTPValues.ContentEncodings.Gzip);
