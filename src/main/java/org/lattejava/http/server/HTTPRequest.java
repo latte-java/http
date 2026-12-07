@@ -1291,7 +1291,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    *     handlers can use this to short-circuit body generation while still writing correct response headers.
    */
   public boolean isHeadRequest() {
-    return method != null && method.is(HTTPMethod.HEAD);
+    return HTTPMethod.HEAD.is(method);
   }
 
   /**
