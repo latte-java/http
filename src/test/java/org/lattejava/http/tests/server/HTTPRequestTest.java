@@ -46,6 +46,20 @@ public class HTTPRequestTest {
   }
 
   @Test
+  public void cookies_addHeaderAfterAddCookiesKeepsTheAddedCookieFirst() {
+    // Use case: A Cookie header added after addCookies with the same cookie name appends to that name, so the cookie
+    // from addCookies stays first and the Cookie header holds only the header value.
+    HTTPRequest request = new HTTPRequest();
+    request.addCookies(new Cookie("session", "added"));
+    request.addHeader(HTTPValues.Headers.Cookie, "session=header; theme=dark");
+    assertEquals(request.getCookie("session").value, "added");
+    assertEquals(request.getCookies("session"),
+        List.of(new Cookie("session", "added"), new Cookie("session", "header")));
+    assertEquals(request.getCookies(), List.of(new Cookie("session", "added"), new Cookie("theme", "dark")));
+    assertEquals(request.getHeaders(HTTPValues.Headers.Cookie), List.of("session=header; theme=dark"));
+  }
+
+  @Test
   public void cookies_deleteCookieRemovesEveryCookieWithTheName() {
     HTTPRequest request = new HTTPRequest();
     request.addHeader(HTTPValues.Headers.Cookie, "session=first; theme=dark; session=second");
@@ -78,6 +92,37 @@ public class HTTPRequestTest {
   }
 
   @Test
+  public void cookies_headerNameIsCaseInsensitive() {
+    // Use case: Setting or removing values of the Cookie header keeps the cookies in sync whatever the case of the
+    // header name.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader("cOOkie", "session=first; theme=dark");
+    assertEquals(request.getCookies(), List.of(new Cookie("session", "first"), new Cookie("theme", "dark")));
+
+    // Set a single value.
+    request.setHeader("COOKIE", "session=second");
+    assertEquals(request.getCookies(), List.of(new Cookie("session", "second")));
+
+    // Set several values.
+    request.setHeaders("cookie", "a=1", "b=2");
+    assertEquals(request.getCookies(), List.of(new Cookie("a", "1"), new Cookie("b", "2")));
+
+    // Set a collection of values.
+    request.setHeaders("CoOkIe", List.of("c=3", "d=4"));
+    assertEquals(request.getCookies(), List.of(new Cookie("c", "3"), new Cookie("d", "4")));
+
+    // Replace every header.
+    request.setHeaders(Map.of("COOKIE", List.of("e=5", "f=6")));
+    assertEquals(request.getCookies(), List.of(new Cookie("e", "5"), new Cookie("f", "6")));
+    assertEquals(request.getHeaders(HTTPValues.Headers.Cookie), List.of("e=5", "f=6"));
+
+    // Remove one of the values.
+    request.removeHeader("cOOKIE", "e=5");
+    assertEquals(request.getCookies(), List.of(new Cookie("f", "6")));
+    assertEquals(request.getHeaders(HTTPValues.Headers.Cookie), List.of("f=6"));
+  }
+
+  @Test
   public void cookies_removeHeaderClears() {
     HTTPRequest request = new HTTPRequest();
     request.addHeader(HTTPValues.Headers.Cookie, "session=first; theme=dark");
@@ -96,6 +141,52 @@ public class HTTPRequestTest {
   }
 
   @Test
+  public void cookies_removeHeaderValueNotPresentKeepsCookieChanges() {
+    // Use case: Removing a Cookie header value that isn't present changes nothing, so a deleted cookie stays deleted,
+    // an added cookie stays, and the header values are untouched.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.Cookie, "session=first");
+    request.addHeader(HTTPValues.Headers.Cookie, "theme=dark");
+    request.deleteCookie("session");
+    request.addCookies(new Cookie("added", "value"));
+
+    request.removeHeader(HTTPValues.Headers.Cookie, "missing=value");
+    assertNull(request.getCookie("session"));
+    assertEquals(request.getCookies(), List.of(new Cookie("theme", "dark"), new Cookie("added", "value")));
+    assertEquals(request.getHeaders(HTTPValues.Headers.Cookie), List.of("session=first", "theme=dark"));
+  }
+
+  @Test
+  public void cookies_setHeaderDiscardsAddedCookies() {
+    // Use case: Setting the Cookie header discards cookies added with addCookies, for each of the set overloads.
+    HTTPRequest request = new HTTPRequest();
+
+    // Set a single value.
+    request.addCookies(new Cookie("added", "value"));
+    request.setHeader(HTTPValues.Headers.Cookie, "session=first");
+    assertNull(request.getCookie("added"));
+    assertEquals(request.getCookies(), List.of(new Cookie("session", "first")));
+
+    // Set several values.
+    request.addCookies(new Cookie("added", "value"));
+    request.setHeaders(HTTPValues.Headers.Cookie, "a=1", "b=2");
+    assertNull(request.getCookie("added"));
+    assertEquals(request.getCookies(), List.of(new Cookie("a", "1"), new Cookie("b", "2")));
+
+    // Set a collection of values.
+    request.addCookies(List.of(new Cookie("added", "value")));
+    request.setHeaders(HTTPValues.Headers.Cookie, List.of("c=3"));
+    assertNull(request.getCookie("added"));
+    assertEquals(request.getCookies(), List.of(new Cookie("c", "3")));
+
+    // Replace every header.
+    request.addCookies(new Cookie("added", "value"));
+    request.setHeaders(Map.of(HTTPValues.Headers.Cookie, List.of("d=4")));
+    assertNull(request.getCookie("added"));
+    assertEquals(request.getCookies(), List.of(new Cookie("d", "4")));
+  }
+
+  @Test
   public void cookies_setHeaderReplaces() {
     HTTPRequest request = new HTTPRequest();
     request.addHeader(HTTPValues.Headers.Cookie, "session=first; theme=dark");
@@ -110,6 +201,24 @@ public class HTTPRequestTest {
 
     request.setHeaders(Map.of(HTTPValues.Headers.ContentType, List.of("text/plain")));
     assertEquals(request.getCookies(), List.of());
+  }
+
+  @Test
+  public void cookies_setHeadersMapReplaces() {
+    // Use case: Replacing every header with a Map that has a Cookie entry replaces the request's cookies with the ones
+    // in that entry, across all of its values.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.Cookie, "session=first; theme=dark");
+
+    request.setHeaders(Map.of(
+        HTTPValues.Headers.ContentType, List.of("text/plain"),
+        HTTPValues.Headers.Cookie, List.of("session=second; a=1", "session=third")
+    ));
+    assertEquals(request.getCookies(), List.of(new Cookie("session", "second"), new Cookie("a", "1")));
+    assertEquals(request.getCookies("session"),
+        List.of(new Cookie("session", "second"), new Cookie("session", "third")));
+    assertNull(request.getCookie("theme"));
+    assertEquals(request.getHeaders(HTTPValues.Headers.Cookie), List.of("session=second; a=1", "session=third"));
   }
 
   @Test
