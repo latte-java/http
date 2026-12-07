@@ -343,6 +343,100 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
     }
   }
 
+  @Test(groups = "timeouts")
+  public void slowHandlerReadingFastRequestBodyIsNotEvicted() throws Exception {
+    // Use case: A handler that consumes a quickly sent body far below the minimum read throughput is not evicted,
+    // because the time the reader spends waiting on the handler is not charged to the client.
+    var received = new AtomicInteger(-1);
+    HTTPHandler handler = (req, res) -> {
+      // Consume the body one frame at a time with a pause between frames.
+      var in = req.getInputStream();
+      byte[] piece = new byte[512];
+      int total = 0;
+      int read;
+      while ((read = in.read(piece)) > 0) {
+        total += read;
+        sleep(150);
+      }
+      received.set(total);
+      res.setStatus(200);
+    };
+
+    try (var server = h2cServer(cfg -> cfg.withHandler(handler)
+                                          .withKeepAliveTimeoutDuration(Duration.ofSeconds(30))
+                                          .withMinimumReadThroughput(16 * 1024))) {
+      Socket socket = openH2CConnection(server.getActualPort());
+      socket.setSoTimeout(15_000);
+      var out = socket.getOutputStream();
+
+      // Send the whole body at once, in more frames than the stream's pipe holds, so the reader has to wait on the
+      // handler. The total stays under the default flow-control window, so no WINDOW_UPDATE is needed.
+      int frames = 40;
+      byte[] chunk = new byte[512];
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4, 1);
+      out.write(MINIMAL_HPACK_GET);
+      for (int i = 0; i < frames; i++) {
+        writeFrameHeader(out, chunk.length, 0x0, i == frames - 1 ? 0x1 : 0, 1);
+        out.write(chunk);
+      }
+      out.flush();
+
+      assertEquals(readUntilResponseHeaders(socket.getInputStream()), 1, "Slow handler with a fast client was evicted");
+      assertEquals(received.get(), frames * chunk.length);
+      socket.close();
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void slowRequestBodyIsEvicted() throws Exception {
+    // Use case: A request body trickled in small DATA frames below the minimum read throughput is evicted while the
+    // handler is still reading it, and the handler never answers.
+    var received = new AtomicInteger(-1);
+    HTTPHandler handler = (req, res) -> {
+      received.set(req.getInputStream().readAllBytes().length);
+      res.setStatus(200);
+    };
+
+    try (var server = h2cServer(cfg -> cfg.withHandler(handler).withKeepAliveTimeoutDuration(Duration.ofSeconds(30)))) {
+      Socket socket = openH2CConnection(server.getActualPort());
+      socket.setSoTimeout(15_000);
+      var out = socket.getOutputStream();
+
+      // Open the request without END_STREAM, then trickle its body.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4, 1);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+      long start = System.currentTimeMillis();
+      Thread trickler = Thread.ofVirtual().start(() -> {
+        try {
+          while (true) {
+            writeFrameHeader(out, 2, 0x0, 0, 1);
+            out.write(new byte[2]);
+            out.flush();
+            Thread.sleep(100);
+          }
+        } catch (Exception ignore) {
+          // The server closed the connection, or the test is done with the trickle.
+        }
+      });
+
+      // The eviction is a GOAWAY, or a plain close or reset when the trickle races it.
+      int code;
+      try {
+        code = readUntilGoaway(socket.getInputStream());
+      } catch (SocketException e) {
+        code = -1;
+      }
+      long elapsed = System.currentTimeMillis() - start;
+      trickler.interrupt();
+
+      assertTrue(code == 0xb || code == -1, "Expected ENHANCE_YOUR_CALM or a plain close, got GOAWAY code [" + code + "]");
+      assertTrue(elapsed < 8_000, "Slow-body eviction landed at [" + elapsed + "] ms");
+      assertEquals(received.get(), -1);
+      socket.close();
+    }
+  }
+
   /**
    * Slow-writer eviction: the client completes its request (END_STREAM) then never sends a WINDOW_UPDATE and never
    * grants the stream more credit. The handler writes a response larger than the 65,535-byte default stream window, so
