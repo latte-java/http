@@ -530,6 +530,11 @@ public class HTTPResponse {
    * <p>
    * An {@link IllegalStateException} will be thrown if you call this method after writing to the OutputStream.
    * <p>
+   * Passing {@code false} always wins over the request headers. A client can send {@code Accept-Encoding} with
+   * {@code identity;q=0} to say it won't accept a body with no content coding, and the server then compresses the body
+   * even when compression is off by default. Calling this with {@code false} stops that, for a handler that knows the
+   * body shouldn't be compressed.
+   * <p>
    * <pre>{@code
    * HTTPResponse response = ...;
    * response.setCompress(true);

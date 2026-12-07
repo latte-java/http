@@ -25,6 +25,12 @@ import module org.lattejava.http;
  * This is mutable because the server is not trying to enforce that the request is always the same as the one it
  * received. There are many cases where requests values are mutated, removed, or replaced. Rather than using a janky
  * delegate or wrapper, this is simply mutable.
+ * <p>
+ * This class is not thread-safe. Besides the usual setters, some getters change the request too: the locales,
+ * accept-encodings and content-encodings are decoded from their headers the first time they are read after the header
+ * changes, so {@link #getLocale()}, {@link #getLocales()}, {@link #getAcceptEncodings()},
+ * {@link #getContentEncodings()} and {@link #isIdentityEncodingAcceptable()} can write to the request. Use a request
+ * from one thread at a time.
  *
  * @author Brian Pontarelli
  */
@@ -34,6 +40,11 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   // descending. Double.compare(b, a) avoids both auto-boxing and the .reversed() wrapper we'd get from Comparator.comparingDouble().
   private static final Comparator<Locale.LanguageRange> LANGUAGE_RANGE_BY_WEIGHT_DESC =
       (a, b) -> Double.compare(b.getWeight(), a.getWeight());
+
+  private static final String IDENTITY = "identity";
+
+  // The content codings the server can write, in the order it prefers them. These stand in for the Accept-Encoding wildcard.
+  private static final List<String> SUPPORTED_ENCODINGS = List.of(HTTPValues.ContentEncodings.Gzip, HTTPValues.ContentEncodings.Deflate);
 
   private final List<String> acceptEncodings = new LinkedList<>();
 
@@ -53,9 +64,15 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   private final Map<String, List<String>> urlParameters = new HashMap<>();
 
+  // The accept-encodings, content-encodings and locales are decoded from every value of their header the first time they are read
+  // after the header changes. Headers are added one line at a time, and decoding all the lines again for each one is quadratic.
+  private boolean acceptEncodingsStale;
+
   private byte[] bodyBytes;
 
   private Map<String, List<String>> combinedParameters;
+
+  private boolean contentEncodingsStale;
 
   private Long contentLength;
 
@@ -71,9 +88,13 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   private String host;
 
+  private boolean identityEncodingAcceptable = true;
+
   private InputStream inputStream;
 
   private String ipAddress;
+
+  private boolean localesStale;
 
   private HTTPMethod method;
 
@@ -164,21 +185,33 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   /**
    * Adds a single accept-encoding to the list of encodings the client will accept in the response body. These are
-   * normally populated automatically from the {@code Accept-Encoding} request header.
+   * normally populated automatically from the {@code Accept-Encoding} request header. Adding {@code identity} makes a
+   * response with no content coding acceptable, see {@link #isIdentityEncodingAcceptable()}.
    *
    * @param encoding The accept-encoding to add, e.g. {@code "gzip"}.
    */
   public void addAcceptEncoding(String encoding) {
+    decodeAcceptEncodings();
     this.acceptEncodings.add(encoding);
+
+    if (IDENTITY.equalsIgnoreCase(encoding)) {
+      identityEncodingAcceptable = true;
+    }
   }
 
   /**
-   * Adds all the given accept-encodings to the list of encodings the client will accept in the response body.
+   * Adds all the given accept-encodings to the list of encodings the client will accept in the response body. Adding
+   * {@code identity} makes a response with no content coding acceptable, see {@link #isIdentityEncodingAcceptable()}.
    *
    * @param encodings The accept-encodings to add.
    */
   public void addAcceptEncodings(List<String> encodings) {
+    decodeAcceptEncodings();
     this.acceptEncodings.addAll(encodings);
+
+    if (containsIgnoreCase(encodings, IDENTITY)) {
+      identityEncodingAcceptable = true;
+    }
   }
 
   /**
@@ -188,6 +221,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    * @param encoding The content-encoding to add, e.g. {@code "gzip"}.
    */
   public void addContentEncoding(String encoding) {
+    decodeContentEncodings();
     this.contentEncodings.add(encoding);
   }
 
@@ -197,6 +231,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    * @param encodings The content-encodings to add.
    */
   public void addContentEncodings(List<String> encodings) {
+    decodeContentEncodings();
     this.contentEncodings.addAll(encodings);
   }
 
@@ -306,6 +341,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    * @param locales The locales to add.
    */
   public void addLocales(Locale... locales) {
+    decodeLocales();
     this.locales.addAll(Arrays.asList(locales));
   }
 
@@ -316,6 +352,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    * @param locales The locales to add.
    */
   public void addLocales(Collection<Locale> locales) {
+    decodeLocales();
     this.locales.addAll(locales);
   }
 
@@ -389,21 +426,29 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   /**
    * Returns the list of encodings the client will accept in the response body, ordered by priority (highest q-value
-   * first). This is parsed from the {@code Accept-Encoding} request header. The returned list is the live backing
-   * list.
+   * first). This is parsed from the {@code Accept-Encoding} request header. An encoding sent with a q-value of zero is
+   * not acceptable and is left out, and {@code x-gzip} is listed as {@code gzip}. When the client sent {@code *}, the
+   * encodings the server supports that the header doesn't name are listed just ahead of it. The returned list is the live
+   * backing list, and it is brought up to date with the header each time this method is called.
    *
    * @return The accept-encodings, never {@code null}.
    */
   public List<String> getAcceptEncodings() {
+    decodeAcceptEncodings();
     return acceptEncodings;
   }
 
   /**
-   * Replaces the request's accept-encodings with the given list.
+   * Replaces the request's accept-encodings with the given list. This discards everything decoded from the
+   * {@code Accept-Encoding} header, so a response with no content coding is acceptable afterward, see
+   * {@link #isIdentityEncodingAcceptable()}.
    *
    * @param encodings The accept-encodings to set.
    */
   public void setAcceptEncodings(List<String> encodings) {
+    // This replaces what the header decodes to, so there is nothing left to decode
+    this.acceptEncodingsStale = false;
+    this.identityEncodingAcceptable = true;
     this.acceptEncodings.clear();
     this.acceptEncodings.addAll(encodings);
   }
@@ -515,11 +560,13 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   /**
    * Returns the list of encodings that have been applied to the request body, parsed from the {@code Content-Encoding}
-   * request header. The returned list is the live backing list.
+   * request header. The returned list is the live backing list, and it is brought up to date with the header each time
+   * this method is called.
    *
    * @return The content encodings, never {@code null}.
    */
   public List<String> getContentEncodings() {
+    decodeContentEncodings();
     return contentEncodings;
   }
 
@@ -529,6 +576,8 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    * @param encodings The content encodings to set.
    */
   public void setContentEncodings(List<String> encodings) {
+    // This replaces what the header decodes to, so there is nothing left to decode
+    this.contentEncodingsStale = false;
     this.contentEncodings.clear();
     this.contentEncodings.addAll(encodings);
   }
@@ -772,14 +821,18 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   /**
    * Replaces all the request's headers with the entries in the given Map. Each value is also decoded into the
-   * corresponding parsed request state. The request's cookies are replaced by those in the Map's {@code Cookie}
-   * header, or removed if it has none.
+   * corresponding parsed request state. The request's cookies, locales, accept-encodings and content-encodings are
+   * replaced by those in the Map's {@code Cookie}, {@code Accept-Language}, {@code Accept-Encoding} and
+   * {@code Content-Encoding} headers, or removed where it has none.
    *
    * @param parameters The headers to set, keyed by header name.
    */
   public void setHeaders(Map<String, List<String>> parameters) {
     this.headers.clear();
+    this.acceptEncodingsStale = true;
+    this.contentEncodingsStale = true;
     this.cookies.clear();
+    this.localesStale = true;
     parameters.forEach(this::setHeaders);
   }
 
@@ -891,16 +944,19 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    * @return The preferred locale, never {@code null}.
    */
   public Locale getLocale() {
+    decodeLocales();
     return !locales.isEmpty() ? locales.getFirst() : Locale.getDefault();
   }
 
   /**
    * Returns the client's accepted locales in preference order (highest q-value first), as parsed from the
-   * {@code Accept-Language} header. The returned list is the live backing list.
+   * {@code Accept-Language} header. The returned list is the live backing list, and it is brought up to date with the
+   * header each time this method is called.
    *
    * @return The accepted locales, never {@code null}.
    */
   public List<Locale> getLocales() {
+    decodeLocales();
     return locales;
   }
 
@@ -1332,6 +1388,20 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   }
 
   /**
+   * Indicates whether the client will accept a response body with no content coding. This is true unless the
+   * {@code Accept-Encoding} request header rules it out, either with {@code identity;q=0} or with {@code *;q=0} and no
+   * entry for {@code identity} (RFC 9110 section 12.5.3). When the header both accepts and refuses {@code identity}, or
+   * {@code *}, accepting wins, the same as for any other coding. It is true again once the accept-encodings are replaced
+   * with {@link #setAcceptEncodings(List)} or {@code identity} is added to them, and until the header next changes.
+   *
+   * @return {@code true} if a response with no content coding is acceptable.
+   */
+  public boolean isIdentityEncodingAcceptable() {
+    decodeAcceptEncodings();
+    return identityEncodingAcceptable;
+  }
+
+  /**
    * Determines if the request is asking for the server to keep the connection alive. This is based on the Connection
    * header.
    * <p>
@@ -1380,23 +1450,22 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   /**
    * Removes the named header and all of its values. The header name is matched case-insensitively. Removing the
-   * {@code Cookie} header also removes the request's cookies.
+   * {@code Cookie}, {@code Accept-Language}, {@code Accept-Encoding} or {@code Content-Encoding} header also removes the
+   * request's cookies, locales, accept-encodings or content-encodings.
    *
    * @param name The header name.
    */
   public void removeHeader(String name) {
     name = name.toLowerCase(Locale.ROOT);
     headers.remove(name);
-
-    if (name.equals(HTTPValues.Headers.CookieLower)) {
-      cookies.clear();
-    }
+    clearDecodedHeader(name);
   }
 
   /**
    * Removes the given values from the named header, leaving any other values for that header in place. The header name
    * is matched case-insensitively. Does nothing if the header is absent or has none of the given values. Removing
-   * values from the {@code Cookie} header leaves the request with the cookies in the values that remain.
+   * values from the {@code Cookie}, {@code Accept-Language}, {@code Accept-Encoding} or {@code Content-Encoding} header
+   * leaves the request with the cookies, locales, accept-encodings or content-encodings in the values that remain.
    *
    * @param name   The header name.
    * @param values The specific values to remove.
@@ -1412,8 +1481,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
       return;
     }
 
-    if (name.equals(HTTPValues.Headers.CookieLower)) {
-      cookies.clear();
+    if (clearDecodedHeader(name)) {
       for (String value : actual) {
         decodeHeader(name, value);
       }
@@ -1432,8 +1500,9 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   /**
    * Sets the named header to a single value, replacing any existing values. The header name is lower-cased before
-   * storage, and the value is decoded into the corresponding parsed request state. Setting the {@code Cookie} header
-   * replaces the request's cookies with those in the value.
+   * storage, and the value is decoded into the corresponding parsed request state. Setting the {@code Cookie},
+   * {@code Accept-Language}, {@code Accept-Encoding} or {@code Content-Encoding} header replaces the request's cookies,
+   * locales, accept-encodings or content-encodings with those in the value.
    *
    * @param name  The header name.
    * @param value The header value.
@@ -1441,14 +1510,15 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   public void setHeader(String name, String value) {
     name = name.toLowerCase(Locale.ROOT);
     this.headers.put(name, new ArrayList<>(List.of(value)));
-    clearCookiesIfCookieHeader(name);
+    clearDecodedHeader(name);
     decodeHeader(name, value);
   }
 
   /**
    * Sets the named header to the given values, replacing any existing values. The header name is lower-cased before
-   * storage, and each value is decoded into the corresponding parsed request state. Setting the {@code Cookie} header
-   * replaces the request's cookies with those in the values.
+   * storage, and each value is decoded into the corresponding parsed request state. Setting the {@code Cookie},
+   * {@code Accept-Language}, {@code Accept-Encoding} or {@code Content-Encoding} header replaces the request's cookies,
+   * locales, accept-encodings or content-encodings with those in the values.
    *
    * @param name   The header name.
    * @param values The header values.
@@ -1456,7 +1526,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   public void setHeaders(String name, String... values) {
     name = name.toLowerCase(Locale.ROOT);
     this.headers.put(name, new ArrayList<>(List.of(values)));
-    clearCookiesIfCookieHeader(name);
+    clearDecodedHeader(name);
 
     for (String value : values) {
       decodeHeader(name, value);
@@ -1465,8 +1535,9 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   /**
    * Sets the named header to the given values, replacing any existing values. The header name is lower-cased before
-   * storage, and each value is decoded into the corresponding parsed request state. Setting the {@code Cookie} header
-   * replaces the request's cookies with those in the values.
+   * storage, and each value is decoded into the corresponding parsed request state. Setting the {@code Cookie},
+   * {@code Accept-Language}, {@code Accept-Encoding} or {@code Content-Encoding} header replaces the request's cookies,
+   * locales, accept-encodings or content-encodings with those in the values.
    *
    * @param name   The header name.
    * @param values The header values.
@@ -1474,7 +1545,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   public void setHeaders(String name, Collection<String> values) {
     name = name.toLowerCase(Locale.ROOT);
     this.headers.put(name, new ArrayList<>(values));
-    clearCookiesIfCookieHeader(name);
+    clearDecodedHeader(name);
 
     for (String value : values) {
       decodeHeader(name, value);
@@ -1519,10 +1590,41 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
     combinedParameters = null;
   }
 
-  private void clearCookiesIfCookieHeader(String lowerName) {
-    if (lowerName.equals(HTTPValues.Headers.CookieLower)) {
-      cookies.clear();
+  /**
+   * Discards the request state that is built from every value of the named header, after the header's values have been
+   * replaced or removed. Other headers decode into state that a new value overwrites, and they are left alone.
+   *
+   * @param lowerName The lower-cased header name.
+   * @return True if the header's remaining values have to be decoded again with {@link #decodeHeader(String, String)}.
+   */
+  private boolean clearDecodedHeader(String lowerName) {
+    switch (lowerName) {
+      // These three are decoded from the header's current values when they are next read
+      case HTTPValues.Headers.AcceptEncodingLower:
+        acceptEncodingsStale = true;
+        return false;
+      case HTTPValues.Headers.AcceptLanguageLower:
+        localesStale = true;
+        return false;
+      case HTTPValues.Headers.ContentEncodingLower:
+        contentEncodingsStale = true;
+        return false;
+      case HTTPValues.Headers.CookieLower:
+        cookies.clear();
+        return true;
+      default:
+        return false;
     }
+  }
+
+  private static boolean containsIgnoreCase(List<String> values, String value) {
+    for (String candidate : values) {
+      if (candidate.equalsIgnoreCase(value)) {
+        return true;
+      }
+    }
+
+    return false;
   }
 
   private Set<String> connectionTokens() {
@@ -1549,50 +1651,93 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
     return tokens;
   }
 
+  /**
+   * Decodes the accept-encodings from every value of the {@code Accept-Encoding} header, if the header has changed since
+   * they were last decoded.
+   */
+  private void decodeAcceptEncodings() {
+    if (!acceptEncodingsStale) {
+      return;
+    }
+
+    acceptEncodingsStale = false;
+    acceptEncodings.clear();
+    identityEncodingAcceptable = true;
+
+    List<String> values = headers.get(HTTPValues.Headers.AcceptEncodingLower);
+    if (values == null || values.isEmpty()) {
+      return;
+    }
+
+    List<String> notAcceptable = new ArrayList<>(0);
+    List<String> acceptable = HTTPTools.parseAcceptEncoding(values.size() == 1 ? values.getFirst() : String.join(",", values), notAcceptable);
+
+    // The wildcard matches every coding the header doesn't name (RFC 9110 section 12.5.3). Put the codings the server supports
+    // that it matches in its place, so that a coding named with a weight of zero stays excluded.
+    int wildcard = acceptable.indexOf("*");
+    if (wildcard != -1) {
+      for (String supported : SUPPORTED_ENCODINGS) {
+        if (!containsIgnoreCase(acceptable, supported) && !containsIgnoreCase(notAcceptable, supported)) {
+          acceptable.add(wildcard++, supported);
+        }
+      }
+    }
+
+    // No content coding is acceptable unless the header rules out identity, or rules out everything it doesn't name
+    identityEncodingAcceptable = notAcceptable.isEmpty()
+        || !(containsIgnoreCase(notAcceptable, IDENTITY) || (notAcceptable.contains("*") && !containsIgnoreCase(acceptable, IDENTITY)));
+    acceptEncodings.addAll(acceptable);
+  }
+
+  /**
+   * Decodes the content-encodings from every value of the {@code Content-Encoding} header, if the header has changed
+   * since they were last decoded.
+   */
+  private void decodeContentEncodings() {
+    if (!contentEncodingsStale) {
+      return;
+    }
+
+    contentEncodingsStale = false;
+    contentEncodings.clear();
+
+    List<String> values = headers.get(HTTPValues.Headers.ContentEncodingLower);
+    if (values == null) {
+      return;
+    }
+
+    // The codings are kept in the order sent, which is the order they were applied (RFC 9110 section 8.4)
+    for (String value : values) {
+      for (String encoding : value.split(",")) {
+        encoding = encoding.trim();
+        if (encoding.isEmpty()) {
+          continue;
+        }
+
+        // The HTTP/1.1 standard recommends that the servers supporting gzip also recognize x-gzip as an alias for compatibility.
+        if (encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.XGzip)) {
+          encoding = HTTPValues.ContentEncodings.Gzip;
+        }
+
+        contentEncodings.add(encoding);
+      }
+    }
+  }
+
   private void decodeHeader(String name, String value) {
     switch (name) {
+      // Accept-Encoding, Accept-Language and Content-Encoding are lists, and a list sent on more than one header line is the same as
+      // one line with the values joined by commas (RFC 9110 section 5.3). Each is decoded from every value of the header so that
+      // the result is the same however the client split it up. That is put off until the result is read, so that a header sent
+      // on many lines is decoded once and not once per line.
       case HTTPValues.Headers.AcceptEncodingLower:
-        setAcceptEncodings(HTTPTools.parseAcceptEncoding(value));
+        acceptEncodingsStale = true;
         break;
       case HTTPValues.Headers.AcceptLanguageLower:
-        try {
-          List<Locale.LanguageRange> parsed = Locale.LanguageRange.parse(value);
-          if (parsed.isEmpty()) {
-            break;
-          }
-          // Replace the prior stream() -> sorted() -> map() -> map() -> collect() pipeline with a manual sort+loop. JFR profiling showed
-          // the stream pipeline plus its intermediate ReferencePipeline / SortedOps / SizedRefSortingSink objects were a meaningful
-          // allocation source inside decodeHeader, dwarfed only by LanguageRange.parse itself (which is JDK code we can't easily replace).
-          // LanguageRange.parse returns an unmodifiable list, so a mutable copy is required to call sort() in place.
-          List<Locale.LanguageRange> ranges = new ArrayList<>(parsed);
-          ranges.sort(LANGUAGE_RANGE_BY_WEIGHT_DESC);
-          List<Locale> localeList = new ArrayList<>(ranges.size());
-          for (Locale.LanguageRange range : ranges) {
-            localeList.add(Locale.forLanguageTag(range.getRange()));
-          }
-          addLocales(localeList);
-        } catch (Exception e) {
-          // Ignore the exception and keep the value null
-        }
+        localesStale = true;
         break;
       case HTTPValues.Headers.ContentEncodingLower:
-        String[] encodings = value.split(",");
-        List<String> contentEncodings = new ArrayList<>(1);
-        for (String encoding : encodings) {
-          encoding = encoding.trim();
-          if (encoding.isEmpty()) {
-            continue;
-          }
-
-          // The HTTP/1.1 standard recommends that the servers supporting gzip also recognize x-gzip as an alias for compatibility.
-          if (encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.XGzip)) {
-            encoding = HTTPValues.ContentEncodings.Gzip;
-          }
-
-          contentEncodings.add(encoding);
-        }
-
-        setContentEncodings(contentEncodings);
+        contentEncodingsStale = true;
         break;
       case HTTPValues.Headers.ContentTypeLower:
         this.encoding = null;
@@ -1650,6 +1795,45 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
           }
         }
         break;
+    }
+  }
+
+  /**
+   * Decodes the locales from every value of the {@code Accept-Language} header, if the header has changed since they were
+   * last decoded.
+   */
+  private void decodeLocales() {
+    if (!localesStale) {
+      return;
+    }
+
+    localesStale = false;
+    locales.clear();
+
+    List<String> values = headers.get(HTTPValues.Headers.AcceptLanguageLower);
+    if (values == null) {
+      return;
+    }
+
+    // A stream pipeline here was a meaningful allocation source in JFR profiling, so this is a manual loop and an in-place sort.
+    List<Locale.LanguageRange> ranges = new ArrayList<>();
+    for (String value : values) {
+      try {
+        for (Locale.LanguageRange range : Locale.LanguageRange.parse(value)) {
+          // A weight of zero means not acceptable (RFC 9110 section 12.4.2), and the wildcard doesn't name a locale
+          if (range.getWeight() > 0 && !range.getRange().equals("*")) {
+            ranges.add(range);
+          }
+        }
+      } catch (Exception e) {
+        // Ignore a value that can't be parsed and keep the locales from the others
+      }
+    }
+
+    // The sort is stable, so ranges with the same weight stay in the order sent
+    ranges.sort(LANGUAGE_RANGE_BY_WEIGHT_DESC);
+    for (Locale.LanguageRange range : ranges) {
+      locales.add(Locale.forLanguageTag(range.getRange()));
     }
   }
 

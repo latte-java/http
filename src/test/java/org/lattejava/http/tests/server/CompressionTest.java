@@ -41,6 +41,204 @@ public class CompressionTest extends BaseTest {
     };
   }
 
+  @Test(dataProvider = "acceptEncodings")
+  public void acceptEncoding_wildcardAndNotAcceptable(String acceptEncoding, Boolean compress, String expectedContentEncoding) throws Exception {
+    // Use case: the response coding follows the Accept-Encoding wildcard, the codings the client marked as not acceptable,
+    // and the handler's own compression setting, which wins when it turns compression off.
+    HTTPHandler handler = (_, res) -> {
+      // A null setting leaves compression at the server default, which is off for this test
+      if (compress != null) {
+        res.setCompress(compress);
+      }
+
+      res.setHeader(HTTPValues.Headers.ContentType, "text/plain");
+      res.setStatus(200);
+
+      try (InputStream is = Files.newInputStream(file)) {
+        OutputStream outputStream = res.getOutputStream();
+        is.transferTo(outputStream);
+        outputStream.close();
+      } catch (IOException e) {
+        throw new RuntimeException(e);
+      }
+    };
+
+    try (var client = makeClient("http", null); var ignore = makeServer("http", handler).withCompressByDefault(false).start()) {
+      var response = client.send(
+          HttpRequest.newBuilder().uri(makeURI("http", "")).header(HTTPValues.Headers.AcceptEncoding, acceptEncoding).GET().build(),
+          HttpResponse.BodyHandlers.ofByteArray()
+      );
+
+      assertEquals(response.statusCode(), 200);
+      assertEquals(response.headers().firstValue(HTTPValues.Headers.ContentEncoding).orElse(null), expectedContentEncoding);
+
+      byte[] body = response.body();
+      if ("gzip".equals(expectedContentEncoding)) {
+        body = new GZIPInputStream(new ByteArrayInputStream(body)).readAllBytes();
+      } else if ("deflate".equals(expectedContentEncoding)) {
+        body = new InflaterInputStream(new ByteArrayInputStream(body)).readAllBytes();
+      }
+
+      assertEquals(new String(body, StandardCharsets.UTF_8), Files.readString(file));
+    }
+  }
+
+  @Test
+  public void acceptEncoding_nothingAcceptable() throws Exception {
+    // Use case: the client rules out a body with no content coding and accepts no coding the server can write.
+    //     Result: the body is sent with no content coding.
+    //
+    // This is lenient on purpose so that the handler's response still reaches the client. A strict server would answer
+    // 406 Not Acceptable here (RFC 9110 sections 12.5.3 and 15.5.7). If we decide to be strict, this test is the one to change.
+    HTTPHandler handler = (_, res) -> {
+      res.setHeader(HTTPValues.Headers.ContentType, "text/plain");
+      res.setStatus(200);
+
+      try (InputStream is = Files.newInputStream(file)) {
+        OutputStream outputStream = res.getOutputStream();
+        is.transferTo(outputStream);
+        outputStream.close();
+      } catch (IOException e) {
+        throw new RuntimeException(e);
+      }
+    };
+
+    try (var client = makeClient("http", null); var ignore = makeServer("http", handler).start()) {
+      for (String acceptEncoding : List.of("*;q=0", "br, identity;q=0", "gzip;q=0, deflate;q=0, identity;q=0")) {
+        var response = client.send(
+            HttpRequest.newBuilder().uri(makeURI("http", "")).header(HTTPValues.Headers.AcceptEncoding, acceptEncoding).GET().build(),
+            HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)
+        );
+
+        assertEquals(response.statusCode(), 200);
+        assertNull(response.headers().firstValue(HTTPValues.Headers.ContentEncoding).orElse(null));
+        assertEquals(response.body(), Files.readString(file));
+      }
+    }
+  }
+
+  @Test
+  public void acceptEncoding_identityNotAcceptable_handlerEncodedBody() throws Exception {
+    // Use case: the client rules out a body with no content coding, and the handler writes a body it has already encoded
+    // and sets its Content-Encoding. The body and its Content-Encoding reach the client as the handler wrote them.
+    byte[] encoded = "pretend this is brotli".getBytes(StandardCharsets.UTF_8);
+    HTTPHandler handler = (_, res) -> {
+      res.setHeader(HTTPValues.Headers.ContentEncoding, "br");
+      res.setHeader(HTTPValues.Headers.ContentType, "text/plain");
+      res.setStatus(200);
+      res.getOutputStream().write(encoded);
+    };
+
+    try (var client = makeClient("http", null); var ignore = makeServer("http", handler).withCompressByDefault(false).start()) {
+      var response = client.send(
+          HttpRequest.newBuilder().uri(makeURI("http", "")).header(HTTPValues.Headers.AcceptEncoding, "br, gzip, identity;q=0").GET().build(),
+          HttpResponse.BodyHandlers.ofByteArray()
+      );
+
+      assertEquals(response.statusCode(), 200);
+      assertEquals(response.headers().allValues(HTTPValues.Headers.ContentEncoding), List.of("br"));
+      assertEquals(response.body(), encoded);
+    }
+  }
+
+  @Test
+  public void acceptEncoding_identityNotAcceptable_resetClearsHandlerSetting() throws Exception {
+    // Use case: the handler turns compression off and then resets the response, which discards that setting, so a client
+    // that rules out a body with no content coding gets the new response compressed.
+    String body = "Hello world! ".repeat(500);
+    HTTPHandler handler = (_, res) -> {
+      res.setCompress(false);
+      res.reset();
+      res.setHeader(HTTPValues.Headers.ContentType, "text/plain");
+      res.setStatus(200);
+      res.getOutputStream().write(body.getBytes(StandardCharsets.UTF_8));
+    };
+
+    try (var client = makeClient("http", null); var ignore = makeServer("http", handler).withCompressByDefault(false).start()) {
+      var response = client.send(
+          HttpRequest.newBuilder().uri(makeURI("http", "")).header(HTTPValues.Headers.AcceptEncoding, "gzip, identity;q=0").GET().build(),
+          HttpResponse.BodyHandlers.ofByteArray()
+      );
+
+      assertEquals(response.statusCode(), 200);
+      assertEquals(response.headers().firstValue(HTTPValues.Headers.ContentEncoding).orElse(null), "gzip");
+      assertEquals(new String(new GZIPInputStream(new ByteArrayInputStream(response.body())).readAllBytes(), StandardCharsets.UTF_8), body);
+    }
+  }
+
+  @DataProvider(name = "acceptEncodings")
+  public Object[][] acceptEncodings() {
+    return new Object[][]{
+        // Accept-Encoding, setCompress (null to leave the server default of off), expected Content-Encoding
+
+        // The wildcard stands for the server's codings, and gzip is preferred
+        {"*", true, "gzip"},
+        {"*, gzip;q=0", true, "deflate"},
+        {"br, *;q=0.5", true, "gzip"},
+
+        // A coding that is not acceptable is not used
+        {"gzip;q=0", true, null},
+        {"gzip;q=0, deflate", true, "deflate"},
+        {"gzip;q=0, deflate;q=0, *", true, null},
+
+        // The client rules out a body with no coding, so compression being off by default doesn't apply
+        {"gzip, identity;q=0", null, "gzip"},
+        {"deflate, *;q=0", null, "deflate"},
+        {"*, identity;q=0", null, "gzip"},
+
+        // The handler turning compression off wins over a client that rules out a body with no coding
+        {"gzip, identity;q=0", false, null},
+        {"deflate, *;q=0", false, null},
+        {"*, identity;q=0", false, null},
+
+        // The x-gzip alias means gzip, whether the client accepts it or refuses it
+        {"x-gzip", true, "gzip"},
+        {"*, x-gzip;q=0", true, "deflate"},
+        {"X-Gzip, identity;q=0", null, "gzip"},
+
+        // Compression is off and a body with no coding is acceptable
+        {"gzip", null, null},
+        {"gzip", false, null},
+        {"*", false, null}
+    };
+  }
+
+  @Test(dataProvider = "schemes")
+  public void contentEncoding_multipleHeaderLines(String scheme) throws Exception {
+    // Use case: a request body encoded twice, with each coding on its own Content-Encoding header line, is decoded in the
+    // reverse of the order applied and the handler reads the original bytes.
+    String body = "Hello world! ".repeat(500);
+    var headerLines = new AtomicReference<List<String>>();
+    var contentEncodings = new AtomicReference<List<String>>();
+    var received = new AtomicReference<String>();
+    HTTPHandler handler = (req, res) -> {
+      headerLines.set(List.copyOf(req.getHeaders(HTTPValues.Headers.ContentEncoding)));
+      contentEncodings.set(List.copyOf(req.getContentEncodings()));
+      received.set(new String(req.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+      res.setStatus(200);
+    };
+
+    // Deflate first, then gzip
+    byte[] encoded = gzip(deflate(body.getBytes(StandardCharsets.UTF_8)));
+
+    try (var client = makeClient(scheme, null); var ignore = makeServer(scheme, handler).start()) {
+      var response = client.send(
+          HttpRequest.newBuilder()
+                     .uri(makeURI(scheme, ""))
+                     .header(HTTPValues.Headers.ContentEncoding, "deflate")
+                     .header(HTTPValues.Headers.ContentEncoding, "gzip")
+                     .POST(HttpRequest.BodyPublishers.ofByteArray(encoded))
+                     .build(),
+          HttpResponse.BodyHandlers.ofString()
+      );
+
+      assertEquals(response.statusCode(), 200);
+      assertEquals(headerLines.get(), List.of("deflate", "gzip"));
+      assertEquals(contentEncodings.get(), List.of("deflate", "gzip"));
+      assertEquals(received.get(), body);
+    }
+  }
+
   @Test(dataProvider = "compressedChunkedSchemes")
   public void compress(String scheme, String contentEncoding, String acceptEncoding) throws Exception {
     HTTPHandler handler = (req, res) -> {

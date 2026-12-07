@@ -24,9 +24,13 @@ public class HTTP2CompressionTest extends BaseTest {
 
   @SuppressWarnings("resource")
   private HTTPServer startServer(HTTPHandler handler) {
+    return startServer(handler, true);
+  }
+
+  private HTTPServer startServer(HTTPHandler handler, boolean compressByDefault) {
     var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
-    return makeServer("https", handler, listener).start();
+    return makeServer("https", handler, listener).withCompressByDefault(compressByDefault).start();
   }
 
   @Test
@@ -113,6 +117,59 @@ public class HTTP2CompressionTest extends BaseTest {
       assertEquals(resp.headers().firstValue("vary").orElse(""), HTTPValues.Headers.AcceptEncoding);
       assertFalse(resp.headers().firstValue("content-length").isPresent(), "Content-Length must be removed when compressing");
       assertEquals(new String(ungzip(resp.body()), StandardCharsets.UTF_8), expected.toString());
+    }
+  }
+
+  @Test
+  public void identityNotAcceptable_compresses_h2_response() throws Exception {
+    // Use case: over HTTP/2, a client that rules out a body with no content coding gets a compressed response even though
+    // compression is off by default.
+    String body = "forced ".repeat(500);
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(200);
+      res.getOutputStream().write(body.getBytes(StandardCharsets.UTF_8));
+    };
+
+    try (var server = startServer(handler, false); var client = h2Client()) {
+      int port = server.getActualPort();
+      var resp = client.send(
+          HttpRequest.newBuilder(URI.create("https://local.lattejava.org:" + port + "/"))
+                     .header(HTTPValues.Headers.AcceptEncoding, "gzip, identity;q=0")
+                     .build(),
+          HttpResponse.BodyHandlers.ofByteArray());
+
+      assertEquals(resp.statusCode(), 200);
+      assertEquals(resp.version(), HttpClient.Version.HTTP_2);
+      assertEquals(resp.headers().firstValue("content-encoding").orElse(""), HTTPValues.ContentEncodings.Gzip);
+      assertEquals(resp.headers().firstValue("vary").orElse(""), HTTPValues.Headers.AcceptEncoding);
+      assertFalse(resp.headers().firstValue("content-length").isPresent(), "Content-Length must be removed when compressing");
+      assertEquals(new String(ungzip(resp.body()), StandardCharsets.UTF_8), body);
+    }
+  }
+
+  @Test
+  public void identityNotAcceptable_setCompressFalse_h2_response_uncompressed() throws Exception {
+    // Use case: over HTTP/2, the handler turning compression off wins over a client that rules out a body with no content
+    // coding, and the body is sent as written.
+    String body = "uncompressed ".repeat(500);
+    HTTPHandler handler = (_, res) -> {
+      res.setCompress(false);
+      res.setStatus(200);
+      res.getOutputStream().write(body.getBytes(StandardCharsets.UTF_8));
+    };
+
+    try (var server = startServer(handler); var client = h2Client()) {
+      int port = server.getActualPort();
+      var resp = client.send(
+          HttpRequest.newBuilder(URI.create("https://local.lattejava.org:" + port + "/"))
+                     .header(HTTPValues.Headers.AcceptEncoding, "gzip, identity;q=0")
+                     .build(),
+          HttpResponse.BodyHandlers.ofString());
+
+      assertEquals(resp.statusCode(), 200);
+      assertEquals(resp.version(), HttpClient.Version.HTTP_2);
+      assertFalse(resp.headers().firstValue("content-encoding").isPresent(), "the handler turned compression off");
+      assertEquals(resp.body(), body);
     }
   }
 

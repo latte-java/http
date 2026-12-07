@@ -29,21 +29,22 @@ import org.lattejava.http.server.internal.*;
  * @author Brian Pontarelli
  */
 public class HTTPOutputStream extends OutputStream {
-  private final List<String> acceptEncodings;
   private final Instrumenter instrumenter;
   private final HTTPOutputProtocol protocol;
+  private final HTTPRequest request;
   private final HTTPResponse response;
   private boolean bodySuppressed;
   private boolean closed;
   private boolean committed;
   private boolean compress;
+  private boolean compressDisabledByHandler;
   private OutputStream delegate;
   private boolean suppressBody;
 
   public HTTPOutputStream(HTTPServerConfiguration configuration, HTTPRequest request, HTTPResponse response, HTTPOutputProtocol protocol) {
-    this.acceptEncodings = request.getAcceptEncodings();
     this.compress = configuration.isCompressByDefault();
     this.instrumenter = configuration.getInstrumenter();
+    this.request = request;
     this.response = response;
     this.protocol = protocol;
   }
@@ -122,6 +123,11 @@ public class HTTPOutputStream extends OutputStream {
    * Enables or disables compression of the response body. This may be called repeatedly, but only before the first byte
    * is written: once bytes have been written the body pipeline is fixed and this throws, because the gzip/deflate
    * streams write header bytes during construction and cannot be installed retroactively.
+   * <p>
+   * Passing {@code false} always wins over the request headers. When the request rules out a body with no content
+   * coding, see {@link HTTPRequest#isIdentityEncodingAcceptable()}, the server compresses the body even if compression is
+   * off by default, but not after the handler has called this with {@code false}. The handler knows best, for example
+   * when it streams events that must be flushed as they are written, or writes a body that is already compressed.
    *
    * @param compress {@code true} to write the body compressed when the client accepts a supported encoding.
    * @throws IllegalStateException if called after the response has been committed.
@@ -132,6 +138,7 @@ public class HTTPOutputStream extends OutputStream {
     }
 
     this.compress = compress;
+    this.compressDisabledByHandler = !compress;
   }
 
   /**
@@ -150,6 +157,7 @@ public class HTTPOutputStream extends OutputStream {
     closed = false;
     committed = false;
     compress = false;
+    compressDisabledByHandler = false;
     delegate = null;
     protocol.reset();
     // suppressBody is intentionally preserved across reset() so HEAD error responses keep suppressing the body.
@@ -174,13 +182,15 @@ public class HTTPOutputStream extends OutputStream {
   /**
    * Indicates whether the body will actually be compressed when written. Unlike {@link #isCompress()}, which reports
    * only the configured intent, this also accounts for whether the client's accepted encodings include an encoding the
-   * server supports (gzip or deflate).
+   * server supports (gzip or deflate), and for a client that won't accept the body without a content coding.
    *
-   * @return {@code true} if compression has been requested and a supported content encoding was offered by the client.
+   * @return {@code true} if a supported content encoding was offered by the client, and either compression has been
+   *     requested or the client won't accept the body without one and the handler hasn't turned compression off or
+   *     given the body a coding of its own.
    */
   public boolean willCompress() {
-    if (compress) {
-      for (String encoding : acceptEncodings) {
+    if (compress || compressionForced()) {
+      for (String encoding : request.getAcceptEncodings()) {
         if (encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Gzip) || encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Deflate)) {
           return true;
         }
@@ -248,8 +258,8 @@ public class HTTPOutputStream extends OutputStream {
 
     boolean gzip = false;
     boolean deflate = false;
-    if (framingBody && compress) {
-      for (String encoding : acceptEncodings) {
+    if (framingBody && (compress || compressionForced())) {
+      for (String encoding : request.getAcceptEncodings()) {
         if (encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Gzip)) {
           response.setHeader(HTTPValues.Headers.ContentEncoding, HTTPValues.ContentEncodings.Gzip);
           response.setHeader(HTTPValues.Headers.Vary, HTTPValues.Headers.AcceptEncoding);
@@ -284,5 +294,17 @@ public class HTTPOutputStream extends OutputStream {
     } else {
       delegate = sink;
     }
+  }
+
+  /**
+   * A client that won't accept the body without a content coding gets one even when compression is off by default. The
+   * handler has the last word: once it calls {@code setCompress(false)} the body is not compressed. A response that
+   * already has a Content-Encoding header is also left alone, because the handler wrote the body encoded and compressing
+   * it again would replace that header and leave the client unable to decode the body.
+   */
+  private boolean compressionForced() {
+    return !compressDisabledByHandler
+        && !request.isIdentityEncodingAcceptable()
+        && !response.containsHeader(HTTPValues.Headers.ContentEncoding);
   }
 }

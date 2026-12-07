@@ -37,6 +37,435 @@ public class HTTPRequestTest {
   }
 
   @Test
+  public void acceptEncoding_invalidQValue() {
+    // Use case: an Accept-Encoding weight that is not a valid qvalue is ignored, so it neither rules a coding out nor moves
+    // it ahead of the others.
+    HTTPRequest request = new HTTPRequest();
+
+    // Not a number, which must not rule out a response with no content coding
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip, identity;q=NaN");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "identity"));
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    // Negative
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "deflate, gzip;q=-1");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate", "gzip"));
+
+    // Above one
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "deflate, br;q=5, gzip;q=Infinity");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate", "br", "gzip"));
+  }
+
+  @Test
+  public void acceptEncoding_multipleHeaderLines() {
+    // Use case: Accept-Encoding sent on more than one header line is one list, ordered by weight across all the lines.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip;q=0.5, br;q=0.2");
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "deflate");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate", "gzip", "br"));
+  }
+
+  @Test
+  public void acceptEncoding_multipleHeaderLines_equalWeights() {
+    // Use case: encodings with the same weight stay in the order sent, counting the header lines in the order they arrived.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip;q=0.5, br");
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "deflate;Q=0.5, zstd");
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "identity;q=0.5");
+    assertEquals(request.getAcceptEncodings(), List.of("br", "zstd", "gzip", "deflate", "identity"));
+  }
+
+  @Test
+  public void acceptEncoding_notAcceptable() {
+    // Use case: a coding with a weight of zero is not acceptable to the client and is left out.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip;q=0, deflate, br;q=0.000");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate"));
+
+    // An empty value means the client wants no content coding
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "");
+    assertEquals(request.getAcceptEncodings(), List.of());
+  }
+
+  @Test
+  public void acceptEncoding_removeHeader() {
+    // Use case: removing Accept-Encoding values leaves the encodings from the values that remain.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip");
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "deflate");
+    request.removeHeader(HTTPValues.Headers.AcceptEncoding, "gzip");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate"));
+
+    request.removeHeader(HTTPValues.Headers.AcceptEncoding);
+    assertEquals(request.getAcceptEncodings(), List.of());
+  }
+
+  @Test
+  public void acceptEncoding_setHeaderReplaces() {
+    // Use case: setting Accept-Encoding replaces the encodings from the header's earlier values.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip");
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "deflate");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate"));
+
+    request.setHeaders(HTTPValues.Headers.AcceptEncoding, "br;q=0.5", "gzip");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "br"));
+
+    request.setHeaders(HTTPValues.Headers.AcceptEncoding, List.of("deflate", "gzip;q=0.5"));
+    assertEquals(request.getAcceptEncodings(), List.of("deflate", "gzip"));
+
+    request.setHeaders(HTTPValues.Headers.AcceptEncoding, List.of());
+    assertEquals(request.getAcceptEncodings(), List.of());
+
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip");
+    request.setHeaders(Map.of(HTTPValues.Headers.ContentType, List.of("text/plain")));
+    assertEquals(request.getAcceptEncodings(), List.of());
+  }
+
+  @Test
+  public void acceptEncoding_wildcard() {
+    // Use case: the wildcard stands for the encodings the server supports that the header doesn't name.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "*");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "deflate", "*"));
+
+    // An encoding named with a lower weight keeps its own place
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "deflate;q=0.5, *");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "*", "deflate"));
+
+    // An encoding named as not acceptable is not matched by the wildcard
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "*, GZIP;q=0");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate", "*"));
+
+    // The same across header lines
+    request.setHeaders(HTTPValues.Headers.AcceptEncoding, "deflate;q=0", "*;q=0.5");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "*"));
+
+    // A wildcard that is not acceptable adds nothing
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "br, *;q=0");
+    assertEquals(request.getAcceptEncodings(), List.of("br"));
+  }
+
+  @Test
+  public void acceptEncoding_xGzip() {
+    // Use case: the x-gzip alias in Accept-Encoding means gzip, so accepting it offers gzip and refusing it keeps the
+    // wildcard from standing for gzip.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "X-Gzip, deflate;q=0.5");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "deflate"));
+
+    // Refused under its alias, on the same line as the wildcard and on another line
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "*, x-gzip;q=0");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate", "*"));
+
+    request.setHeaders(HTTPValues.Headers.AcceptEncoding, "x-gzip;q=0", "*");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate", "*"));
+
+    // Accepted under its alias, so the wildcard doesn't add gzip a second time
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "*, x-gzip;q=0.5");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate", "*", "gzip"));
+  }
+
+  @Test
+  public void acceptEncoding_conflictingDuplicates() {
+    // Use case: a coding the header both accepts and refuses is acceptable, and the same rule applies to gzip, identity
+    // and the wildcard, in either order and across header lines.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip, gzip;q=0");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip"));
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    // Identity
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "identity, identity;q=0");
+    assertEquals(request.getAcceptEncodings(), List.of("identity"));
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    request.setHeaders(HTTPValues.Headers.AcceptEncoding, "gzip, identity;q=0", "identity;q=0.5");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "identity"));
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    // The wildcard
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "br, *;q=0, *");
+    assertEquals(request.getAcceptEncodings(), List.of("br", "gzip", "deflate", "*"));
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    // A coding the wildcard would otherwise stand for
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "*, gzip;q=0, gzip;q=0.5");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate", "*", "gzip"));
+
+    // An alias and the coding it stands for
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "x-gzip;q=0, gzip");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip"));
+  }
+
+  @Test
+  public void acceptEncoding_identityNotAcceptable() {
+    // Use case: the client can rule out a response with no content coding, by name or with the wildcard.
+    HTTPRequest request = new HTTPRequest();
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip, deflate;q=0");
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "gzip, Identity;q=0");
+    assertFalse(request.isIdentityEncodingAcceptable());
+    assertEquals(request.getAcceptEncodings(), List.of("gzip"));
+
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "gzip, *;q=0");
+    assertFalse(request.isIdentityEncodingAcceptable());
+
+    // Naming identity as acceptable wins over the wildcard
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "gzip, identity;q=0.5, *;q=0");
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    // Across header lines
+    request.setHeaders(HTTPValues.Headers.AcceptEncoding, "gzip", "identity;q=0");
+    assertFalse(request.isIdentityEncodingAcceptable());
+
+    request.removeHeader(HTTPValues.Headers.AcceptEncoding);
+    assertTrue(request.isIdentityEncodingAcceptable());
+  }
+
+  @Test
+  public void acceptEncoding_identityNotAcceptable_directChanges() {
+    // Use case: replacing the accept-encodings directly, or adding identity to them, makes a response with no content
+    // coding acceptable again after the header ruled it out.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip, identity;q=0");
+    assertFalse(request.isIdentityEncodingAcceptable());
+
+    // Adding some other encoding changes nothing
+    request.addAcceptEncoding("deflate");
+    request.addAcceptEncodings(List.of("br"));
+    assertFalse(request.isIdentityEncodingAcceptable());
+
+    // Replacing the list drops everything the header said
+    request.setAcceptEncodings(List.of("gzip"));
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    // Adding identity by name, one at a time or in a list
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "gzip, identity;q=0");
+    request.addAcceptEncoding("Identity");
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "gzip, *;q=0");
+    request.addAcceptEncodings(List.of("br", "identity"));
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    // The header rules it out again the next time it changes
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "deflate");
+    assertFalse(request.isIdentityEncodingAcceptable());
+  }
+
+  @Test
+  public void acceptLanguage_excludedWithWildcard() {
+    // Use case: the client accepts any language except the ones it gave a weight of zero.
+    //     Result: no locales, so the preferred locale is the server's default.
+    //
+    // The excluded languages are not kept, so when the server's default is one of them it is still returned. The request
+    // can't pick a replacement because it doesn't know which locales the application has. If this matters, the fix is to
+    // expose the excluded languages so the application can choose, and this test is the one to change.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "*, fr;q=0, de;q=0");
+    assertEquals(request.getLocales(), List.of());
+    assertEquals(request.getLocale(), Locale.getDefault());
+  }
+
+  @Test
+  public void acceptLanguage_invalidHeaderLine() {
+    // Use case: an Accept-Language header line that can't be parsed doesn't discard the locales from the other lines.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "en");
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "fr_bad;q=0.7");
+    assertEquals(request.getLocales(), List.of(Locale.forLanguageTag("en")));
+  }
+
+  @Test
+  public void acceptLanguage_multipleHeaderLines() {
+    // Use case: Accept-Language sent on more than one header line is one list, ordered by weight across all the lines.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "en;q=0.5, de;q=0.2");
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "fr;q=0.9");
+    assertEquals(request.getLocales(), List.of(Locale.forLanguageTag("fr"), Locale.forLanguageTag("en"), Locale.forLanguageTag("de")));
+    assertEquals(request.getLocale(), Locale.forLanguageTag("fr"));
+  }
+
+  @Test
+  public void acceptLanguage_multipleHeaderLines_equalWeights() {
+    // Use case: languages with the same weight stay in the order sent, counting the header lines in the order they arrived.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "en;q=0.5, fr");
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "de;Q=0.5, es");
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "it;q=0.5");
+    assertEquals(request.getLocales(), List.of(Locale.forLanguageTag("fr"), Locale.forLanguageTag("es"), Locale.forLanguageTag("en"),
+        Locale.forLanguageTag("de"), Locale.forLanguageTag("it")));
+  }
+
+  @Test
+  public void acceptLanguage_notAcceptable() {
+    // Use case: a language with a weight of zero is not acceptable to the client, and the wildcard range names no locale.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "fr;q=0, en, *;q=0.5");
+    assertEquals(request.getLocales(), List.of(Locale.forLanguageTag("en")));
+
+    request.setHeader(HTTPValues.Headers.AcceptLanguage, "*");
+    assertEquals(request.getLocales(), List.of());
+    assertEquals(request.getLocale(), Locale.getDefault());
+  }
+
+  @Test
+  public void acceptLanguage_removeHeader() {
+    // Use case: removing Accept-Language values leaves the locales from the values that remain.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "en");
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "fr");
+    request.removeHeader(HTTPValues.Headers.AcceptLanguage, "en");
+    assertEquals(request.getLocales(), List.of(Locale.forLanguageTag("fr")));
+
+    request.removeHeader(HTTPValues.Headers.AcceptLanguage);
+    assertEquals(request.getLocales(), List.of());
+  }
+
+  @Test
+  public void acceptLanguage_setHeaderReplaces() {
+    // Use case: setting Accept-Language replaces the locales from the header's earlier values.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "en");
+    request.setHeader(HTTPValues.Headers.AcceptLanguage, "fr");
+    assertEquals(request.getLocales(), List.of(Locale.forLanguageTag("fr")));
+
+    request.setHeaders(HTTPValues.Headers.AcceptLanguage, "de;q=0.5", "en");
+    assertEquals(request.getLocales(), List.of(Locale.forLanguageTag("en"), Locale.forLanguageTag("de")));
+
+    request.setHeaders(HTTPValues.Headers.AcceptLanguage, List.of("fr", "en;q=0.5"));
+    assertEquals(request.getLocales(), List.of(Locale.forLanguageTag("fr"), Locale.forLanguageTag("en")));
+
+    request.setHeaders(HTTPValues.Headers.AcceptLanguage, List.of());
+    assertEquals(request.getLocales(), List.of());
+
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "en");
+    request.setHeaders(Map.of(HTTPValues.Headers.ContentType, List.of("text/plain")));
+    assertEquals(request.getLocales(), List.of());
+  }
+
+  @Test
+  public void contentEncoding_multipleHeaderLines() {
+    // Use case: Content-Encoding sent on more than one header line is one list, in the order the codings were applied.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.ContentEncoding, "deflate");
+    request.addHeader(HTTPValues.Headers.ContentEncoding, "x-gzip, , deflate");
+    assertEquals(request.getContentEncodings(), List.of("deflate", "gzip", "deflate"));
+  }
+
+  @Test
+  public void contentEncoding_removeHeader() {
+    // Use case: removing Content-Encoding values leaves the codings from the values that remain.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.ContentEncoding, "deflate");
+    request.addHeader(HTTPValues.Headers.ContentEncoding, "gzip");
+    request.removeHeader(HTTPValues.Headers.ContentEncoding, "deflate");
+    assertEquals(request.getContentEncodings(), List.of("gzip"));
+
+    request.removeHeader(HTTPValues.Headers.ContentEncoding);
+    assertEquals(request.getContentEncodings(), List.of());
+  }
+
+  @Test
+  public void contentEncoding_setHeaderReplaces() {
+    // Use case: setting Content-Encoding replaces the codings from the header's earlier values.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.ContentEncoding, "deflate");
+    request.setHeader(HTTPValues.Headers.ContentEncoding, "gzip");
+    assertEquals(request.getContentEncodings(), List.of("gzip"));
+
+    request.setHeaders(HTTPValues.Headers.ContentEncoding, "deflate", "gzip");
+    assertEquals(request.getContentEncodings(), List.of("deflate", "gzip"));
+
+    request.setHeaders(HTTPValues.Headers.ContentEncoding, List.of("gzip", "deflate"));
+    assertEquals(request.getContentEncodings(), List.of("gzip", "deflate"));
+
+    request.setHeaders(HTTPValues.Headers.ContentEncoding, List.of());
+    assertEquals(request.getContentEncodings(), List.of());
+
+    request.addHeader(HTTPValues.Headers.ContentEncoding, "gzip");
+    request.setHeaders(Map.of(HTTPValues.Headers.ContentType, List.of("text/plain")));
+    assertEquals(request.getContentEncodings(), List.of());
+  }
+
+  @Test
+  public void decodedHeaders_directChangesLastUntilTheHeaderChanges() {
+    // Use case: locales and encodings added or set directly are kept alongside the ones from the header, and are discarded
+    // the next time that header is added, set or removed.
+    HTTPRequest request = new HTTPRequest();
+
+    // Direct additions follow the values decoded from the header
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip");
+    request.addAcceptEncoding("br");
+    request.addAcceptEncodings(List.of("zstd"));
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "en");
+    request.addLocales(Locale.forLanguageTag("fr"));
+    request.addLocales(List.of(Locale.forLanguageTag("de")));
+    request.addHeader(HTTPValues.Headers.ContentEncoding, "gzip");
+    request.addContentEncoding("deflate");
+    request.addContentEncodings(List.of("br"));
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "br", "zstd"));
+    assertEquals(request.getLocales(), List.of(Locale.forLanguageTag("en"), Locale.forLanguageTag("fr"), Locale.forLanguageTag("de")));
+    assertEquals(request.getLocale(), Locale.forLanguageTag("en"));
+    assertEquals(request.getContentEncodings(), List.of("gzip", "deflate", "br"));
+
+    // An unrelated header leaves them alone
+    request.addHeader(HTTPValues.Headers.ContentType, "text/plain");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "br", "zstd"));
+    assertEquals(request.getLocales(), List.of(Locale.forLanguageTag("en"), Locale.forLanguageTag("fr"), Locale.forLanguageTag("de")));
+    assertEquals(request.getContentEncodings(), List.of("gzip", "deflate", "br"));
+
+    // Setting the lists directly replaces what the header decoded to, without the header having been read first
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "deflate");
+    request.setAcceptEncodings(List.of("br"));
+    request.addHeader(HTTPValues.Headers.ContentEncoding, "deflate");
+    request.setContentEncodings(List.of("br"));
+    assertEquals(request.getAcceptEncodings(), List.of("br"));
+    assertEquals(request.getContentEncodings(), List.of("br"));
+
+    // Adding to each header discards the direct changes
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "identity");
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "es");
+    request.addHeader(HTTPValues.Headers.ContentEncoding, "gzip");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "deflate", "identity"));
+    assertEquals(request.getLocales(), List.of(Locale.forLanguageTag("en"), Locale.forLanguageTag("es")));
+    assertEquals(request.getContentEncodings(), List.of("gzip", "deflate", "gzip"));
+
+    // Removing each header discards them too
+    request.addAcceptEncoding("br");
+    request.addLocales(Locale.forLanguageTag("fr"));
+    request.addContentEncoding("br");
+    request.removeHeader(HTTPValues.Headers.AcceptEncoding);
+    request.removeHeader(HTTPValues.Headers.AcceptLanguage);
+    request.removeHeader(HTTPValues.Headers.ContentEncoding);
+    assertEquals(request.getAcceptEncodings(), List.of());
+    assertEquals(request.getLocales(), List.of());
+    assertEquals(request.getContentEncodings(), List.of());
+  }
+
+  @Test(timeOut = 10_000)
+  public void decodedHeaders_manyHeaderLinesDecodeInLinearTime() {
+    // Use case: a request with thousands of Accept-Encoding, Accept-Language and Content-Encoding header lines is decoded in
+    // time proportional to the number of lines. Decoding every line again for each line added takes minutes and times out.
+    int lines = 20_000;
+    HTTPRequest request = new HTTPRequest();
+    for (int i = 0; i < lines; i++) {
+      request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip");
+      request.addHeader(HTTPValues.Headers.AcceptLanguage, "en;q=0.5");
+      request.addHeader(HTTPValues.Headers.ContentEncoding, "gzip");
+    }
+
+    assertEquals(request.getAcceptEncodings().size(), lines);
+    assertEquals(request.getLocales().size(), lines);
+    assertEquals(request.getLocale(), Locale.forLanguageTag("en"));
+    assertEquals(request.getContentEncodings().size(), lines);
+  }
+
+  @Test
   public void cookies_addCookiesReplaces() {
     HTTPRequest request = new HTTPRequest();
     request.addHeader(HTTPValues.Headers.Cookie, "session=first; session=second");

@@ -129,10 +129,7 @@ public final class HTTP1Validator {
     var contentEncodings = request.getContentEncodings();
     for (var encoding : contentEncodings) {
       if (!encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Gzip) && !encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Deflate)) {
-        // Note that while we do not expect multiple Content-Encoding headers, the last one will be used. For good measure,
-        // use the last one in the debug message as well.
-        var contentEncodingHeader = request.getHeaders(HTTPValues.Headers.ContentEncoding).getLast();
-        logger.log(Level.DEBUG, "Invalid request. The Content-Type header contains an un-supported value. [{0}]", contentEncodingHeader);
+        logger.log(Level.DEBUG, "Invalid request. The Content-Encoding header contains an un-supported value. [{0}]", encoding);
         return HTTPValues.Status.UnsupportedMediaType;
       }
     }

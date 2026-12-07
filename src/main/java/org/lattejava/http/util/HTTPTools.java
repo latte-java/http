@@ -162,21 +162,47 @@ public final class HTTPTools {
 
   /**
    * Parse an Accept-Encoding header value into the list of encodings ordered by RFC 9110 priority — q-value descending,
-   * original-position ascending for ties. Walks the input with indexOf() instead of {@link String#split(String)} +
-   * {@link java.util.TreeSet} + a stream pipeline. The previous implementation showed up at ~17% of CPU and was the top
-   * single-source allocator in JFR profiling. Browsers send 1–4 entries with no q-values in the common case; for that
-   * path the insertion sort is O(N) over already-sorted weights.
+   * original-position ascending for ties. A coding with a q-value of zero is not acceptable and is left out. Walks the
+   * input with indexOf() instead of {@link String#split(String)} + {@link java.util.TreeSet} + a stream pipeline. The
+   * previous implementation showed up at ~17% of CPU and was the top single-source allocator in JFR profiling. Browsers
+   * send 1–4 entries with no q-values in the common case; for that path the insertion sort is O(N) over already-sorted
+   * weights.
+   * <p>
+   * A {@code q} parameter counts only when it is a qvalue as RFC 9110 section 12.4.2 defines it: {@code 0} or {@code 1},
+   * optionally followed by a decimal point and up to three digits, which must all be zero after {@code 1}. Anything else
+   * (a sign, a value above one, more digits, an exponent, {@code NaN}) is ignored, and the coding gets the default weight
+   * of one as if it had no {@code q} parameter.
+   * <p>
+   * {@code x-gzip} is returned as {@code gzip} (RFC 9110 section 8.4.1.3).
    *
    * @param value the raw header value, e.g. {@code "gzip, deflate, br;q=0.5"}
    * @return the encodings in priority order, never null
    */
   public static List<String> parseAcceptEncoding(String value) {
+    return parseAcceptEncoding(value, null);
+  }
+
+  /**
+   * Parse an Accept-Encoding header value the same way as {@link #parseAcceptEncoding(String)}, and also collect the
+   * codings the client marked as not acceptable with a q-value of zero, with {@code x-gzip} given as {@code gzip} there
+   * too. A caller needs these to work out what {@code *} stands for and whether a response with no content coding is
+   * acceptable.
+   * <p>
+   * A coding named more than once, such as {@code gzip, gzip;q=0}, is acceptable if any of its entries has a q-value above
+   * zero, and it is then not collected as not acceptable. Names are compared without regard to case.
+   *
+   * @param value         the raw header value, e.g. {@code "*, gzip;q=0"}
+   * @param notAcceptable receives the codings with a q-value of zero in the order sent, may be {@code null}
+   * @return the acceptable encodings in priority order, never null
+   */
+  public static List<String> parseAcceptEncoding(String value, List<String> notAcceptable) {
     int cap = 4;
     String[] encodings = new String[cap];
     double[] weights = new double[cap];
     int count = 0;
     int len = value.length();
     int from = 0;
+    int firstNotAcceptable = notAcceptable != null ? notAcceptable.size() : 0;
 
     while (from < len) {
       int comma = value.indexOf(',', from);
@@ -218,11 +244,7 @@ public final class HTTPTools {
               if (qEnd < 0 || qEnd > end) {
                 qEnd = end;
               }
-              try {
-                weight = Double.parseDouble(value.substring(qStart, qEnd).trim());
-              } catch (NumberFormatException ignored) {
-                // Malformed q-value — leave weight at default 1.0.
-              }
+              weight = parseQValue(value, qStart, qEnd);
               break;
             }
             int next = value.indexOf(';', p);
@@ -233,14 +255,25 @@ public final class HTTPTools {
           }
         }
 
-        if (count == cap) {
-          cap *= 2;
-          encodings = Arrays.copyOf(encodings, cap);
-          weights = Arrays.copyOf(weights, cap);
+        // Recipients should treat x-gzip as gzip (RFC 9110 section 8.4.1.3), whether the client accepts it or refuses it.
+        String encoding = value.substring(start, encEnd);
+        if (encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.XGzip)) {
+          encoding = HTTPValues.ContentEncodings.Gzip;
         }
-        encodings[count] = value.substring(start, encEnd);
-        weights[count] = weight;
-        count++;
+
+        // A weight of zero means the coding is not acceptable (RFC 9110 section 12.4.2), so it is left out.
+        if (weight > 0) {
+          if (count == cap) {
+            cap *= 2;
+            encodings = Arrays.copyOf(encodings, cap);
+            weights = Arrays.copyOf(weights, cap);
+          }
+          encodings[count] = encoding;
+          weights[count] = weight;
+          count++;
+        } else if (notAcceptable != null) {
+          notAcceptable.add(encoding);
+        }
       }
 
       if (comma < 0) {
@@ -250,7 +283,20 @@ public final class HTTPTools {
     }
 
     if (count == 0) {
-      return List.of();
+      return new ArrayList<>(0);
+    }
+
+    // A coding named more than once is acceptable if any of its entries has a weight above zero. RFC 9110 doesn't say what
+    // conflicting entries mean, so this takes the reading that never withholds something the client said it accepts, and
+    // that doesn't depend on the order of the entries. A set keeps this linear when a client sends thousands of entries.
+    if (notAcceptable != null && notAcceptable.size() > firstNotAcceptable) {
+      Set<String> accepted = HashSet.newHashSet(count);
+      for (int i = 0; i < count; i++) {
+        accepted.add(encodings[i].toLowerCase(Locale.ROOT));
+      }
+
+      notAcceptable.subList(firstNotAcceptable, notAcceptable.size())
+                   .removeIf(refused -> accepted.contains(refused.toLowerCase(Locale.ROOT)));
     }
 
     // Insertion sort: weight DESC, original index ASC. Stable on equal weights because we only swap on strict less-than. O(N) on the common
@@ -763,6 +809,52 @@ public final class HTTPTools {
     if (!parameters.containsKey(name) || encoded) {
       parameters.put(name, value);
     }
+  }
+
+  /**
+   * Parses a qvalue (RFC 9110 section 12.4.2), ignoring whitespace around it.
+   *
+   * <pre>
+   *   qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
+   * </pre>
+   *
+   * @param value the string that holds the qvalue
+   * @param start the index of its first character
+   * @param end   the index after its last character
+   * @return the weight, or the default weight of one if the characters are not a qvalue
+   */
+  private static double parseQValue(String value, int start, int end) {
+    while (start < end && (value.charAt(start) == ' ' || value.charAt(start) == '\t')) {
+      start++;
+    }
+    while (end > start && (value.charAt(end - 1) == ' ' || value.charAt(end - 1) == '\t')) {
+      end--;
+    }
+
+    // At most a digit, a decimal point and three more digits
+    int length = end - start;
+    if (length < 1 || length > 5) {
+      return 1.0;
+    }
+
+    char first = value.charAt(start);
+    if ((first != '0' && first != '1') || (length > 1 && value.charAt(start + 1) != '.')) {
+      return 1.0;
+    }
+
+    int thousandths = 0;
+    int place = 100;
+    for (int i = start + 2; i < end; i++) {
+      char c = value.charAt(i);
+      if (c < '0' || c > '9' || (first == '1' && c != '0')) {
+        return 1.0;
+      }
+
+      thousandths += (c - '0') * place;
+      place /= 10;
+    }
+
+    return first == '1' ? 1.0 : thousandths / 1000.0;
   }
 
   /**
