@@ -67,20 +67,6 @@ public class ThroughputTest {
   }
 
   @Test
-  public void readThroughput_timeBetweenReadsCounts() throws Exception {
-    // Use case: When the time between reads counts, the rate is the bytes read over all the time from the first read
-    // to the last.
-    var t = new Throughput(0, 0);
-    t.timeBetweenReadsCounts();
-    read(t, 500, 0);
-    Thread.sleep(200);
-    read(t, 500, 0);
-
-    long rate = t.readThroughput(System.currentTimeMillis());
-    assertTrue(rate > 1_000 && rate <= 5_000, "Expected a rate over the whole elapsed time, got [" + rate + "]");
-  }
-
-  @Test
   public void readThroughput_withinDelayIsUnmeasured() {
     // Use case: Within the read delay, read throughput is reported as unmeasured whether or not anything was written.
     var t = new Throughput(60_000, 0);
@@ -155,13 +141,11 @@ public class ThroughputTest {
 
   @Test
   public void throughputInputStream_recordsEachKindOfRead() throws Exception {
-    // Use case: Single-byte reads, array reads and skips through ThroughputInputStream are all counted, whatever the
-    // byte values, and the end of the stream is not.
+    // Use case: Single-byte reads, array reads and skips through ThroughputInputStream are all counted along with the
+    // time each one waited, whatever the byte values, and the end of the stream is not.
     var t = new Throughput(0, 0);
-    t.timeBetweenReadsCounts();
-    try (var in = new ThroughputInputStream(new ByteArrayInputStream(new byte[6]), t)) {
+    try (var in = new ThroughputInputStream(new SlowInputStream(new byte[6]), t)) {
       assertEquals(in.read(), 0);
-      Thread.sleep(100);
       assertEquals(in.read(new byte[2]), 2);
       assertEquals(in.read(new byte[2], 0, 1), 1);
       assertEquals(in.skip(2), 2);
@@ -169,9 +153,9 @@ public class ThroughputTest {
       assertFalse(t.readInProgress());
     }
 
-    // Six bytes over the elapsed time is a low, measurable rate.
+    // Six bytes over the three waits after the first read is a low, measurable rate.
     long rate = t.readThroughput(System.currentTimeMillis());
-    assertTrue(rate > 5 && rate <= 60, "Expected a rate for all the bytes read, got [" + rate + "]");
+    assertTrue(rate > 5 && rate <= 100, "Expected a rate for all the bytes read, got [" + rate + "]");
   }
 
   @Test
@@ -221,5 +205,40 @@ public class ThroughputTest {
    */
   private static void read(Throughput t, long numberOfBytes, long waitedMillis) {
     t.readFinished(numberOfBytes, System.nanoTime() - waitedMillis * 1_000_000);
+  }
+
+  /**
+   * An in-memory stream whose reads and skips each wait before returning, like a read blocked on a client.
+   */
+  private static class SlowInputStream extends ByteArrayInputStream {
+    private SlowInputStream(byte[] bytes) {
+      super(bytes);
+    }
+
+    @Override
+    public synchronized int read() {
+      pause();
+      return super.read();
+    }
+
+    @Override
+    public synchronized int read(byte[] b, int off, int len) {
+      pause();
+      return super.read(b, off, len);
+    }
+
+    @Override
+    public synchronized long skip(long n) {
+      pause();
+      return super.skip(n);
+    }
+
+    private void pause() {
+      try {
+        Thread.sleep(20);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }
   }
 }

@@ -289,7 +289,7 @@ public interface Configurable<T extends Configurable<T>> {
    * <p>
    * The minimum applies to the request headers and to the request body, each measured from its own first byte. The
    * rate is the bytes read divided by the time the server spent waiting on the client for them, so the time a handler
-   * spends between reads of an HTTP/1 request body does not count against the client.
+   * spends between reads of a request body does not count against the client.
    *
    * @param bytesPerSecond The bytes per second throughput.
    * @return This.

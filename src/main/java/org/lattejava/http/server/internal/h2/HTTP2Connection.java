@@ -98,10 +98,6 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   public HTTP2Connection(Socket socket, HTTPServerConfiguration configuration, HTTPContext context,
                          HTTPListenerConfiguration listener, Throughput throughput, InputStream inputStream) throws IOException {
     super(configuration, socket, throughput);
-
-    // The reader thread reads frames for every stream, so the time between its reads is not one handler's time and
-    // keeps counting toward the read throughput, as it always has.
-    throughput.timeBetweenReadsCounts();
     this.context = context;
     this.listener = listener;
     this.inputStream = inputStream;

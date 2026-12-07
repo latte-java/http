@@ -195,9 +195,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
 
         // The request body is its own read phase: the clock starts at its first byte, so the headers and any pause
         // before the body are not part of the measurement.
-        if (httpInputStream != null) {
-          throughput.resetRead();
-        }
+        throughput.resetRead();
 
         // Transition to processing
         state = State.Process;

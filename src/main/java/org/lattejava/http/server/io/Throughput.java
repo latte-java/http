@@ -34,8 +34,6 @@ public class Throughput {
 
   private long lastReadInstant;
 
-  private long lastReadNanos;
-
   private long lastWroteInstant;
 
   private long numberOfBytesRead;
@@ -45,8 +43,6 @@ public class Throughput {
   private volatile boolean readInProgress;
 
   private long readWaitNanos;
-
-  private boolean timeBetweenReadsCounts;
 
   public Throughput(long readThroughputDelay, long writeThroughputDelay) {
     this.readThroughputDelay = readThroughputDelay;
@@ -82,17 +78,15 @@ public class Throughput {
     }
 
     long now = System.currentTimeMillis();
-    long nowNanos = System.nanoTime();
     if (firstReadInstant == 0) {
       // The clock starts at the first byte of the epoch, so the wait for that byte does not count.
       firstReadInstant = now;
     } else {
-      readWaitNanos += nowNanos - (timeBetweenReadsCounts ? lastReadNanos : readStartNanos);
+      readWaitNanos += System.nanoTime() - readStartNanos;
     }
 
     numberOfBytesRead += numberOfBytes;
     lastReadInstant = now;
-    lastReadNanos = nowNanos;
   }
 
   /**
@@ -115,7 +109,7 @@ public class Throughput {
   /**
    * The read throughput of the current epoch: the bytes read divided by the time spent waiting on the client for them.
    * The time the server spends between reads, such as a handler working on what it has read so far, does not count
-   * against the client unless {@link #timeBetweenReadsCounts()} was called.
+   * against the client.
    *
    * @param now The current instant.
    * @return The bytes per second, or {@link Long#MAX_VALUE} when there is nothing to measure yet or the read delay has
@@ -147,15 +141,6 @@ public class Throughput {
     firstReadInstant = 0;
     numberOfBytesRead = 0;
     readWaitNanos = 0;
-  }
-
-  /**
-   * Counts all the time from the first read of an epoch to the last as time spent waiting on the client, including the
-   * time between reads. For a connection whose reads are not driven by a handler, such as HTTP/2, where a single thread
-   * reads frames for every stream.
-   */
-  public synchronized void timeBetweenReadsCounts() {
-    timeBetweenReadsCounts = true;
   }
 
   /**
