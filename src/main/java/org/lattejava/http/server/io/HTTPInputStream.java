@@ -66,9 +66,6 @@ public class HTTPInputStream extends InputStream {
   // The body as it arrives, beneath the content decoders. Null when the body has no Content-Encoding to decode.
   private EncodedBodyInputStream encodedBody;
 
-  // Read by the connection reaper thread to decide whether the client still owes body bytes.
-  private volatile boolean finished;
-
   private boolean initialized;
 
   private boolean trailersCopied;
@@ -118,13 +115,6 @@ public class HTTPInputStream extends InputStream {
     }
 
     drain();
-  }
-
-  /**
-   * @return {@code true} once a read has reached the end of the request body. Safe to call from another thread.
-   */
-  public boolean isFinished() {
-    return finished;
   }
 
   /**
@@ -228,10 +218,6 @@ public class HTTPInputStream extends InputStream {
     if (maximumContentLength != -1 && bytesRead > maximumContentLength) {
       String detailedMessage = "The maximum request size has been exceeded. The maximum request size is [" + maximumContentLength + "] bytes.";
       throw new ContentTooLargeException(maximumContentLength, detailedMessage);
-    }
-
-    if (read == -1) {
-      finished = true;
     }
 
     if (read == -1 && !trailersCopied && chunkedDelegate != null) {
