@@ -1384,8 +1384,9 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   /**
    * Indicates whether the client will accept a response body with no content coding. This is true unless the
    * {@code Accept-Encoding} request header rules it out, either with {@code identity;q=0} or with {@code *;q=0} and no
-   * entry for {@code identity} (RFC 9110 section 12.5.3). It is true again once the accept-encodings are replaced with
-   * {@link #setAcceptEncodings(List)} or {@code identity} is added to them, and until the header next changes.
+   * entry for {@code identity} (RFC 9110 section 12.5.3). When the header both accepts and refuses {@code identity}, or
+   * {@code *}, accepting wins, the same as for any other coding. It is true again once the accept-encodings are replaced
+   * with {@link #setAcceptEncodings(List)} or {@code identity} is added to them, and until the header next changes.
    *
    * @return {@code true} if a response with no content coding is acceptable.
    */

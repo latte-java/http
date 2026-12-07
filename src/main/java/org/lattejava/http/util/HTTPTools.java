@@ -187,6 +187,9 @@ public final class HTTPTools {
    * codings the client marked as not acceptable with a q-value of zero, with {@code x-gzip} given as {@code gzip} there
    * too. A caller needs these to work out what {@code *} stands for and whether a response with no content coding is
    * acceptable.
+   * <p>
+   * A coding named more than once, such as {@code gzip, gzip;q=0}, is acceptable if any of its entries has a q-value above
+   * zero, and it is then not collected as not acceptable. Names are compared without regard to case.
    *
    * @param value         the raw header value, e.g. {@code "*, gzip;q=0"}
    * @param notAcceptable receives the codings with a q-value of zero in the order sent, may be {@code null}
@@ -199,6 +202,7 @@ public final class HTTPTools {
     int count = 0;
     int len = value.length();
     int from = 0;
+    int firstNotAcceptable = notAcceptable != null ? notAcceptable.size() : 0;
 
     while (from < len) {
       int comma = value.indexOf(',', from);
@@ -280,6 +284,19 @@ public final class HTTPTools {
 
     if (count == 0) {
       return new ArrayList<>(0);
+    }
+
+    // A coding named more than once is acceptable if any of its entries has a weight above zero. RFC 9110 doesn't say what
+    // conflicting entries mean, so this takes the reading that never withholds something the client said it accepts, and
+    // that doesn't depend on the order of the entries. A set keeps this linear when a client sends thousands of entries.
+    if (notAcceptable != null && notAcceptable.size() > firstNotAcceptable) {
+      Set<String> accepted = HashSet.newHashSet(count);
+      for (int i = 0; i < count; i++) {
+        accepted.add(encodings[i].toLowerCase(Locale.ROOT));
+      }
+
+      notAcceptable.subList(firstNotAcceptable, notAcceptable.size())
+                   .removeIf(refused -> accepted.contains(refused.toLowerCase(Locale.ROOT)));
     }
 
     // Insertion sort: weight DESC, original index ASC. Stable on equal weights because we only swap on strict less-than. O(N) on the common

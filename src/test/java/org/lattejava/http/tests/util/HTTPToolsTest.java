@@ -70,6 +70,28 @@ public class HTTPToolsTest extends BaseTest {
   }
 
   @Test
+  public void parseAcceptEncoding_conflictingDuplicates() {
+    // Use case: a coding named more than once is acceptable when any of its entries has a weight above zero, whichever
+    // order they come in and whatever their letter case. It is then not reported as not acceptable.
+    List<String> notAcceptable = new ArrayList<>();
+    assertEquals(HTTPTools.parseAcceptEncoding("gzip, gzip;q=0, br;q=0", notAcceptable), List.of("gzip"));
+    assertEquals(notAcceptable, List.of("br"));
+
+    notAcceptable.clear();
+    assertEquals(HTTPTools.parseAcceptEncoding("identity;q=0, deflate, Identity;q=0.5", notAcceptable), List.of("deflate", "Identity"));
+    assertEquals(notAcceptable, List.of());
+
+    notAcceptable.clear();
+    assertEquals(HTTPTools.parseAcceptEncoding("*;q=0, *", notAcceptable), List.of("*"));
+    assertEquals(notAcceptable, List.of());
+
+    // Codings already in the list the caller passed are left alone
+    notAcceptable.add("gzip");
+    assertEquals(HTTPTools.parseAcceptEncoding("gzip, br;q=0", notAcceptable), List.of("gzip"));
+    assertEquals(notAcceptable, List.of("gzip", "br"));
+  }
+
+  @Test
   public void parseAcceptEncoding_invalidQValue() {
     // Use case: a q parameter that is not a qvalue as RFC 9110 section 12.4.2 defines it is ignored. The coding is
     // acceptable and keeps its place among the codings sent without a weight.

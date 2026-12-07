@@ -157,6 +157,38 @@ public class HTTPRequestTest {
   }
 
   @Test
+  public void acceptEncoding_conflictingDuplicates() {
+    // Use case: a coding the header both accepts and refuses is acceptable, and the same rule applies to gzip, identity
+    // and the wildcard, in either order and across header lines.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip, gzip;q=0");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip"));
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    // Identity
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "identity, identity;q=0");
+    assertEquals(request.getAcceptEncodings(), List.of("identity"));
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    request.setHeaders(HTTPValues.Headers.AcceptEncoding, "gzip, identity;q=0", "identity;q=0.5");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "identity"));
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    // The wildcard
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "br, *;q=0, *");
+    assertEquals(request.getAcceptEncodings(), List.of("br", "gzip", "deflate", "*"));
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    // A coding the wildcard would otherwise stand for
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "*, gzip;q=0, gzip;q=0.5");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate", "*", "gzip"));
+
+    // An alias and the coding it stands for
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "x-gzip;q=0, gzip");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip"));
+  }
+
+  @Test
   public void acceptEncoding_identityNotAcceptable() {
     // Use case: the client can rule out a response with no content coding, by name or with the wildcard.
     HTTPRequest request = new HTTPRequest();
