@@ -82,9 +82,9 @@ public class HeadTest extends BaseSocketTest {
   }
 
   @Test
-  public void head_identityNotAcceptable_compressionHeadersPresent_noBody() throws Exception {
-    // Use case: a HEAD request that rules out a body with no content coding gets the headers of the compressed response
-    // the matching GET would get, even though the handler turned compression off, and no body.
+  public void head_identityNotAcceptable_handlerDisabledCompression_noBody() throws Exception {
+    // Use case: a HEAD request that rules out a body with no content coding gets the headers of the uncompressed response
+    // the matching GET would get, because the handler turned compression off, and no body.
     HTTPHandler handler = (_, res) -> {
       res.setStatus(200);
       res.setCompress(false);
@@ -103,8 +103,6 @@ public class HeadTest extends BaseSocketTest {
             HTTP/1.1 200 \r
             connection: keep-alive\r
             content-type: text/plain\r
-            content-encoding: gzip\r
-            vary: Accept-Encoding\r
             transfer-encoding: chunked\r
             \r
             """);

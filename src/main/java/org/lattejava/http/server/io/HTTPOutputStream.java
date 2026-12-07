@@ -37,6 +37,7 @@ public class HTTPOutputStream extends OutputStream {
   private boolean closed;
   private boolean committed;
   private boolean compress;
+  private boolean compressDisabledByHandler;
   private OutputStream delegate;
   private boolean suppressBody;
 
@@ -121,10 +122,12 @@ public class HTTPOutputStream extends OutputStream {
   /**
    * Enables or disables compression of the response body. This may be called repeatedly, but only before the first byte
    * is written: once bytes have been written the body pipeline is fixed and this throws, because the gzip/deflate
-   * streams write header bytes during construction and cannot be installed retroactively. A request that rules out a
-   * body with no content coding, see {@link HTTPRequest#isIdentityEncodingAcceptable()}, is compressed even when this is
-   * {@code false}, unless the response already has a {@code Content-Encoding} header because the handler encoded the
-   * body itself.
+   * streams write header bytes during construction and cannot be installed retroactively.
+   * <p>
+   * Passing {@code false} always wins over the request headers. When the request rules out a body with no content
+   * coding, see {@link HTTPRequest#isIdentityEncodingAcceptable()}, the server compresses the body even if compression is
+   * off by default, but not after the handler has called this with {@code false}. The handler knows best, for example
+   * when it streams events that must be flushed as they are written, or writes a body that is already compressed.
    *
    * @param compress {@code true} to write the body compressed when the client accepts a supported encoding.
    * @throws IllegalStateException if called after the response has been committed.
@@ -135,6 +138,7 @@ public class HTTPOutputStream extends OutputStream {
     }
 
     this.compress = compress;
+    this.compressDisabledByHandler = !compress;
   }
 
   /**
@@ -153,6 +157,7 @@ public class HTTPOutputStream extends OutputStream {
     closed = false;
     committed = false;
     compress = false;
+    compressDisabledByHandler = false;
     delegate = null;
     protocol.reset();
     // suppressBody is intentionally preserved across reset() so HEAD error responses keep suppressing the body.
@@ -180,7 +185,8 @@ public class HTTPOutputStream extends OutputStream {
    * server supports (gzip or deflate), and for a client that won't accept the body without a content coding.
    *
    * @return {@code true} if a supported content encoding was offered by the client, and either compression has been
-   *     requested or the client won't accept the body without one and the handler hasn't given it one.
+   *     requested or the client won't accept the body without one and the handler hasn't turned compression off or
+   *     given the body a coding of its own.
    */
   public boolean willCompress() {
     if (compress || compressionForced()) {
@@ -291,11 +297,14 @@ public class HTTPOutputStream extends OutputStream {
   }
 
   /**
-   * A client that won't accept the body without a content coding gets one even when compression is off. A response that
-   * already has a Content-Encoding header is left alone: the handler wrote the body encoded, and compressing it again
-   * would replace that header and leave the client unable to decode the body.
+   * A client that won't accept the body without a content coding gets one even when compression is off by default. The
+   * handler has the last word: once it calls {@code setCompress(false)} the body is not compressed. A response that
+   * already has a Content-Encoding header is also left alone, because the handler wrote the body encoded and compressing
+   * it again would replace that header and leave the client unable to decode the body.
    */
   private boolean compressionForced() {
-    return !request.isIdentityEncodingAcceptable() && !response.containsHeader(HTTPValues.Headers.ContentEncoding);
+    return !compressDisabledByHandler
+        && !request.isIdentityEncodingAcceptable()
+        && !response.containsHeader(HTTPValues.Headers.ContentEncoding);
   }
 }

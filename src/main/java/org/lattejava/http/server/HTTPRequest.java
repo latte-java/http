@@ -25,6 +25,12 @@ import module org.lattejava.http;
  * This is mutable because the server is not trying to enforce that the request is always the same as the one it
  * received. There are many cases where requests values are mutated, removed, or replaced. Rather than using a janky
  * delegate or wrapper, this is simply mutable.
+ * <p>
+ * This class is not thread-safe. Besides the usual setters, some getters change the request too: the locales,
+ * accept-encodings and content-encodings are decoded from their headers the first time they are read after the header
+ * changes, so {@link #getLocale()}, {@link #getLocales()}, {@link #getAcceptEncodings()},
+ * {@link #getContentEncodings()} and {@link #isIdentityEncodingAcceptable()} can write to the request. Use a request
+ * from one thread at a time.
  *
  * @author Brian Pontarelli
  */
@@ -1793,11 +1799,6 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   }
 
   /**
-   * Try and infer the port if the X-Forwarded-Port header is not present.
-   *
-   * @return the server port
-   */
-  /**
    * Decodes the locales from every value of the {@code Accept-Language} header, if the header has changed since they were
    * last decoded.
    */
@@ -1836,6 +1837,11 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
     }
   }
 
+  /**
+   * Try and infer the port if the X-Forwarded-Port header is not present.
+   *
+   * @return the server port
+   */
   private int getBaseURLServerPort() {
     // Ignore port 80 for http
     int serverPort = getPort();
