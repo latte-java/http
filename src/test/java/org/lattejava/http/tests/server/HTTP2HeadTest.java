@@ -43,6 +43,69 @@ public class HTTP2HeadTest extends BaseHTTP2RawTest {
   }
 
   @Test
+  public void head_handlerFlushesBeforeWrite_headersMatchGET_noData() throws Exception {
+    // Use case: A handler that commits the response with a flush before writing answers HEAD with the same headers as
+    // a GET, and none of the body reaches the wire.
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(200);
+      res.setContentType("text/plain");
+      res.flush();
+      res.getOutputStream().write("Hello World".getBytes(StandardCharsets.UTF_8));
+    };
+
+    try (var server = makeH2CServer(handler).start()) {
+      Exchange get = exchange(server, "GET");
+      Exchange head = exchange(server, "HEAD");
+
+      assertEquals(head.header(":status"), "200");
+      assertEquals(head.headers, get.headers);
+      assertEquals(get.dataLength, 11);
+      assertEquals(head.dataLength, 0, "A HEAD response must not carry content in DATA frames");
+      assertTrue(head.endStream, "The HEAD response must end the stream");
+    }
+  }
+
+  @Test
+  public void head_handlerRewritesMethodThenThrowsProcessingException_errorStatus_noData() throws Exception {
+    // Use case: A handler that changes the method of a HEAD request and then fails still gets an error response with
+    // the error status and no content.
+    HTTPHandler handler = (req, _) -> {
+      req.setMethod(HTTPMethod.GET);
+      throw new UnprocessableContentException("Nope");
+    };
+
+    try (var server = makeH2CServer(handler).start()) {
+      Exchange head = exchange(server, "HEAD");
+
+      assertEquals(head.header(":status"), "422");
+      assertEquals(head.dataLength, 0, "A HEAD error response must not carry content in DATA frames");
+      assertTrue(head.endStream, "The HEAD error response must end the stream");
+    }
+  }
+
+  @Test
+  public void head_handlerRewritesMethodToGET_bodyStillSuppressed() throws Exception {
+    // Use case: A handler that changes the method of a HEAD request still has the body dropped, with the declared
+    // length sent in the headers.
+    HTTPHandler handler = (req, res) -> {
+      req.setMethod(HTTPMethod.GET);
+      byte[] body = "Hello World".getBytes(StandardCharsets.UTF_8);
+      res.setStatus(200);
+      res.setContentLength(body.length);
+      res.getOutputStream().write(body);
+    };
+
+    try (var server = makeH2CServer(handler).start()) {
+      Exchange head = exchange(server, "HEAD");
+
+      assertEquals(head.header(":status"), "200");
+      assertEquals(head.header("content-length"), "11");
+      assertEquals(head.dataLength, 0, "A HEAD response must not carry content in DATA frames");
+      assertTrue(head.endStream, "The HEAD response must end the stream");
+    }
+  }
+
+  @Test
   public void head_handlerSeesHEADMethod() throws Exception {
     // Use case: The handler observes the HEAD method as sent, on both getMethod() and isHeadRequest().
     var method = new AtomicReference<HTTPMethod>();
@@ -84,6 +147,28 @@ public class HTTP2HeadTest extends BaseHTTP2RawTest {
   }
 
   @Test
+  public void head_handlerSetsTrailers_trailersSent_noData() throws Exception {
+    // Use case: A HEAD response whose handler sets trailers carries no content and ends the stream with the trailing
+    // HEADERS frame, since trailers are not content.
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(200);
+      res.setContentType("text/plain");
+      res.setTrailer("x-checksum", "abc123");
+      res.getOutputStream().write("Hello World".getBytes(StandardCharsets.UTF_8));
+    };
+
+    try (var server = makeH2CServer(handler).start()) {
+      Exchange head = exchange(server, "HEAD");
+
+      assertEquals(head.header(":status"), "200");
+      assertEquals(head.dataLength, 0, "A HEAD response must not carry content in DATA frames");
+      assertEquals(head.trailers, Map.of("x-checksum", List.of("abc123")));
+      assertTrue(head.endStream, "The HEAD response must end the stream");
+      assertEquals(head.endStreamFrameType, 0x1, "The trailing HEADERS frame must end the stream");
+    }
+  }
+
+  @Test
   public void head_handlerThrowsProcessingException_errorStatus_noData() throws Exception {
     // Use case: An error response to a HEAD carries the error status and no content.
     HTTPHandler handler = (_, _) -> {
@@ -95,6 +180,28 @@ public class HTTP2HeadTest extends BaseHTTP2RawTest {
 
       assertEquals(head.header(":status"), "422");
       assertEquals(head.dataLength, 0, "A HEAD error response must not carry content in DATA frames");
+    }
+  }
+
+  @Test
+  public void head_handlerUsesWriter_headersMatchGET_noData() throws Exception {
+    // Use case: A handler that writes its body through the Writer answers HEAD with the same headers as a GET, and
+    // none of the body reaches the wire.
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(200);
+      res.setContentType("text/plain; charset=UTF-8");
+      res.getWriter().write("Hello World");
+    };
+
+    try (var server = makeH2CServer(handler).start()) {
+      Exchange get = exchange(server, "GET");
+      Exchange head = exchange(server, "HEAD");
+
+      assertEquals(head.header(":status"), "200");
+      assertEquals(head.headers, get.headers);
+      assertEquals(get.dataLength, 11);
+      assertEquals(head.dataLength, 0, "A HEAD response must not carry content in DATA frames");
+      assertTrue(head.endStream, "The HEAD response must end the stream");
     }
   }
 
@@ -149,6 +256,68 @@ public class HTTP2HeadTest extends BaseHTTP2RawTest {
   }
 
   @Test
+  public void head_handlerWritesMoreThanFlowControlWindow_doesNotBlock() throws Exception {
+    // Use case: A handler that answers HEAD with a body larger than the initial flow-control window finishes without
+    // any window credit from the client, and the stream ends with an empty DATA frame.
+    var handlerCompleted = new AtomicBoolean();
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(200);
+      res.setContentType("application/octet-stream");
+      res.getOutputStream().write(new byte[256 * 1024]);
+      handlerCompleted.set(true);
+    };
+
+    try (var server = makeH2CServer(handler).start()) {
+      // The exchange never sends WINDOW_UPDATE, so a handler blocked on flow control would time out the read.
+      Exchange head = exchange(server, "HEAD");
+
+      assertEquals(head.header(":status"), "200");
+      assertTrue(handlerCompleted.get(), "The handler must not block on flow control for a suppressed body");
+      assertEquals(head.dataLength, 0, "A HEAD response must not carry content in DATA frames");
+      assertTrue(head.endStream, "The HEAD response must end the stream");
+      assertEquals(head.endStreamFrameType, 0x0, "An empty DATA frame must end the stream");
+    }
+  }
+
+  @Test
+  public void head_statusNoContent_handlerWritesBytes_noData() throws Exception {
+    // Use case: A HEAD answered with a no-content status carries that status and no content, even when the handler
+    // writes a body.
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(204);
+      res.getOutputStream().write("Hello World".getBytes(StandardCharsets.UTF_8));
+    };
+
+    try (var server = makeH2CServer(handler).start()) {
+      Exchange head = exchange(server, "HEAD");
+
+      assertEquals(head.header(":status"), "204");
+      assertEquals(head.dataLength, 0, "A HEAD response must not carry content in DATA frames");
+      assertTrue(head.endStream, "The HEAD response must end the stream");
+    }
+  }
+
+  @Test
+  public void head_statusNotModified_handlerWritesBytes_noData() throws Exception {
+    // Use case: A HEAD answered with a not-modified status carries that status and its validator and no content, even
+    // when the handler writes a body.
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(304);
+      res.setHeader("ETag", "\"abc123\"");
+      res.getOutputStream().write("Hello World".getBytes(StandardCharsets.UTF_8));
+    };
+
+    try (var server = makeH2CServer(handler).start()) {
+      Exchange head = exchange(server, "HEAD");
+
+      assertEquals(head.header(":status"), "304");
+      assertEquals(head.header("etag"), "\"abc123\"");
+      assertEquals(head.dataLength, 0, "A HEAD response must not carry content in DATA frames");
+      assertTrue(head.endStream, "The HEAD response must end the stream");
+    }
+  }
+
+  @Test
   public void head_thenGet_onSameConnection_bothSucceed() throws Exception {
     // Use case: Suppressing the body of a HEAD on one stream leaves a GET on a later stream of the same connection
     // with its body intact.
@@ -188,7 +357,7 @@ public class HTTP2HeadTest extends BaseHTTP2RawTest {
 
   /**
    * Sends a bodyless request on the given stream and reads frames until that stream ends, collecting the decoded
-   * response headers and the number of DATA payload bytes.
+   * response headers and trailers, the number of DATA payload bytes, and the type of the frame that ended the stream.
    */
   private Exchange exchange(Socket sock, HPACKEncoder encoder, HPACKDecoder decoder, int streamId, String method,
                             String... extraHeaders) throws Exception {
@@ -218,8 +387,10 @@ public class HTTP2HeadTest extends BaseHTTP2RawTest {
 
       if (frame[0] == 0x1) { // HEADERS
         assertEquals(frame[1] & 0x4, 0x4, "Expected the response header block to fit a single HEADERS frame");
+        // The first HEADERS frame is the response header block; a later one carries trailers.
+        var target = result.headers.isEmpty() ? result.headers : result.trailers;
         for (var field : decoder.decode(payload)) {
-          result.headers.computeIfAbsent(field.name(), _ -> new ArrayList<>()).add(field.value());
+          target.computeIfAbsent(field.name(), _ -> new ArrayList<>()).add(field.value());
         }
       } else if (frame[0] == 0x0) { // DATA
         result.dataLength += payload.length;
@@ -228,6 +399,9 @@ public class HTTP2HeadTest extends BaseHTTP2RawTest {
       }
 
       result.endStream = (frame[1] & 0x1) != 0;
+      if (result.endStream) {
+        result.endStreamFrameType = frame[0];
+      }
     }
 
     return result;
@@ -242,9 +416,13 @@ public class HTTP2HeadTest extends BaseHTTP2RawTest {
   private static class Exchange {
     public final Map<String, List<String>> headers = new LinkedHashMap<>();
 
+    public final Map<String, List<String>> trailers = new LinkedHashMap<>();
+
     public int dataLength;
 
     public boolean endStream;
+
+    public int endStreamFrameType = -1;
 
     public String header(String name) {
       List<String> values = headers.get(name);
