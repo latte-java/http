@@ -154,9 +154,10 @@ public class HPACKDecoderTest {
 
   @Test
   public void decoded_header_list_at_limit_succeeds() throws Exception {
-    // Use case: A decoded header list exactly at the advertised limit, counting 32 bytes of overhead per field, decodes.
-    // :method GET is 7 + 3 + 32 bytes; sent twice.
-    var decoder = new HPACKDecoder(new HPACKDynamicTable(4096), 84);
+    // Use case: A decoded header list exactly at the advertised limit, counting the per-field overhead, decodes.
+    // The same static table field twice, each counted as its name plus its value plus the RFC 7541 entry overhead.
+    int limit = 2 * (":method".length() + "GET".length() + 32);
+    var decoder = new HPACKDecoder(new HPACKDynamicTable(4096), limit);
     assertEquals(decoder.decode(new byte[]{(byte) 0x82, (byte) 0x82}).size(), 2);
   }
 

@@ -171,9 +171,12 @@ public class HTTPToolsTest extends BaseTest {
 
   @Test
   public void parseContentLength() {
-    // Use case: Only values made entirely of ASCII digits that fit in a long are accepted as a Content-Length.
+    // Use case: Only values made entirely of ASCII digits that fit in a long are accepted as a Content-Length, and
+    // leading zeros are allowed and don't change the value.
     assertEquals(HTTPTools.parseContentLength("0"), 0L);
     assertEquals(HTTPTools.parseContentLength("42"), 42L);
+    assertEquals(HTTPTools.parseContentLength("007"), 7L);
+    assertEquals(HTTPTools.parseContentLength("00"), 0L);
     assertEquals(HTTPTools.parseContentLength(String.valueOf(Long.MAX_VALUE)), Long.MAX_VALUE);
 
     for (String invalid : Arrays.asList(null, "", "+5", "-5", " 5", "5 ", "0x5", "\u0665", "9223372036854775808")) {
