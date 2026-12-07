@@ -55,6 +55,9 @@ public class HTTP2HandlerDelegate implements Runnable {
   public void run() {
     Thread self = Thread.currentThread();
     handlerThreads.add(self);
+    // Decided before the handler runs so a handler that changes the method of a HEAD request still gets no content,
+    // on the normal response and on the error response alike.
+    boolean suppressBody = request.isHeadRequest();
     try {
       // Use a lazy-header output stream: HEADERS are emitted on the first write or flush so that the
       // handler can interleave request reads and response writes (required for bidi-streaming).
@@ -63,7 +66,7 @@ public class HTTP2HandlerDelegate implements Runnable {
       HTTPOutputStream outputStream = new HTTPOutputStream(configuration, request, response, protocol);
       // RFC 9110 §9.3.2 — a response to HEAD must not carry content. The HEADERS are emitted as a GET would produce
       // them and the stream ends with an empty DATA frame.
-      outputStream.setSuppressBody(request.isHeadRequest());
+      outputStream.setSuppressBody(suppressBody);
       response.setOutputStream(outputStream);
 
       configuration.getHandler().handle(request, response);
@@ -97,7 +100,7 @@ public class HTTP2HandlerDelegate implements Runnable {
         response.setStatus(e.getStatus());
         var errorProtocol = new HTTP2OutputProtocol(response, stream, encoder, writer, connectionSendWindow, peerSettings);
         var errorOutputStream = new HTTPOutputStream(configuration, request, response, errorProtocol);
-        errorOutputStream.setSuppressBody(request.isHeadRequest());
+        errorOutputStream.setSuppressBody(suppressBody);
         response.setOutputStream(errorOutputStream);
         response.close();
       } catch (Exception writeEx) {
