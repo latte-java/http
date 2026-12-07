@@ -71,14 +71,14 @@ public class HTTP2HeaderFrameHandler {
 
   public HTTP2Result handleNewStream(HTTP2Stream stream, HTTP2Frame.HeadersFrame f) {
     if (draining.getAsBoolean()) {
-      // RFC 9113 §4.3 requires decoding every header block to keep the HPACK dynamic table synchronized, even for a
-      // refused stream. The stream must not be registered at all while draining, so this refusal precedes stream.open().
-      try {
-        decoder.decode(f.data());
-      } catch (HTTP2FrameReader.HeaderListSizeException e) {
-        return new HTTP2Result.ConnectionError(HTTP2ErrorCode.ENHANCE_YOUR_CALM);
-      } catch (IOException e) {
-        return new HTTP2Result.ConnectionError(HTTP2ErrorCode.COMPRESSION_ERROR);
+      // The stream must not be registered at all while draining, so this refusal precedes stream.open(). Its ID is
+      // still recorded as seen: the peer may already have sent the rest of the request (DATA, trailers), and RFC 9113
+      // §6.8 has those frames ignored. Left unrecorded, the ID would still read as idle and the first of them would be
+      // a connection error that takes the in-flight streams down with it.
+      stream.refuse();
+      HTTP2Result result = handleRefusedStream(f);
+      if (!(result instanceof HTTP2Result.Ok)) {
+        return result;
       }
       logger.log(Level.DEBUG, "Refusing stream [{0}] — connection is draining", stream.streamId());
       return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.REFUSED_STREAM);
@@ -176,6 +176,21 @@ public class HTTP2HeaderFrameHandler {
     Thread.ofVirtual().name("h2-handler-" + stream.streamId()).start(new HTTP2HandlerDelegate(configuration,
         connectionSendWindow, encoder, handlerThreads, peerSettings, rejection, request, response, stream, writer));
     handledRequests.incrementAndGet();
+    return HTTP2Result.OK;
+  }
+
+  /**
+   * Decodes and discards a header block on a stream refused while the connection drains. RFC 9113 §4.3 requires
+   * decoding every header block to keep the HPACK dynamic table synchronized, even for a refused stream.
+   */
+  public HTTP2Result handleRefusedStream(HTTP2Frame.HeadersFrame f) {
+    try {
+      decoder.decode(f.data());
+    } catch (HTTP2FrameReader.HeaderListSizeException e) {
+      return new HTTP2Result.ConnectionError(HTTP2ErrorCode.ENHANCE_YOUR_CALM);
+    } catch (IOException e) {
+      return new HTTP2Result.ConnectionError(HTTP2ErrorCode.COMPRESSION_ERROR);
+    }
     return HTTP2Result.OK;
   }
 

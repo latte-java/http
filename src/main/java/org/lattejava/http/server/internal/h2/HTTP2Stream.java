@@ -184,6 +184,14 @@ public class HTTP2Stream implements HTTP2FrameHandler {
   }
 
   /**
+   * Records this stream as refused because the connection is draining. It is never registered with the roster, and
+   * frames the peer already sent on it are ignored.
+   */
+  public void refuse() {
+    registry.refuse(streamId);
+  }
+
+  /**
    * Registers this stream with the roster; false means the MAX_CONCURRENT_STREAMS cap refused it.
    */
   public boolean open() {
@@ -255,9 +263,15 @@ public class HTTP2Stream implements HTTP2FrameHandler {
       case IDLE -> (streamId & 1) == 0
           ? new HTTP2Result.ConnectionError(HTTP2ErrorCode.PROTOCOL_ERROR)  // §5.1.1 — client streams are odd
           : handlers.headerHandler().handleNewStream(this, f);
-      case CLOSED -> remembered
-          ? new HTTP2Result.ConnectionError(HTTP2ErrorCode.STREAM_CLOSED)   // §5.1
-          : new HTTP2Result.ConnectionError(HTTP2ErrorCode.PROTOCOL_ERROR); // §5.1.1 monotonicity
+      case CLOSED -> {
+        if (remembered) {
+          yield new HTTP2Result.ConnectionError(HTTP2ErrorCode.STREAM_CLOSED);  // §5.1
+        }
+        // §6.8 — trailers the peer sent before it learned the stream was refused are ignored, not a reused stream ID.
+        yield registry.isRefused(streamId)
+            ? handlers.headerHandler().handleRefusedStream(f)
+            : new HTTP2Result.ConnectionError(HTTP2ErrorCode.PROTOCOL_ERROR);   // §5.1.1 monotonicity
+      }
       case OPEN, HALF_CLOSED_LOCAL -> (f.flags() & HTTP2Frame.FLAG_END_STREAM) != 0
           ? handlers.headerHandler().handleTrailers(this, f)
           : new HTTP2Result.StreamError(streamId, HTTP2ErrorCode.PROTOCOL_ERROR); // §8.1 — trailers without END_STREAM are malformed

@@ -120,7 +120,7 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
     Thread.ofVirtual().name("h2-evict").start(() -> {
       if (w != null) {
         HTTP2StreamRegistry r = registry;
-        int lastStreamId = r != null ? r.highestSeenStreamId() : 0;
+        int lastStreamId = r != null ? r.highestOpenedStreamId() : 0;
         try {
           w.tryEnqueue(new HTTP2Frame.GoawayFrame(lastStreamId, code.value, new byte[0]), 0, TimeUnit.MILLISECONDS);
         } catch (InterruptedException ignore) {
@@ -438,14 +438,14 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
     }
   }
 
-  // The final GOAWAY of a server shutdown, carrying the highest stream-id the server saw. Skipped if another GOAWAY
+  // The final GOAWAY of a server shutdown, carrying the highest stream-id the server opened. Skipped if another GOAWAY
   // already went out, since a later GOAWAY must not raise the last-stream-id.
   private void sendFinalShutdownGoaway(HTTP2WriterThread w) {
     if (!goawaySent.compareAndSet(false, true)) {
       return;
     }
     HTTP2StreamRegistry r = registry;
-    int lastStreamId = r != null ? r.highestSeenStreamId() : 0;
+    int lastStreamId = r != null ? r.highestOpenedStreamId() : 0;
     w.enqueueOrCloseWriter(new HTTP2Frame.GoawayFrame(lastStreamId, HTTP2ErrorCode.NO_ERROR.value, new byte[0]));
   }
 
@@ -479,10 +479,10 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
     if (!goawaySent.compareAndSet(false, true)) {
       return; // Idempotent — only one GOAWAY per connection, apart from the shutdown announcement.
     }
-    // Use the highest seen client stream-id.
+    // Use the highest opened client stream-id. A stream refused while draining is not counted.
     // lastStreamId == -1 is reserved as the writer-shutdown sentinel and must never be used for a real GOAWAY.
     HTTP2StreamRegistry r = registry;
-    int lastStreamId = r != null ? r.highestSeenStreamId() : 0;
+    int lastStreamId = r != null ? r.highestOpenedStreamId() : 0;
     writer.enqueueOrCloseWriter(new HTTP2Frame.GoawayFrame(lastStreamId, code.value, new byte[0]));
   }
 
@@ -514,7 +514,7 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
     try {
       // Preamble-phase only: the registry does not exist yet, so no stream was ever opened — lastStreamId is 0.
       HTTP2StreamRegistry r = registry;
-      int lastStreamId = r != null ? r.highestSeenStreamId() : 0;
+      int lastStreamId = r != null ? r.highestOpenedStreamId() : 0;
       frameWriter.writeFrame(new HTTP2Frame.GoawayFrame(lastStreamId, code.value, new byte[0]));
       out.flush();
     } catch (IOException ignore) {

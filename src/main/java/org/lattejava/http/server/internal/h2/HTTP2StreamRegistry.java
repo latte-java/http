@@ -7,18 +7,20 @@ package org.lattejava.http.server.internal.h2;
 import module java.base;
 
 /**
- * The stream roster for one connection: live streams, recently-closed memory, the highest client stream-id seen, and
- * the MAX_CONCURRENT_STREAMS bound. The registry classifies stream IDs and materializes stream objects — it never
+ * The stream roster for one connection: live streams, recently-closed memory, the highest client stream-id seen, the
+ * highest one opened, and the MAX_CONCURRENT_STREAMS bound. The registry classifies stream IDs and materializes stream objects — it never
  * interprets frames; all frame policy lives in {@link HTTP2Stream}.
  *
- * <p>Threading: {@link #lookup} and {@link #open} are reader-thread-only. {@link #remove} and {@link #close} may be
+ * <p>Threading: {@link #lookup}, {@link #open} and {@link #refuse} are reader-thread-only. {@link #remove} and {@link #close} may be
  * called from handler virtual-threads (completion cleanup), so recently-closed memory is guarded by its own lock.
- * {@link #highestSeenStreamId()} is read by the acceptor thread during shutdown.
+ * {@link #highestOpenedStreamId()} is read by the acceptor thread during shutdown.
  */
 public class HTTP2StreamRegistry {
   private static final int MAX_RECENTLY_CLOSED = 100;
 
   private final HTTP2StreamFrameHandlers handlers;
+
+  private final AtomicInteger highestOpenedStreamId = new AtomicInteger();
 
   private final AtomicInteger highestSeenStreamId = new AtomicInteger();
 
@@ -103,8 +105,20 @@ public class HTTP2StreamRegistry {
     return emptySince;
   }
 
-  public int highestSeenStreamId() {
-    return highestSeenStreamId.get();
+  /**
+   * @return The highest stream ID passed to {@link #open}, which is the last-stream-id a GOAWAY reports. A stream
+   *     refused while the connection drains never counts, so the peer knows it was not processed (RFC 9113 §6.8).
+   */
+  public int highestOpenedStreamId() {
+    return highestOpenedStreamId.get();
+  }
+
+  /**
+   * @return True when {@code streamId} was refused by {@link #refuse}: seen, but above every opened stream. No stream is
+   *     opened once a connection drains, so this covers every stream refused during the drain.
+   */
+  public boolean isRefused(int streamId) {
+    return streamId > highestOpenedStreamId.get() && streamId <= highestSeenStreamId.get();
   }
 
   /**
@@ -151,6 +165,7 @@ public class HTTP2StreamRegistry {
   public boolean open(HTTP2Stream stream) {
     int streamId = stream.streamId();
     highestSeenStreamId.getAndUpdate(cur -> Math.max(cur, streamId));
+    highestOpenedStreamId.getAndUpdate(cur -> Math.max(cur, streamId));
 
     if (openStreams.size() >= localSettings.maxConcurrentStreams()) {
       return false;
@@ -159,6 +174,15 @@ public class HTTP2StreamRegistry {
     emptySince = 0;
 
     return true;
+  }
+
+  /**
+   * Records {@code streamId} as seen without opening it: the stream was refused because the connection is draining.
+   * The peer may have sent more frames on it before it learned of the refusal, and {@link #lookup} now classifies those
+   * as frames on a closed stream instead of an idle one. The ID stays out of {@link #highestOpenedStreamId()}.
+   */
+  public void refuse(int streamId) {
+    highestSeenStreamId.getAndUpdate(cur -> Math.max(cur, streamId));
   }
 
   /**
