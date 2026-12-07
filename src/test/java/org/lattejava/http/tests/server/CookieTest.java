@@ -87,6 +87,22 @@ public class CookieTest extends BaseTest {
 
     cookies = Cookie.fromRequestHeader(";;;;;");
     assertEquals(cookies.size(), 0);
+
+    // A pair with no '=' is skipped and doesn't change the cookies around it
+    cookies = Cookie.fromRequestHeader("foo; session=x");
+    assertEquals(cookies, List.of(new Cookie("session", "x")));
+
+    cookies = Cookie.fromRequestHeader("a=1; foo; bar; session=x");
+    assertEquals(cookies, List.of(new Cookie("a", "1"), new Cookie("session", "x")));
+
+    cookies = Cookie.fromRequestHeader("session=x; foo");
+    assertEquals(cookies, List.of(new Cookie("session", "x")));
+
+    cookies = Cookie.fromRequestHeader("foo;session=x");
+    assertEquals(cookies, List.of(new Cookie("session", "x")));
+
+    cookies = Cookie.fromRequestHeader("foo");
+    assertEquals(cookies.size(), 0);
   }
 
   @SuppressWarnings("ConstantConditions")

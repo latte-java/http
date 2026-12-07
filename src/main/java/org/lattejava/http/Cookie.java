@@ -115,6 +115,10 @@ public class Cookie implements Buildable<Cookie> {
         name = null;
         value = null;
         start = 0;
+      } else if (c == ';' && inName) {
+        // A pair with no '=' has no name, skip it so that it doesn't become part of the next cookie's name
+        inName = false;
+        start = 0;
       } else if (!inName && !inValue) {
         inName = true;
         start = i;

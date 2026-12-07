@@ -19,6 +19,8 @@ import module java.base;
 import module org.lattejava.http;
 import module org.testng;
 
+import org.lattejava.http.Cookie;
+
 import static org.testng.Assert.*;
 
 /**
@@ -32,6 +34,82 @@ public class HTTPRequestTest {
     HTTPRequest request = new HTTPRequest();
     request.addHeader(HTTPValues.Headers.AcceptEncoding, "foo, bar  , baz");
     assertEquals(request.getAcceptEncodings(), List.of("foo", "bar", "baz"));
+  }
+
+  @Test
+  public void cookies_addCookiesReplaces() {
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.Cookie, "session=first; session=second");
+    request.addCookies(new Cookie("session", "added"));
+    assertEquals(request.getCookie("session").value, "added");
+    assertEquals(request.getCookies("session").size(), 1);
+  }
+
+  @Test
+  public void cookies_deleteCookieRemovesEveryCookieWithTheName() {
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.Cookie, "session=first; theme=dark; session=second");
+    request.deleteCookie("session");
+    assertNull(request.getCookie("session"));
+    assertEquals(request.getCookies("session"), List.of());
+    assertEquals(request.getCookies(), List.of(new Cookie("theme", "dark")));
+  }
+
+  @Test
+  public void cookies_duplicateNameAcrossHeaders() {
+    // HTTP/2 clients may split cookies across several Cookie header fields.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.Cookie, "session=first; theme=dark");
+    request.addHeader(HTTPValues.Headers.Cookie, "session=second");
+    assertEquals(request.getCookie("session").value, "first");
+    assertEquals(request.getCookies("session"), List.of(new Cookie("session", "first"), new Cookie("session", "second")));
+  }
+
+  @Test
+  public void cookies_duplicateNameFirstWins() {
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.Cookie, "session=first; theme=dark; session=second");
+    assertEquals(request.getCookie("session").value, "first");
+    assertEquals(request.getCookies("session"), List.of(new Cookie("session", "first"), new Cookie("session", "second")));
+    assertEquals(request.getCookies("missing"), List.of());
+
+    // One per name, in the order the names first appeared.
+    assertEquals(request.getCookies(), List.of(new Cookie("session", "first"), new Cookie("theme", "dark")));
+  }
+
+  @Test
+  public void cookies_removeHeaderClears() {
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.Cookie, "session=first; theme=dark");
+    request.removeHeader("COOKIE");
+    assertEquals(request.getCookies(), List.of());
+    assertNull(request.getHeader(HTTPValues.Headers.Cookie));
+  }
+
+  @Test
+  public void cookies_removeHeaderValueKeepsTheRest() {
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.Cookie, "session=first");
+    request.addHeader(HTTPValues.Headers.Cookie, "theme=dark");
+    request.removeHeader(HTTPValues.Headers.Cookie, "session=first");
+    assertEquals(request.getCookies(), List.of(new Cookie("theme", "dark")));
+  }
+
+  @Test
+  public void cookies_setHeaderReplaces() {
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.Cookie, "session=first; theme=dark");
+    request.setHeader(HTTPValues.Headers.Cookie, "session=second");
+    assertEquals(request.getCookies(), List.of(new Cookie("session", "second")));
+
+    request.setHeaders(HTTPValues.Headers.Cookie, "a=1", "b=2");
+    assertEquals(request.getCookies(), List.of(new Cookie("a", "1"), new Cookie("b", "2")));
+
+    request.setHeaders(HTTPValues.Headers.Cookie, List.of("c=3"));
+    assertEquals(request.getCookies(), List.of(new Cookie("c", "3")));
+
+    request.setHeaders(Map.of(HTTPValues.Headers.ContentType, List.of("text/plain")));
+    assertEquals(request.getCookies(), List.of());
   }
 
   @Test
