@@ -118,8 +118,8 @@ public class HTTP2Stream implements HTTP2FrameHandler {
 
   /**
    * Closes this stream after the server sent RST_STREAM (RFC 9113 §5.4.2). Marks it CLOSED so the handler's response
-   * is suppressed, removes it from the roster without closed-stream memory so frames the peer already had in flight are
-   * ignored (§5.1), fails a handler's read of the body (see {@link #abortBody}), and closes the send window so a handler
+   * is suppressed, removes it from the roster as recently reset so frames the peer already had in flight are ignored
+   * (§5.1), fails a handler's read of the body (see {@link #abortBody}), and closes the send window so a handler
    * waiting for send credit fails its write. Called from the reader thread.
    */
   public void reset() {
@@ -128,7 +128,7 @@ public class HTTP2Stream implements HTTP2FrameHandler {
         state = transition(state, Event.SEND_RST_STREAM);
       }
     }
-    deregister();
+    registry.reset(streamId);
     sendWindow.close();
     abortBody();
   }
@@ -275,9 +275,10 @@ public class HTTP2Stream implements HTTP2FrameHandler {
         if (remembered) {
           yield new HTTP2Result.ConnectionError(HTTP2ErrorCode.STREAM_CLOSED);  // §5.1
         }
-        // §6.8 — trailers the peer sent before it learned the stream was refused are ignored, not a reused stream ID.
-        yield registry.isRefused(streamId)
-            ? handlers.headerHandler().handleRefusedStream(f)
+        // §6.8, §5.1 — trailers the peer sent before it learned the stream was refused or reset are ignored, not a
+        // reused stream ID. A reset stream is excused one such block.
+        yield registry.isRefused(streamId) || registry.consumeReset(streamId)
+            ? handlers.headerHandler().handleIgnoredStream(f)
             : new HTTP2Result.ConnectionError(HTTP2ErrorCode.PROTOCOL_ERROR);   // §5.1.1 monotonicity
       }
       case OPEN, HALF_CLOSED_LOCAL -> (f.flags() & HTTP2Frame.FLAG_END_STREAM) != 0

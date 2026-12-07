@@ -7,16 +7,19 @@ package org.lattejava.http.server.internal.h2;
 import module java.base;
 
 /**
- * The stream roster for one connection: live streams, recently-closed memory, the highest client stream-id seen, the
+ * The stream roster for one connection: live streams, recently-closed and recently-reset memory, the highest client stream-id seen, the
  * highest one opened, and the MAX_CONCURRENT_STREAMS bound. The registry classifies stream IDs and materializes stream objects — it never
  * interprets frames; all frame policy lives in {@link HTTP2Stream}.
  *
- * <p>Threading: {@link #lookup}, {@link #open} and {@link #refuse} are reader-thread-only. {@link #remove} and {@link #close} may be
- * called from handler virtual-threads (completion cleanup), so recently-closed memory is guarded by its own lock.
+ * <p>Threading: {@link #lookup}, {@link #open} and {@link #refuse} are reader-thread-only. {@link #remove},
+ * {@link #close} and {@link #reset} may be called from handler virtual-threads (completion cleanup), so the
+ * recently-closed and recently-reset memories are each guarded by their own lock.
  * {@link #highestOpenedStreamId()} is read by the acceptor thread during shutdown.
  */
 public class HTTP2StreamRegistry {
   private static final int MAX_RECENTLY_CLOSED = 100;
+
+  private static final int MAX_RECENTLY_RESET = 100;
 
   private final HTTP2StreamFrameHandlers handlers;
 
@@ -31,6 +34,13 @@ public class HTTP2StreamRegistry {
   private final HTTP2Settings peerSettings;
 
   private final Deque<Integer> recentlyClosed = new ArrayDeque<>(MAX_RECENTLY_CLOSED + 1);
+
+  // Streams the server reset that may still have a header block from the peer in flight. RFC 9113 §5.1 has an endpoint
+  // that sent RST_STREAM ignore frames the peer sent before the reset arrived, and lets it treat frames that arrive
+  // much later as an error. Both bounds follow from that: only the most recent resets are kept, so a peer that provokes
+  // resets cannot grow this, and an entry is consumed by the one header block it excuses (a request has at most its
+  // trailers left to send), so any further HEADERS on the ID is the reused stream ID it is for any other closed stream.
+  private final Deque<Integer> recentlyReset = new ArrayDeque<>(MAX_RECENTLY_RESET + 1);
 
   // The instant the roster last became empty (or the registry's construction), or 0 while streams are live. Volatile,
   // updated on open/close/remove and read by the idle-budget loop and the reaper. A benign race with a concurrent
@@ -94,6 +104,17 @@ public class HTTP2StreamRegistry {
       if (recentlyClosed.size() > MAX_RECENTLY_CLOSED) {
         recentlyClosed.removeFirst();
       }
+    }
+  }
+
+  /**
+   * Forgets that the server reset {@code streamId}, so that only one late header block is ignored on it.
+   *
+   * @return True when {@code streamId} was reset by the server recently and no header block has arrived on it since.
+   */
+  public boolean consumeReset(int streamId) {
+    synchronized (recentlyReset) {
+      return recentlyReset.remove((Integer) streamId);
     }
   }
 
@@ -192,6 +213,27 @@ public class HTTP2StreamRegistry {
     openStreams.remove(streamId);
     if (openStreams.isEmpty()) {
       emptySince = System.currentTimeMillis();
+    }
+  }
+
+  /**
+   * Removes {@code streamId} from the roster after the server sent RST_STREAM on it, and remembers it as recently reset
+   * so that {@link #consumeReset} can excuse a header block the peer already had in flight. It gains no closed-stream
+   * memory, so late DATA is ignored too. A no-op when the stream is no longer in the roster. May be called from the
+   * reader thread and from handler virtual-threads.
+   */
+  public void reset(int streamId) {
+    if (openStreams.remove(streamId) == null) {
+      return;
+    }
+    if (openStreams.isEmpty()) {
+      emptySince = System.currentTimeMillis();
+    }
+    synchronized (recentlyReset) {
+      recentlyReset.addLast(streamId);
+      if (recentlyReset.size() > MAX_RECENTLY_RESET) {
+        recentlyReset.removeFirst();
+      }
     }
   }
 

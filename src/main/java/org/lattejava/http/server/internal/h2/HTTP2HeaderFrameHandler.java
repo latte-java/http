@@ -76,7 +76,7 @@ public class HTTP2HeaderFrameHandler {
       // §6.8 has those frames ignored. Left unrecorded, the ID would still read as idle and the first of them would be
       // a connection error that takes the in-flight streams down with it.
       stream.refuse();
-      HTTP2Result result = handleRefusedStream(f);
+      HTTP2Result result = handleIgnoredStream(f);
       if (!(result instanceof HTTP2Result.Ok)) {
         return result;
       }
@@ -180,10 +180,11 @@ public class HTTP2HeaderFrameHandler {
   }
 
   /**
-   * Decodes and discards a header block on a stream refused while the connection drains. RFC 9113 §4.3 requires
-   * decoding every header block to keep the HPACK dynamic table synchronized, even for a refused stream.
+   * Decodes and discards a header block on a stream whose frames are ignored: one refused while the connection drains,
+   * or one the server reset. RFC 9113 §4.3 requires decoding every header block to keep the HPACK dynamic table
+   * synchronized, even when the block is discarded.
    */
-  public HTTP2Result handleRefusedStream(HTTP2Frame.HeadersFrame f) {
+  public HTTP2Result handleIgnoredStream(HTTP2Frame.HeadersFrame f) {
     try {
       decoder.decode(f.data());
     } catch (HTTP2FrameReader.HeaderListSizeException e) {

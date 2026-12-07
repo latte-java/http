@@ -24,6 +24,9 @@ import static org.testng.Assert.*;
  * @author Daniel DeGroff
  */
 public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
+  /** HPACK block of one trailer field: a literal without indexing and with a new name. */
+  private static final byte[] LITERAL_TRAILER = {0x00, 0x09, 'x', '-', 't', 'r', 'a', 'i', 'l', 'e', 'r', 0x01, 'v'};
+
   /**
    * Design §2.2 — the default 1 MB connection window is advertised in the server's FIRST flight, coalesced with the
    * server preface SETTINGS and ahead of the SETTINGS ACK (RFC 9113 §6.9.2: a stream-0 WINDOW_UPDATE is the only
@@ -376,6 +379,160 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
       assertEquals(readUntilResponseHeaders(in), 3);
     } finally {
       release.countDown();
+    }
+  }
+
+  @Test
+  public void trailers_after_server_reset_are_decoded_and_ignored() throws Exception {
+    // Use case: Trailers the client already had in flight when the server reset the stream are ignored but still HPACK
+    // decoded. The connection stays open, a stream in flight completes, and a new stream can use the table entry.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var started = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var probeHeader = new CompletableFuture<String>();
+    HTTPHandler handler = (req, res) -> {
+      if (req.getHeader("x-probe") != null) {
+        probeHeader.complete(req.getHeader("x-probe"));
+      } else if (req.getMethod().is(HTTPMethod.POST)) {
+        readBodyUntilReset(req);
+      } else {
+        started.countDown();
+        release.await();
+      }
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Put one stream in flight with its handler blocked.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, MINIMAL_HPACK_GET);
+      out.flush();
+      assertTrue(started.await(30, TimeUnit.SECONDS));
+
+      // Have the server reset a second stream.
+      provokeServerReset(out, in, 3);
+
+      // Trailers the client sent before it saw the reset, which add an entry to the HPACK dynamic table.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3,
+          new byte[]{0x40, 0x07, 'x', '-', 'p', 'r', 'o', 'b', 'e', 0x01, 'v'});
+      out.flush();
+
+      // The connection is still served: the PING is answered with no GOAWAY before it.
+      assertPingAcked(sock);
+
+      // The stream in flight completes.
+      release.countDown();
+      assertEquals(readUntilResponseHeaders(in), 1);
+
+      // A new stream refers to the entry the trailers added, which is second in the table once this block has added
+      // its own entry.
+      var block = new ByteArrayOutputStream();
+      block.writeBytes(MINIMAL_HPACK_GET);
+      block.write(0xBF);
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 5, block.toByteArray());
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 5);
+      assertEquals(probeHeader.get(30, TimeUnit.SECONDS), "v");
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test
+  public void second_header_block_after_server_reset_triggers_protocol_error() throws Exception {
+    // Use case: Only one late header block is ignored on a stream the server reset. Another HEADERS frame on the same
+    // stream is a reused stream ID and fails the connection with GOAWAY(PROTOCOL_ERROR).
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    HTTPHandler handler = (req, res) -> {
+      readBodyUntilReset(req);
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Have the server reset a stream, then send the trailers that were in flight.
+      provokeServerReset(out, in, 1);
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, LITERAL_TRAILER);
+      out.flush();
+      assertPingAcked(sock);
+
+      // A second header block on the same stream is not ignored.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, LITERAL_TRAILER);
+      out.flush();
+      assertEquals(readGoaway(in)[1], 0x1 /* PROTOCOL_ERROR */);
+    }
+  }
+
+  @Test
+  public void trailers_after_server_reset_are_ignored_only_for_recent_resets() throws Exception {
+    // Use case: The server remembers a bounded number of the streams it reset. Late trailers on the oldest one it still
+    // remembers are ignored, and a HEADERS frame on one it has forgotten fails the connection with
+    // GOAWAY(PROTOCOL_ERROR).
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    HTTPHandler handler = (req, res) -> {
+      readBodyUntilReset(req);
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Have the server reset one more stream than it remembers, so the first falls out of its memory.
+      for (int id = 1; id <= 201; id += 2) {
+        provokeServerReset(out, in, id);
+      }
+
+      // Trailers on the oldest remembered stream are ignored.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3, LITERAL_TRAILER);
+      out.flush();
+      assertPingAcked(sock);
+
+      // A header block on the forgotten stream is a reused stream ID.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, LITERAL_TRAILER);
+      out.flush();
+      assertEquals(readGoaway(in)[1], 0x1 /* PROTOCOL_ERROR */);
+    }
+  }
+
+  @DataProvider
+  public Object[][] invalidTrailersAfterServerReset() {
+    return new Object[][]{
+        // Literal with an indexed name and no value string.
+        {new byte[]{(byte) 0x41}, 0x9 /* COMPRESSION_ERROR */},
+        // A block that decodes to a header list over the limit.
+        {headerListBomb(), 0xb /* ENHANCE_YOUR_CALM */}
+    };
+  }
+
+  @Test(dataProvider = "invalidTrailersAfterServerReset")
+  public void invalid_trailers_after_server_reset_fail_connection(byte[] trailers, int expectedCode) throws Exception {
+    // Use case: Late trailers on a stream the server reset are still decoded and held to the header list limit, so a
+    // block that is malformed or decodes past the limit fails the connection with the matching GOAWAY.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    HTTPHandler handler = (req, res) -> {
+      readBodyUntilReset(req);
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).withMaxRequestHeaderSize(16 * 1024).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Have the server reset a stream, then send the invalid trailers on it.
+      provokeServerReset(out, in, 1);
+      assertTrue(trailers.length < 16 * 1024);
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, trailers);
+      out.flush();
+      assertEquals(readGoaway(in)[1], expectedCode);
     }
   }
 
@@ -760,6 +917,26 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
           break;
         }
       }
+    }
+  }
+
+  /**
+   * Opens {@code streamId} as a POST and sends more body than its content-length declares, which makes the server reset
+   * the stream. Returns once the RST_STREAM has arrived.
+   */
+  private void provokeServerReset(OutputStream out, InputStream in, int streamId) throws Exception {
+    writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, streamId, postWithContentLength("5"));
+    writeFrame(out, 0x0 /* DATA */, 0, streamId, new byte[10]);
+    out.flush();
+    assertEquals(readUntilRstStream(in), 0x1 /* PROTOCOL_ERROR */);
+  }
+
+  /** Reads the request body, tolerating the failure that a reset of the stream causes. */
+  private static void readBodyUntilReset(HTTPRequest req) {
+    try {
+      req.getInputStream().readAllBytes();
+    } catch (IOException ignore) {
+      // The stream was reset before the body ended.
     }
   }
 
