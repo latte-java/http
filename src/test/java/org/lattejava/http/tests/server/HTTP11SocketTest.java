@@ -426,6 +426,70 @@ public class HTTP11SocketTest extends BaseSocketTest {
         """);
   }
 
+  @Test
+  public void duplicate_cookie_name_first_wins() throws Exception {
+    // Use case: Two cookies with the same name in one Cookie header reach the handler in the order sent, and the first
+    // is the one returned for that name.
+    var first = new AtomicReference<String>();
+    var all = new AtomicReference<List<String>>();
+    HTTPHandler handler = (req, res) -> {
+      first.set(req.getCookie("session").value);
+      all.set(req.getCookies("session").stream().map(c -> c.value).toList());
+      res.setStatus(200);
+    };
+
+    withRequest("""
+        GET / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Cookie: session=first; theme=dark; session=second\r
+        \r
+        """)
+        .withHandler(handler)
+        .expectResponse("""
+            HTTP/1.1 200 \r
+            connection: keep-alive\r
+            content-length: 0\r
+            \r
+            """);
+
+    assertEquals(first.get(), "first");
+    assertEquals(all.get(), List.of("first", "second"));
+  }
+
+  @Test
+  public void duplicate_cookie_name_split_across_headers_first_wins() throws Exception {
+    // Use case: Two cookies with the same name sent in separate Cookie header lines reach the handler in the order
+    // sent, and the first is the one returned for that name.
+    var first = new AtomicReference<String>();
+    var all = new AtomicReference<List<String>>();
+    var headerValues = new AtomicReference<List<String>>();
+    HTTPHandler handler = (req, res) -> {
+      first.set(req.getCookie("session").value);
+      all.set(req.getCookies("session").stream().map(c -> c.value).toList());
+      headerValues.set(List.copyOf(req.getHeaders(HTTPValues.Headers.Cookie)));
+      res.setStatus(200);
+    };
+
+    withRequest("""
+        GET / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Cookie: session=first; theme=dark\r
+        Cookie: session=second\r
+        \r
+        """)
+        .withHandler(handler)
+        .expectResponse("""
+            HTTP/1.1 200 \r
+            connection: keep-alive\r
+            content-length: 0\r
+            \r
+            """);
+
+    assertEquals(first.get(), "first");
+    assertEquals(all.get(), List.of("first", "second"));
+    assertEquals(headerValues.get(), List.of("session=first; theme=dark", "session=second"));
+  }
+
   @Test(invocationCount = 100)
   public void duplicate_host_header() throws Exception {
     // Duplicate Host header

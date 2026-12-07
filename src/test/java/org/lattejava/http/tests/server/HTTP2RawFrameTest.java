@@ -10,6 +10,7 @@ import module org.testng;
 
 import java.time.Duration;
 
+import org.lattejava.http.Cookie;
 import org.lattejava.http.server.internal.h2.*;
 
 import static org.testng.Assert.*;
@@ -166,6 +167,57 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
         int errorCode = readUntilGoaway(sock.getInputStream());
         assertEquals(errorCode, 0x1, "Expected GOAWAY(PROTOCOL_ERROR=0x1) for CONTINUATION on wrong stream; got: " + errorCode);
       }
+    }
+  }
+
+  @Test
+  public void cookies_split_across_header_fields_first_wins() throws Exception {
+    // Use case: Cookies sent as separate cookie header fields (RFC 9113 section 8.2.3), two with the same name, reach
+    // the handler as separate header values in order with the first one winning. Removing the header removes them all.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var first = new AtomicReference<String>();
+    var all = new AtomicReference<List<String>>();
+    var names = new AtomicReference<List<String>>();
+    var headerValues = new AtomicReference<List<String>>();
+    var afterRemove = new AtomicReference<List<Cookie>>();
+    HTTPHandler handler = (req, res) -> {
+      first.set(req.getCookie("session").value);
+      all.set(req.getCookies("session").stream().map(c -> c.value).toList());
+      names.set(req.getCookies().stream().map(c -> c.name).toList());
+      headerValues.set(List.copyOf(req.getHeaders(HTTPValues.Headers.Cookie)));
+
+      req.removeHeader(HTTPValues.Headers.Cookie);
+      afterRemove.set(req.getCookies());
+      res.setStatus(200);
+    };
+
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      // Send a request with one cookie per header field.
+      var encoder = new HPACKEncoder(new HPACKDynamicTable(4096));
+      byte[] block = encoder.encode(List.of(
+          new HPACKDynamicTable.HeaderField(":method", "GET"),
+          new HPACKDynamicTable.HeaderField(":scheme", "http"),
+          new HPACKDynamicTable.HeaderField(":path", "/"),
+          new HPACKDynamicTable.HeaderField(":authority", "localhost"),
+          new HPACKDynamicTable.HeaderField("cookie", "session=first"),
+          new HPACKDynamicTable.HeaderField("cookie", "theme=dark"),
+          new HPACKDynamicTable.HeaderField("cookie", "session=second")
+      ));
+      var out = sock.getOutputStream();
+      writeFrameHeader(out, block.length, 0x1, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
+      out.write(block);
+      out.flush();
+
+      // Wait for the response so the handler has finished.
+      sock.setSoTimeout(5000);
+      assertEquals(readUntilResponseHeaders(sock.getInputStream()), 1);
+
+      assertEquals(first.get(), "first");
+      assertEquals(all.get(), List.of("first", "second"));
+      assertEquals(names.get(), List.of("session", "theme"));
+      assertEquals(headerValues.get(), List.of("session=first", "theme=dark", "session=second"));
+      assertEquals(afterRemove.get(), List.of());
     }
   }
 

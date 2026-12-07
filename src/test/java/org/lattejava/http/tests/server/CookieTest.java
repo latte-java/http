@@ -105,6 +105,14 @@ public class CookieTest extends BaseTest {
     assertEquals(cookies.size(), 0);
   }
 
+  @Test
+  public void fromRequestHeader_leadingNamelessPair() {
+    // Use case: A leading pair that has a value but no name is skipped, leaving only the named cookies that follow it.
+    assertEquals(Cookie.fromRequestHeader("=value; session=x"), List.of(new Cookie("session", "x")));
+    assertEquals(Cookie.fromRequestHeader("=value;session=x; theme=dark"),
+        List.of(new Cookie("session", "x"), new Cookie("theme", "dark")));
+  }
+
   @SuppressWarnings("ConstantConditions")
   @Test
   public void fromResponseHeader() {
