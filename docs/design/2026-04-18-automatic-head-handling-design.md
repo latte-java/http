@@ -1,5 +1,7 @@
 # Automatic HEAD Request Handling
 
+> **Superseded in part (2026-12-06, [#49](https://github.com/latte-java/http/issues/49)):** the server no longer rewrites HEAD to GET. `getMethod()` returns `HEAD`, and serving HEAD from a GET handler is the caller's routing decision. Body suppression, the framing rules below, and `isHeadRequest()` are unchanged, and the same suppression now applies on HTTP/2. The "Rewrite at the worker" text below is kept as history.
+
 **Date:** 2026-04-18
 **Branch:** `features/head`
 

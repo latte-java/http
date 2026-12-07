@@ -870,8 +870,9 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   }
 
   /**
-   * Returns the effective HTTP method for this request. This may differ from the original wire method if it was
-   * rewritten via {@link #setMethod(HTTPMethod)} (e.g. the server's HEAD-to-GET rewrite).
+   * Returns the effective HTTP method for this request. The server never changes it, so a HEAD request reports
+   * {@code HEAD}. It differs from the original wire method only if a caller rewrote it via
+   * {@link #setMethod(HTTPMethod)}.
    *
    * @return The HTTP method, or {@code null} if it has not been set.
    */
@@ -882,7 +883,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   /**
    * Sets the effective HTTP method for this request. The first call also fixes the original wire method, which is
    * exposed via {@link #isHeadRequest()}. Subsequent calls update only the effective method and do not affect
-   * {@link #isHeadRequest()}.
+   * {@link #isHeadRequest()}, nor whether the server suppresses the response body.
    *
    * @param method The method to set.
    */
@@ -1295,8 +1296,9 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   /**
    * @return True if the original wire method of this request was HEAD, regardless of any later
-   *     {@link #setMethod(HTTPMethod)} call (e.g., the server's HEAD-to-GET rewrite). Handlers can use this to
-   *     short-circuit body generation while still writing correct response headers.
+   *     {@link #setMethod(HTTPMethod)} call (e.g., a router that dispatches HEAD to its GET handler). The server
+   *     drops the response body for these requests, so handlers can use this to short-circuit body generation while
+   *     still writing correct response headers.
    */
   public boolean isHeadRequest() {
     return originalMethod != null && originalMethod.is(HTTPMethod.HEAD);

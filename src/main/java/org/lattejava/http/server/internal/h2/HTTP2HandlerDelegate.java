@@ -61,6 +61,9 @@ public class HTTP2HandlerDelegate implements Runnable {
       // RFC 9113 §8.1 requires HEADERS to precede DATA frames — the HTTP2OutputProtocol enforces this.
       var protocol = new HTTP2OutputProtocol(response, stream, encoder, writer, connectionSendWindow, peerSettings);
       HTTPOutputStream outputStream = new HTTPOutputStream(configuration, request, response, protocol);
+      // RFC 9110 §9.3.2 — a response to HEAD must not carry content. The HEADERS are emitted as a GET would produce
+      // them and the stream ends with an empty DATA frame.
+      outputStream.setSuppressBody(request.isHeadRequest());
       response.setOutputStream(outputStream);
 
       configuration.getHandler().handle(request, response);
@@ -93,7 +96,9 @@ public class HTTP2HandlerDelegate implements Runnable {
       try {
         response.setStatus(e.getStatus());
         var errorProtocol = new HTTP2OutputProtocol(response, stream, encoder, writer, connectionSendWindow, peerSettings);
-        response.setOutputStream(new HTTPOutputStream(configuration, request, response, errorProtocol));
+        var errorOutputStream = new HTTPOutputStream(configuration, request, response, errorProtocol);
+        errorOutputStream.setSuppressBody(request.isHeadRequest());
+        response.setOutputStream(errorOutputStream);
         response.close();
       } catch (Exception writeEx) {
         logger.log(Level.DEBUG, MessageFormat.format("Failed to write error response for stream [{0}]", stream.streamId()), writeEx);

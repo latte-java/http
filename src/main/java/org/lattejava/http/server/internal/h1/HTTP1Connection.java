@@ -151,11 +151,10 @@ public class HTTP1Connection extends BaseHTTPConnection {
           return;
         }
 
-        // Automatic HEAD handling: dispatch through GET logic but suppress body output. The HTTPRequest captured HEAD as the originalMethod on
-        // the first setMethod call during preamble parsing, so isHeadRequest() remains true even after this rewrite.
-        if (request.getMethod().is(HTTPMethod.HEAD)) {
+        // RFC 9110 §9.3.2 — a response to HEAD must not carry content. The handler still sees HEAD from getMethod(); the framing headers
+        // are computed as a GET would produce them and the body bytes are dropped.
+        if (request.isHeadRequest()) {
           outputStream.setSuppressBody(true);
-          request.setMethod(HTTPMethod.GET);
         }
 
         // Handle the Expect request header. RFC 9110 §10.1.1 — server MUST respond 417 to any expectation it does not support; we only support 100-continue.

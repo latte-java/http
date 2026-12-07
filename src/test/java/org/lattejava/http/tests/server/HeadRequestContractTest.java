@@ -23,13 +23,50 @@ import module org.testng;
 import static org.testng.Assert.*;
 
 /**
- * Tests the public contract for automatic HEAD handling on HTTPRequest and via a full HTTP request.
+ * Tests the public contract for HEAD handling on HTTPRequest and via a full HTTP request.
  *
  * @author Brian Pontarelli
  */
 public class HeadRequestContractTest extends BaseTest {
   @Test
-  public void endToEnd_handlerSeesGETMethodButIsHeadRequestTrue() throws Exception {
+  public void endToEnd_handlerRewritesMethodToGET_bodyStillSuppressed() throws Exception {
+    // Use case: A handler that rewrites a HEAD to GET to reuse its GET logic still has the body dropped, with the
+    // headers a GET would produce.
+    HTTPHandler handler = (req, res) -> {
+      req.setMethod(HTTPMethod.GET);
+      byte[] body = "Hello World".getBytes(StandardCharsets.UTF_8);
+      res.setStatus(200);
+      res.setHeader("X-Effective-Method", req.getMethod().name());
+      res.setHeader("X-Was-Head", Boolean.toString(req.isHeadRequest()));
+      res.setContentLength(body.length);
+      res.getOutputStream().write(body);
+    };
+
+    try (HTTPServer ignore = makeServer("http", handler).start();
+         HttpClient client = HttpClient.newBuilder().connectTimeout(ClientTimeout).build()) {
+
+      HttpRequest request = HttpRequest.newBuilder()
+                                       .uri(URI.create("http://localhost:4242/"))
+                                       .timeout(ClientTimeout)
+                                       .method("HEAD", HttpRequest.BodyPublishers.noBody())
+                                       .build();
+
+      // Send two requests so a body leaked by the first would corrupt the second on the reused connection.
+      for (int i = 0; i < 2; i++) {
+        HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+
+        assertEquals(response.statusCode(), 200);
+        assertEquals(response.headers().firstValue("X-Effective-Method").orElseThrow(), "GET");
+        assertEquals(response.headers().firstValue("X-Was-Head").orElseThrow(), "true");
+        assertEquals(response.headers().firstValue("Content-Length").orElseThrow(), "11");
+        assertEquals(response.body(), "");
+      }
+    }
+  }
+
+  @Test
+  public void endToEnd_handlerSeesHEADMethod() throws Exception {
+    // Use case: The handler observes the HEAD method as sent, on both getMethod() and isHeadRequest().
     HTTPHandler handler = (req, res) -> {
       res.setStatus(200);
       res.setHeader("X-Effective-Method", req.getMethod().name());
@@ -48,21 +85,32 @@ public class HeadRequestContractTest extends BaseTest {
       HttpResponse<Void> response = client.send(request, HttpResponse.BodyHandlers.discarding());
 
       assertEquals(response.statusCode(), 200);
-      assertEquals(response.headers().firstValue("X-Effective-Method").orElseThrow(), "GET",
-          "Handler must observe getMethod() == GET because the worker rewrote HEAD to GET.");
+      assertEquals(response.headers().firstValue("X-Effective-Method").orElseThrow(), "HEAD",
+          "Handler must observe getMethod() == HEAD because the server does not rewrite the method.");
       assertEquals(response.headers().firstValue("X-Was-Head").orElseThrow(), "true",
           "Handler must observe isHeadRequest() == true because originalMethod captured HEAD.");
     }
   }
 
   @Test
+  public void isHeadRequest_trueForHEAD() {
+    // Use case: A HEAD request reports HEAD as its method and reports itself as HEAD.
+    HTTPRequest request = new HTTPRequest();
+    request.setMethod(HTTPMethod.HEAD);
+    assertTrue(request.isHeadRequest());
+    assertEquals(request.getMethod(), HTTPMethod.HEAD);
+  }
+
+  @Test
   public void isHeadRequest_falseByDefault() {
+    // Use case: A request with no method set does not report itself as HEAD.
     HTTPRequest request = new HTTPRequest();
     assertFalse(request.isHeadRequest(), "A freshly created HTTPRequest must not report itself as HEAD.");
   }
 
   @Test
   public void isHeadRequest_falseForOtherMethodsRewrittenToGET() {
+    // Use case: Rewriting the method of a request that did not arrive as HEAD never makes it report as HEAD.
     HTTPRequest request = new HTTPRequest();
     request.setMethod(HTTPMethod.POST);
     request.setMethod(HTTPMethod.GET);
@@ -71,6 +119,7 @@ public class HeadRequestContractTest extends BaseTest {
 
   @Test
   public void isHeadRequest_falseForPlainGET() {
+    // Use case: A GET does not report itself as HEAD.
     HTTPRequest request = new HTTPRequest();
     request.setMethod(HTTPMethod.GET);
     assertFalse(request.isHeadRequest(), "A plain GET must never report as HEAD.");
@@ -78,6 +127,8 @@ public class HeadRequestContractTest extends BaseTest {
 
   @Test
   public void isHeadRequest_trueAfterHEADThenGETRewrite() {
+    // Use case: A caller that rewrites a HEAD to GET changes the effective method while the request still reports as
+    // HEAD.
     HTTPRequest request = new HTTPRequest();
     request.setMethod(HTTPMethod.HEAD);
     request.setMethod(HTTPMethod.GET);
