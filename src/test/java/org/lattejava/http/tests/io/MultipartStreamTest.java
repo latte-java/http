@@ -30,8 +30,8 @@ import static org.testng.Assert.*;
 public class MultipartStreamTest {
   private MultipartFileManager fileManager;
 
-  @AfterTest
-  public void afterTest() {
+  @AfterMethod
+  public void afterMethod() {
     for (var file : fileManager.getTemporaryFiles()) {
       try {
         Files.deleteIfExists(file);
@@ -63,11 +63,146 @@ public class MultipartStreamTest {
         .process(new HashMap<>(), new LinkedList<>());
   }
 
-  @BeforeTest
-  public void beforeTest() {
+  @BeforeMethod
+  public void beforeMethod() {
     var multipartConfiguration = new MultipartConfiguration();
     Path tempDir = Paths.get(multipartConfiguration.getTemporaryFileLocation());
     fileManager = new DefaultMultipartFileManager(tempDir, multipartConfiguration.getTemporaryFilenamePrefix(), multipartConfiguration.getTemporaryFilenameSuffix());
+  }
+
+  @Test
+  public void bufferSizeAtTwiceTheBoundaryLengthIsAccepted() throws IOException {
+    // Use case: A multipart buffer exactly twice the boundary length is the smallest accepted and still parses a body.
+    byte[] boundary = "----WebKitFormBoundaryTWfMVJErBoLURJIe".getBytes();
+    var configuration = new MultipartConfiguration().withMultipartBufferSize(boundary.length * 2);
+    var stream = new MultipartStream(new ByteArrayInputStream("""
+        ------WebKitFormBoundaryTWfMVJErBoLURJIe\r
+        Content-Disposition: form-data; name="foo"\r
+        \r
+        bar\r
+        ------WebKitFormBoundaryTWfMVJErBoLURJIe--""".getBytes()), boundary, fileManager, configuration);
+
+    Map<String, List<String>> parameters = new HashMap<>();
+    stream.process(parameters, new LinkedList<>());
+    assertEquals(parameters.get("foo"), List.of("bar"));
+  }
+
+  @Test
+  public void bufferSizeSmallerThanTwiceTheBoundaryLengthIsRejected() {
+    // Use case: A multipart buffer one byte smaller than twice the boundary length is rejected when the stream is
+    // built.
+    byte[] boundary = "----WebKitFormBoundaryTWfMVJErBoLURJIe".getBytes();
+    var configuration = new MultipartConfiguration().withMultipartBufferSize(boundary.length * 2 - 1);
+
+    var e = expectThrows(IllegalArgumentException.class,
+        () -> new MultipartStream(new ByteArrayInputStream(new byte[0]), boundary, fileManager, configuration));
+    assertEquals(e.getMessage(),
+        "The buffer size specified for the MultipartStream is too small. Must be double the boundary length.");
+  }
+
+  @Test
+  public void emptyBody() {
+    // Use case: An empty multipart body is rejected as a parse error before any part is read.
+    assertProcessFails("", new MultipartConfiguration(), "Invalid multipart body. The body is empty.");
+  }
+
+  @Test
+  public void fileCountAtMaximumIsAccepted() throws IOException {
+    // Use case: A body with exactly the maximum number of files is accepted and every file is returned.
+    List<FileInfo> files = new ArrayList<>();
+    var configuration = new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Allow)
+                                                    .withMaxFileCount(3);
+    process(filesBody(3), configuration, new HashMap<>(), files);
+    assertEquals(files.size(), 3);
+  }
+
+  @Test
+  public void fileCountUnlimited() throws IOException {
+    // Use case: Disabling the file count limit accepts more files than the default maximum allows.
+    var configuration = new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Allow);
+    int count = configuration.getMaxFileCount() + 1;
+
+    List<FileInfo> files = new ArrayList<>();
+    process(filesBody(count), configuration.withMaxFileCount(-1), new HashMap<>(), files);
+    assertEquals(files.size(), count);
+  }
+
+  @Test
+  public void fileSizeAtMaximumIsAccepted() throws IOException {
+    // Use case: A file exactly the maximum file size is accepted and written to disk intact.
+    String contents = "X".repeat(1024);
+    List<FileInfo> files = new ArrayList<>();
+    var configuration = new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Allow)
+                                                    .withMaxFileSize(1024);
+    process(fileBody(contents), configuration, new HashMap<>(), files);
+
+    assertEquals(files.size(), 1);
+    assertEquals(Files.readString(files.getFirst().file()), contents);
+  }
+
+  @Test
+  public void fileSizeOverMaximumIsRejected() {
+    // Use case: A file one byte over the maximum file size is rejected with a content too large error.
+    var configuration = new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Allow)
+                                                    .withMaxFileSize(1023);
+    var e = expectThrows(ContentTooLargeException.class,
+        () -> process(fileBody("X".repeat(1024)), configuration, new HashMap<>(), new ArrayList<>()));
+    assertEquals(e.getMessage(), "The maximum size of a single file in a multipart stream has been exceeded. The maximum file size is [1023] bytes.");
+  }
+
+  @Test
+  public void fileSizeOverMaximumIsRejectedWhenUploadsAreIgnored() {
+    // Use case: The maximum file size still applies when the upload policy ignores files instead of storing them.
+    var configuration = new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Ignore)
+                                                    .withMaxFileSize(1023);
+    var e = expectThrows(ContentTooLargeException.class,
+        () -> process(fileBody("X".repeat(1024)), configuration, new HashMap<>(), new ArrayList<>()));
+    assertEquals(e.getMessage(), "The maximum size of a single file in a multipart stream has been exceeded. The maximum file size is [1023] bytes.");
+    assertEquals(fileManager.getTemporaryFiles(), List.of());
+  }
+
+  @Test
+  public void invalidBytesAfterBoundary() {
+    // Use case: A boundary followed by anything other than CRLF or a closing double dash is rejected as a parse error.
+    assertProcessFails("""
+            ------WebKitFormBoundaryTWfMVJErBoLURJIeXX\r
+            Content-Disposition: form-data; name="foo"\r
+            \r
+            bar\r
+            ------WebKitFormBoundaryTWfMVJErBoLURJIe--""",
+        new MultipartConfiguration(), "Unexpected characters [XX] follow a boundary.");
+  }
+
+  @Test
+  public void missingContentDisposition() {
+    // Use case: A part without a Content-Disposition header is rejected as a parse error.
+    assertProcessFails("""
+            ------WebKitFormBoundaryTWfMVJErBoLURJIe\r
+            Content-Type: text/plain\r
+            \r
+            bar\r
+            ------WebKitFormBoundaryTWfMVJErBoLURJIe--""",
+        new MultipartConfiguration(), "Invalid multipart body. A part is missing a [Content-Disposition] header.");
+  }
+
+  @Test
+  public void missingName() {
+    // Use case: A part whose Content-Disposition has no name parameter is rejected as a parse error.
+    assertProcessFails("""
+            ------WebKitFormBoundaryTWfMVJErBoLURJIe\r
+            Content-Disposition: form-data; filename="foo.jpg"\r
+            \r
+            bar\r
+            ------WebKitFormBoundaryTWfMVJErBoLURJIe--""",
+        new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Allow),
+        "Invalid multipart body. A part is missing a name parameter in the [Content-Disposition] header.");
+  }
+
+  @Test
+  public void noBoundary() {
+    // Use case: A non-empty body that never contains the boundary is rejected as a parse error.
+    assertProcessFails("This body is long enough to search but it never contains the multipart boundary at all.",
+        new MultipartConfiguration(), "Invalid multipart body. The body doesn't contain any boundaries.");
   }
 
   @Test
@@ -276,6 +411,39 @@ public class MultipartStreamTest {
     } catch (ParseException e) {
       assertEquals(e.getMessage(), "Invalid multipart body. Ran out of data while processing.");
     }
+  }
+
+  private void assertProcessFails(String body, MultipartConfiguration configuration, String expectedMessage) {
+    var e = expectThrows(ParseException.class, () -> process(body, configuration, new HashMap<>(), new ArrayList<>()));
+    assertEquals(e.getMessage(), expectedMessage);
+  }
+
+  private String fileBody(String contents) {
+    return """
+        ------WebKitFormBoundaryTWfMVJErBoLURJIe\r
+        Content-Disposition: form-data; name="file"; filename="foo.jpg"\r
+        \r
+        {contents}\r
+        ------WebKitFormBoundaryTWfMVJErBoLURJIe--""".replace("{contents}", contents);
+  }
+
+  private String filesBody(int count) {
+    StringBuilder body = new StringBuilder();
+    for (int i = 0; i < count; i++) {
+      body.append("------WebKitFormBoundaryTWfMVJErBoLURJIe\r\n")
+          .append("Content-Disposition: form-data; name=\"file\"; filename=\"f").append(i).append(".txt\"\r\n")
+          .append("\r\n")
+          .append("hello\r\n");
+    }
+    body.append("------WebKitFormBoundaryTWfMVJErBoLURJIe--");
+    return body.toString();
+  }
+
+  private void process(String body, MultipartConfiguration configuration, Map<String, List<String>> parameters,
+                       List<FileInfo> files) throws IOException {
+    new MultipartStream(new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8)),
+        "----WebKitFormBoundaryTWfMVJErBoLURJIe".getBytes(), fileManager, configuration)
+        .process(parameters, files);
   }
 
   public static class PartInputStream extends InputStream {

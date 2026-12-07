@@ -28,6 +28,83 @@ import static org.testng.Assert.*;
  * @author Daniel DeGroff
  */
 public class HTTPInputStreamTest extends BaseTest {
+  private static final String KeepAliveOK = """
+      HTTP/1.1 200 \r
+      connection: keep-alive\r
+      content-length: 0\r
+      \r
+      """;
+
+  @Test
+  public void drain_atMaximum() throws Exception {
+    // Use case: An unread body exactly the size of the drain limit is fully drained and the byte count is returned.
+    var stream = unreadBody(1024, 1024);
+    assertEquals(stream.drain(), 1024);
+    assertEquals(stream.drain(), 0);
+  }
+
+  @Test
+  public void drain_overMaximum() throws Exception {
+    // Use case: An unread body one byte over the drain limit stops the drain with a too many bytes to drain error.
+    var stream = unreadBody(1025, 1024);
+    var e = expectThrows(TooManyBytesToDrainException.class, stream::drain);
+    assertEquals(e.getMaximumDrainedBytes(), 1024);
+    assertEquals(e.getDrainedBytes(), 1025);
+  }
+
+  @Test
+  public void drain_socket_atMaximum() throws Exception {
+    // Use case: When a handler ignores a body exactly the size of the drain limit, the server drains it and the
+    // keep-alive connection serves the next request.
+    try (var ignore = makeDrainServer().start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+
+      // Send a body the handler never reads.
+      socket.getOutputStream().write(postWithBody(1024));
+      assertHTTPResponseEquals(socket, KeepAliveOK);
+
+      // The same connection still handles a request.
+      byte[] get = "GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n".getBytes(StandardCharsets.UTF_8);
+      socket.getOutputStream().write(get);
+      assertHTTPResponseEquals(socket, KeepAliveOK);
+    }
+  }
+
+  @Test
+  public void drain_socket_overMaximum() throws Exception {
+    // Use case: When a handler ignores a body larger than the drain limit, the response is still sent and then the
+    // server closes the connection.
+    try (var ignore = makeDrainServer().start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+
+      // Send a body the handler never reads.
+      socket.getOutputStream().write(postWithBody(1025));
+      assertHTTPResponseEquals(socket, KeepAliveOK);
+
+      // The server closed the connection instead of reusing it.
+      assertEquals(socket.getInputStream().read(), -1);
+    }
+  }
+
+  @Test
+  public void read_gzip_decompressedAtMaximum() throws Exception {
+    // Use case: A compressed body that inflates to exactly the maximum request size is read in full.
+    var stream = compressedBody(gzip(new byte[64 * 1024]), 64 * 1024);
+    assertEquals(stream.readAllBytes().length, 64 * 1024);
+  }
+
+  @Test
+  public void read_gzip_decompressedOverMaximum() throws Exception {
+    // Use case: A small compressed body that inflates past the maximum request size is rejected while it is read, even
+    // though its Content-Length is under the limit.
+    byte[] compressed = gzip(new byte[64 * 1024 + 1]);
+    assertTrue(compressed.length < 64 * 1024);
+
+    var stream = compressedBody(compressed, 64 * 1024);
+    var e = expectThrows(ContentTooLargeException.class, stream::readAllBytes);
+    assertEquals(e.getMessage(), "The maximum request size has been exceeded. The maximum request size is [65536] bytes.");
+  }
+
   @Test(dataProvider = "contentEncoding")
   public void read_chunked_withPushback(String contentEncoding) throws Exception {
     // Ensure that when we read a chunked encoded body that the InputStream returns the correct number of bytes read even when
@@ -91,6 +168,40 @@ public class HTTPInputStreamTest extends BaseTest {
 
     byte[] bytes = out.toByteArray();
     assertReadWithPushback(bytes, content, contentLength, nextRequestBytes, request);
+  }
+
+  private HTTPInputStream compressedBody(byte[] compressed, long maximumContentLength) {
+    HTTPRequest request = new HTTPRequest();
+    request.setHeader(HTTPValues.Headers.ContentEncoding, HTTPValues.ContentEncodings.Gzip);
+    request.setHeader(HTTPValues.Headers.ContentLength, compressed.length + "");
+    var pushback = new PushbackInputStream(new ByteArrayInputStream(compressed), null);
+    return new HTTPInputStream(new HTTPServerConfiguration(), request, pushback, maximumContentLength);
+  }
+
+  private HTTPServer makeDrainServer() {
+    // The handler never reads the request body, so the server must drain it.
+    return makeServer("http", (_, res) -> res.setStatus(200))
+        .withMaximumBytesToDrain(1024)
+        .withSendDateHeader(false);
+  }
+
+  private byte[] postWithBody(int length) {
+    String request = """
+        POST / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Type: text/plain\r
+        Content-Length: {length}\r
+        \r
+        """.replace("{length}", length + "");
+    return (request + "X".repeat(length)).getBytes(StandardCharsets.UTF_8);
+  }
+
+  private HTTPInputStream unreadBody(int length, int maximumBytesToDrain) {
+    HTTPRequest request = new HTTPRequest();
+    request.setHeader(HTTPValues.Headers.ContentLength, length + "");
+    var pushback = new PushbackInputStream(new ByteArrayInputStream(new byte[length]), null);
+    var configuration = new HTTPServerConfiguration().withMaximumBytesToDrain(maximumBytesToDrain);
+    return new HTTPInputStream(configuration, request, pushback, -1);
   }
 
   private void assertReadWithPushback(byte[] bytes, String content, int contentLength, byte[] pushedBackBytes, HTTPRequest request)

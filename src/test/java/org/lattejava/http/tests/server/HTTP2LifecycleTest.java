@@ -21,20 +21,6 @@ import static org.testng.Assert.*;
  */
 public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
   /**
-   * Minimal HPACK block representing a valid GET / over HTTP/2: {@code :method GET}, {@code :path /},
-   * {@code :scheme http}, {@code :authority localhost}. Copied from {@code HTTP2RawFrameTest} so post-HEADERS logic
-   * (stream open, response) can be exercised without an HPACK encoder.
-   */
-  private static final byte[] MINIMAL_HPACK_GET = {
-      (byte) 0x82,                          // :method: GET
-      (byte) 0x84,                          // :path: /
-      (byte) 0x86,                          // :scheme: http
-      // :authority: localhost (literal with indexing, name from static table index 1)
-      (byte) 0x41, 0x09,
-      'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'
-  };
-
-  /**
    * A client that half-closes (sends FIN but keeps reading) makes the server reader see EOF without a GOAWAY. The old
    * code answered with SEVERE + GOAWAY(INTERNAL_ERROR); the fix must close quietly, so {@code readUntilGoaway} returns
    * {@code -1} on the plain EOF rather than a GOAWAY error code.
@@ -83,11 +69,13 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
    * Slow-reader variant (b): the client opens a request but never sends END_STREAM, holding the
    * {@code readingRequest()} gate open, then drips PINGs. Stream-0 traffic proves the transport works but never counts
    * toward the read floor, so the read rate stays far below {@code minimumReadThroughput} and the reaper must evict
-   * after the grace. A GOAWAY (ENHANCE_YOUR_CALM) or a plain close is acceptable; either way the connection must be
-   * gone within the bound.
+   * after the grace. The eviction sends GOAWAY(ENHANCE_YOUR_CALM) and closes; because the client keeps writing PINGs,
+   * the close can reset the socket before the GOAWAY is read, so a clean EOF or reset is also accepted. A malformed or
+   * truncated frame is not.
    */
   @Test(groups = "timeouts")
   public void dripPingWithOpenRequestIsEvicted() throws Exception {
+    // Use case: A client that holds a request open and only sends PINGs is evicted for slow reading within the bound.
     try (var server = h2cServer(cfg -> cfg.withKeepAliveTimeoutDuration(Duration.ofSeconds(30)))) {
       Socket socket = openH2CConnection(server.getActualPort());
       var out = socket.getOutputStream();
@@ -101,8 +89,8 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
 
       long start = System.currentTimeMillis();
       long lastPing = 0;
-      boolean closed = false;
-      while (System.currentTimeMillis() - start < 8_000) {
+      String outcome = null;
+      while (outcome == null && System.currentTimeMillis() - start < 8_000) {
         long now = System.currentTimeMillis();
         if (now - lastPing >= 300) {
           try {
@@ -110,26 +98,26 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
             out.write(new byte[8]);
             out.flush();
           } catch (IOException e) {
-            closed = true; // The server closed under us while we were writing a PING.
+            outcome = "write failed"; // The server closed under us while we were writing a PING.
             break;
           }
           lastPing = now;
         }
         socket.setSoTimeout(300);
         try {
-          int[] header = readFrameHeader(in);
-          in.readNBytes(header[3]);
-          if (header[0] == 0x7) {
-            closed = true; // GOAWAY
-            break;
+          Frame frame = readFrameOrEof(in);
+          if (frame == null) {
+            outcome = "EOF";
+          } else if (frame.type() == 0x7) {
+            assertEquals(goawayErrorCode(frame.payload()), 0xb, "Slow-reader eviction must be GOAWAY(ENHANCE_YOUR_CALM)");
+            outcome = "GOAWAY";
           }
         } catch (SocketTimeoutException ignore) {
-        } catch (EOFException | AssertionError e) {
-          closed = true; // Plain close.
-          break;
+        } catch (SocketException e) {
+          outcome = "reset";
         }
       }
-      assertTrue(closed, "Drip-PING with an open request must be evicted within the bound");
+      assertNotNull(outcome, "Drip-PING with an open request must be evicted within the bound");
       socket.close();
     }
   }
@@ -219,6 +207,8 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
    */
   @Test(groups = "timeouts")
   public void maxConnectionAgeClosesGracefully() throws Exception {
+    // Use case: A connection kept busy with PINGs past its maximum age is closed with a graceful GOAWAY at about that
+    // age.
     try (var server = h2cServer(cfg -> cfg.withKeepAliveTimeoutDuration(Duration.ofSeconds(30))
                                           .withMaxConnectionAgeDuration(Duration.ofSeconds(1)))) {
       Socket socket = openH2CConnection(server.getActualPort());
@@ -242,15 +232,15 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
         }
         socket.setSoTimeout(300);
         try {
-          int[] header = readFrameHeader(in);
-          byte[] payload = in.readNBytes(header[3]);
-          if (header[0] == 0x7) { // GOAWAY: last 4 bytes of the 8-byte prefix are the error code.
-            code = ((payload[4] & 0xFF) << 24) | ((payload[5] & 0xFF) << 16) | ((payload[6] & 0xFF) << 8) | (payload[7] & 0xFF);
+          Frame frame = readFrameOrEof(in);
+          if (frame == null) {
+            break; // Closed without a GOAWAY; the assertion below reports it.
+          }
+          if (frame.type() == 0x7) {
+            code = goawayErrorCode(frame.payload());
             break;
           }
         } catch (SocketTimeoutException ignore) {
-        } catch (EOFException | AssertionError e) {
-          break;
         }
       }
       long elapsed = System.currentTimeMillis() - start;
@@ -425,6 +415,25 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
       // Drain until the server closes.
     }
     return -1;
+  }
+
+  /**
+   * Reads one whole frame. Returns {@code null} on a clean EOF at a frame boundary and fails on a truncated header or
+   * payload, so a malformed close is never mistaken for an orderly one.
+   */
+  private Frame readFrameOrEof(InputStream in) throws Exception {
+    byte[] h = in.readNBytes(9);
+    if (h.length == 0) {
+      return null;
+    }
+    assertEquals(h.length, 9, "Truncated frame header");
+    int length = ((h[0] & 0xFF) << 16) | ((h[1] & 0xFF) << 8) | (h[2] & 0xFF);
+    byte[] payload = in.readNBytes(length);
+    assertEquals(payload.length, length, "Truncated frame payload");
+    return new Frame(h[3] & 0xFF, payload);
+  }
+
+  private record Frame(int type, byte[] payload) {
   }
 
   /**

@@ -5,6 +5,7 @@
 package org.lattejava.http.tests.server;
 
 import module java.base;
+import module org.lattejava.http;
 
 import static org.testng.Assert.*;
 
@@ -13,6 +14,27 @@ import static org.testng.Assert.*;
  * level. Hoisted from per-class copies so protocol changes (e.g. the handshake-flight composition) are edited once.
  */
 public abstract class BaseHTTP2RawTest extends BaseTest {
+  /** Minimal HPACK GET: {@code :method GET}, {@code :path /}, {@code :scheme http}, {@code :authority localhost}. */
+  protected static final byte[] MINIMAL_HPACK_GET = {
+      (byte) 0x82,                          // :method: GET
+      (byte) 0x84,                          // :path: /
+      (byte) 0x86,                          // :scheme: http
+      // :authority: localhost (literal with indexing, name from static table index 1)
+      (byte) 0x41, 0x09,
+      'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'
+  };
+
+  /** A cleartext loopback listener on an OS-assigned port that sniffs for the h2c prior-knowledge preface. */
+  protected static HTTPListenerConfiguration sniffListener() {
+    return new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+  }
+
+  /** Decodes the error code from a GOAWAY payload. */
+  protected static int goawayErrorCode(byte[] payload) {
+    assertTrue(payload.length >= 8, "GOAWAY payload too short [" + payload.length + "]");
+    return ((payload[4] & 0xFF) << 24) | ((payload[5] & 0xFF) << 16) | ((payload[6] & 0xFF) << 8) | (payload[7] & 0xFF);
+  }
+
   /**
    * Open an h2c prior-knowledge connection and return the socket after the handshake is complete (server SETTINGS and
    * SETTINGS ACK have been drained).
@@ -39,6 +61,47 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
         return sock; // SETTINGS ACK — handshake complete.
       }
     }
+  }
+
+  /**
+   * Sends a PING and drains inbound frames until its ACK arrives. Fails on a GOAWAY or EOF first, so a passing call
+   * proves the server is still serving the connection.
+   */
+  protected void assertPingAcked(Socket sock) throws Exception {
+    var out = sock.getOutputStream();
+    writeFrameHeader(out, 8, 0x6 /* PING */, 0, 0);
+    out.write(new byte[8]);
+    out.flush();
+    awaitFrame(sock.getInputStream(), 0x6, 0x1);
+  }
+
+  /**
+   * Drains inbound frames until one of {@code type} with every bit of {@code flagMask} set arrives, and returns its
+   * payload. Fails if a GOAWAY arrives first (unless GOAWAY is the awaited type) or the connection closes.
+   */
+  protected byte[] awaitFrame(InputStream in, int type, int flagMask) throws Exception {
+    while (true) {
+      int[] header = readFrameHeader(in);
+      byte[] payload = in.readNBytes(header[3]);
+      assertEquals(payload.length, header[3], "EOF while reading a frame payload");
+      if (header[0] == type && (header[1] & flagMask) == flagMask) {
+        return payload;
+      }
+      if (header[0] == 0x7) {
+        fail("Expected frame type [" + type + "] but got GOAWAY with error code [" + goawayErrorCode(payload) + "]");
+      }
+    }
+  }
+
+  /**
+   * Drains inbound frames until GOAWAY arrives and returns {lastStreamId, errorCode}. Fails if the connection closes
+   * first.
+   */
+  protected int[] readGoaway(InputStream in) throws Exception {
+    byte[] payload = awaitFrame(in, 0x7, 0);
+    int code = goawayErrorCode(payload);
+    int lastStreamId = ((payload[0] & 0x7F) << 24) | ((payload[1] & 0xFF) << 16) | ((payload[2] & 0xFF) << 8) | (payload[3] & 0xFF);
+    return new int[]{lastStreamId, code};
   }
 
   /** Reads one 9-byte frame header; returns {type, flags, streamId, length}. */

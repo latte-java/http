@@ -76,4 +76,34 @@ public class HTTP2H2cPriorKnowledgeTest extends BaseTest {
       assertEquals(frameHeader[3], 0x4, "First server frame should be SETTINGS (type 0x4)");
     }
   }
+
+  @Test
+  public void h2_preface_on_non_sniff_cleartext_listener_is_dropped() throws Exception {
+    // Use case: The HTTP/2 preface sent to a cleartext listener without protocol sniffing is closed without any
+    // response bytes and the handler never runs.
+    AtomicBoolean handlerRan = new AtomicBoolean();
+    HTTPHandler handler = (req, res) -> {
+      handlerRan.set(true);
+      res.setStatus(200);
+    };
+
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0);
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = new Socket("127.0.0.1", server.getActualPort())) {
+      var out = sock.getOutputStream();
+      out.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+      out.write(new byte[]{0, 0, 0, 0x4, 0, 0, 0, 0, 0});
+      out.flush();
+
+      sock.setSoTimeout(5000);
+      int total = 0;
+      try {
+        total = sock.getInputStream().readAllBytes().length;
+      } catch (SocketException e) {
+        // A reset after the server closed with our bytes unread still proves nothing was served.
+      }
+      assertEquals(total, 0, "Expected the connection to close without a response");
+      assertFalse(handlerRan.get(), "The handler must not run for a protocol mismatch");
+    }
+  }
 }

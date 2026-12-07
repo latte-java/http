@@ -49,4 +49,46 @@ public class ThroughputTest {
     t.resetWrite();
     assertEquals(t.writeThroughput(System.currentTimeMillis()), Long.MAX_VALUE);
   }
+
+  @Test
+  public void writeThroughput_beforeAnyWrite() {
+    // Use case: Before anything has been written, write throughput reports no measurement.
+    var t = new Throughput(0, 0);
+    assertEquals(t.writeThroughput(System.currentTimeMillis()), Long.MAX_VALUE);
+  }
+
+  @Test
+  public void writeThroughput_delayBoundary() {
+    // Use case: Write throughput is withheld until the calculation delay has fully elapsed and is reported from that
+    // instant on.
+    var t = new Throughput(0, 1_000);
+    t.wrote(5_000);
+    long first = t.lastWroteInstant();
+
+    assertEquals(t.writeThroughput(first + 999), Long.MAX_VALUE);
+    assertEquals(t.writeThroughput(first + 1_000), 5_000);
+  }
+
+  @Test
+  public void writeThroughput_math() {
+    // Use case: Write throughput is the total bytes written per second since the first write, measured to the given
+    // instant and rounded to the nearest whole byte.
+    var t = new Throughput(0, 0);
+    t.wrote(1_000);
+    long first = t.lastWroteInstant();
+    t.wrote(1_000);
+
+    // Total bytes written are divided by the time since the first write, not the last.
+    assertEquals(t.writeThroughput(first + 3_000), 667);
+    assertEquals(t.writeThroughput(first + 6_000), 333);
+  }
+
+  @Test
+  public void writeThroughput_noElapsedTime() {
+    // Use case: With no delay and no elapsed time since the first write, the rate is reported as unbounded rather than
+    // failing on a zero duration.
+    var t = new Throughput(0, 0);
+    t.wrote(1_000);
+    assertEquals(t.writeThroughput(t.lastWroteInstant()), Long.MAX_VALUE);
+  }
 }

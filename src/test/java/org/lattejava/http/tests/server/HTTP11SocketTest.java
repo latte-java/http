@@ -19,6 +19,8 @@ import module java.base;
 import module org.lattejava.http;
 import module org.testng;
 
+import static org.testng.Assert.*;
+
 /**
  * Tests the HTTP server by writing directly to the server and reading using sockets to test lower level semantics.
  *
@@ -245,6 +247,158 @@ public class HTTP11SocketTest extends BaseSocketTest {
         content-length: 0\r
         \r
         """);
+  }
+
+  @DataProvider
+  public Object[][] headerSizeBoundary() {
+    return new Object[][]{
+        // Maximum header size relative to the preamble length, expected response
+        {0, """
+            HTTP/1.1 200 \r
+            connection: keep-alive\r
+            content-length: 0\r
+            \r
+            """},
+        {-1, """
+            HTTP/1.1 431 \r
+            connection: close\r
+            content-length: 0\r
+            \r
+            """}
+    };
+  }
+
+  @Test(dataProvider = "headerSizeBoundary")
+  public void header_size_at_max_boundary(int maximumRelativeToPreamble, String expectedResponse) throws Exception {
+    // Use case: A preamble exactly as long as the configured maximum header size is served, and the same preamble is
+    // rejected with 431 once the maximum is one byte smaller.
+    String request = "GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n";
+    int preambleLength = request.getBytes(StandardCharsets.UTF_8).length;
+
+    withRequest(request)
+        .withMaxRequestHeaderSize(preambleLength + maximumRelativeToPreamble)
+        .expectResponse(expectedResponse);
+  }
+
+  @DataProvider
+  public Object[][] rejectedRequests() {
+    return new Object[][]{
+        // Why the request is rejected, the request, expected status
+        {"identity is not a supported content coding", """
+            POST / HTTP/1.1\r
+            Host: cyberdyne-systems.com\r
+            Content-Encoding: identity\r
+            Content-Length: {contentLength}\r
+            \r
+            {body}""", 415},
+        {"one unsupported member fails a content coding list", """
+            POST / HTTP/1.1\r
+            Host: cyberdyne-systems.com\r
+            Content-Encoding: gzip, br\r
+            Content-Length: {contentLength}\r
+            \r
+            {body}""", 415},
+        {"a Content-Length list of identical values is not collapsed", """
+            POST / HTTP/1.1\r
+            Host: cyberdyne-systems.com\r
+            Content-Length: 5, 5\r
+            \r
+            hello""", 400},
+        {"two Content-Length headers with the same value are not merged", """
+            POST / HTTP/1.1\r
+            Host: cyberdyne-systems.com\r
+            Content-Length: {contentLength}\r
+            Content-Length: {contentLength}\r
+            \r
+            {body}""", 400},
+        {"DEL is not a field-value character", "GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nX-Bad: a\u007Fb\r\n\r\n", 400},
+        {"the request target must be ASCII", "GET /caf\u00e9 HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n", 400}
+    };
+  }
+
+  @Test(dataProvider = "rejectedRequests")
+  public void invalid_request_rejected(String reason, String request, int expectedStatus) throws Exception {
+    // Use case: A request the parser or validator does not accept gets the matching error status, the connection is
+    // closed, and the handler never runs.
+    withRequest(request)
+        .withHandler((req, res) -> fail("The handler should not be called"))
+        .expectResponse("HTTP/1.1 " + expectedStatus + " \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+  }
+
+  @Test
+  public void content_encoding_stacked_gzip_decoded() throws Exception {
+    // Use case: A body encoded twice with the same supported coding is decoded once per listed coding, so the handler
+    // reads the original bytes.
+    String text = "These pretzels are making me thirsty.";
+    var received = new AtomicReference<String>();
+    HTTPHandler handler = (req, res) -> {
+      received.set(new String(req.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+      res.setStatus(200);
+    };
+
+    try (var ignore = makeServer("http", handler).withSendDateHeader(false).start();
+         var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+
+      // Send a body gzipped twice, listing gzip twice.
+      byte[] payload = gzip(gzip(text.getBytes(StandardCharsets.UTF_8)));
+      String preamble = "POST / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nContent-Encoding: gzip, gzip\r\n"
+          + "Content-Length: " + payload.length + "\r\nConnection: close\r\n\r\n";
+      var out = socket.getOutputStream();
+      out.write(preamble.getBytes(StandardCharsets.US_ASCII));
+      out.write(payload);
+      out.flush();
+
+      // The request succeeds and the handler saw the fully decoded body.
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+      assertEquals(response, "HTTP/1.1 200 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+      assertEquals(received.get(), text);
+    }
+  }
+
+  @Test
+  public void content_encoding_without_body_accepted() throws Exception {
+    // Use case: A supported Content-Encoding on a request with no body is accepted and the handler reads an empty
+    // body.
+    var bodyLength = new AtomicInteger(-1);
+    withRequest("""
+        GET / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Encoding: gzip\r
+        \r
+        """
+    ).withHandler((req, res) -> {
+      bodyLength.set(req.getInputStream().readAllBytes().length);
+      res.setStatus(200);
+    }).expectResponse("""
+        HTTP/1.1 200 \r
+        connection: keep-alive\r
+        content-length: 0\r
+        \r
+        """);
+    assertEquals(bodyLength.get(), 0);
+  }
+
+  @Test
+  public void content_length_max_long_accepted() throws Exception {
+    // Use case: The largest Content-Length that fits in a long passes validation and reaches the handler unchanged.
+    var contentLength = new AtomicReference<Long>();
+    HTTPHandler handler = (req, res) -> {
+      contentLength.set(req.getContentLength());
+      res.setStatus(200);
+    };
+
+    try (var ignore = makeServer("http", handler).withSendDateHeader(false).start();
+         var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+
+      // Declare the body length but never send it; the handler does not read the body.
+      String request = "POST / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nContent-Length: " + Long.MAX_VALUE
+          + "\r\nConnection: close\r\n\r\n";
+      String response = sendAndReadUntilClose(socket, request);
+      assertEquals(response, "HTTP/1.1 200 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+      assertEquals(contentLength.get(), Long.valueOf(Long.MAX_VALUE));
+    }
   }
 
   /**
@@ -544,6 +698,25 @@ public class HTTP11SocketTest extends BaseSocketTest {
             """);
   }
 
+  @Test
+  public void header_value_obs_text_accepted() throws Exception {
+    // Use case: Bytes at or above 0x80 (obs-text) are accepted in a header value and the handler sees them decoded as
+    // UTF-8.
+    var value = new AtomicReference<String>();
+    withRequest("GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nX-Name: café\r\n\r\n")
+        .withHandler((req, res) -> {
+          value.set(req.getHeader("X-Name"));
+          res.setStatus(200);
+        })
+        .expectResponse("""
+            HTTP/1.1 200 \r
+            connection: keep-alive\r
+            content-length: 0\r
+            \r
+            """);
+    assertEquals(value.get(), "café");
+  }
+
   /**
    * Header exceeding the maximum request header size.
    * <p>
@@ -677,7 +850,7 @@ public class HTTP11SocketTest extends BaseSocketTest {
     // - The above-mentioned RFC does indicate we should account for this - Long.MAX_VALUE is 2^63 - 1, which seems like a reasonable limit.
 
     // Too large, we will take a NumberFormatException and set this value to null in the request.
-    // - So as it is written, we won't return the user an error, but we will assume that a body is not present.
+    // - The validator treats a Content-Length header that did not parse as invalid and returns 400.
     withRequest(("""
         GET / HTTP/1.1\r
         Host: cyberdyne-systems.com\r

@@ -12,7 +12,7 @@ import org.lattejava.http.server.internal.h2.HTTP2Settings;
 
 import static org.testng.Assert.*;
 
-public class HTTP2SettingsTest {
+public class HTTP2SettingsTest extends BaseHTTP2RawTest {
   @Test
   public void defaults_match_rfc() {
     HTTP2Settings s = HTTP2Settings.defaults();
@@ -84,5 +84,118 @@ public class HTTP2SettingsTest {
     assertEquals(parsed.maxFrameSize(), 32768);
     assertEquals(parsed.maxHeaderListSize(), 16384);
     assertEquals(parsed.enablePush(), 0); // server never pushes
+  }
+
+  @DataProvider
+  public Object[][] settingsAtMaximum() {
+    return new Object[][]{
+        {"HEADER_TABLE_SIZE", 0x1, Integer.MAX_VALUE},
+        {"MAX_CONCURRENT_STREAMS", 0x3, Integer.MAX_VALUE},
+        {"MAX_FRAME_SIZE", 0x5, 16_777_215},
+        {"MAX_HEADER_LIST_SIZE", 0x6, Integer.MAX_VALUE}
+    };
+  }
+
+  @Test(dataProvider = "settingsAtMaximum")
+  public void mid_connection_setting_at_maximum_is_acknowledged(String name, int id, int value) throws Exception {
+    // Use case: A mid-connection SETTINGS carrying a parameter at the largest value the server accepts is acknowledged
+    // and the connection keeps serving.
+    try (var server = makeServer("http", (req, res) -> res.setStatus(200), sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      writeSetting(sock.getOutputStream(), id, value);
+      awaitFrame(sock.getInputStream(), 0x4, 0x1 /* ACK */);
+      assertPingAcked(sock);
+    }
+  }
+
+  @DataProvider
+  public Object[][] settingsAboveMaximum() {
+    return new Object[][]{
+        {"HEADER_TABLE_SIZE", 0x1, 0x8000_0000},
+        {"MAX_CONCURRENT_STREAMS", 0x3, 0x8000_0000},
+        {"MAX_FRAME_SIZE", 0x5, 16_777_216},
+        {"MAX_HEADER_LIST_SIZE", 0x6, 0x8000_0000}
+    };
+  }
+
+  @Test(dataProvider = "settingsAboveMaximum")
+  public void mid_connection_setting_above_maximum_triggers_protocol_error(String name, int id, int value)
+      throws Exception {
+    // Use case: A mid-connection SETTINGS carrying a parameter one past the largest value the server accepts is a
+    // connection PROTOCOL_ERROR.
+    try (var server = makeServer("http", (req, res) -> res.setStatus(200), sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      writeSetting(sock.getOutputStream(), id, value);
+      int code = readGoaway(sock.getInputStream())[1];
+      assertEquals(code, 0x1, "Expected GOAWAY(PROTOCOL_ERROR=0x1) for " + name + "; got: " + code);
+    }
+  }
+
+  @Test
+  public void initial_window_size_decrease_shrinks_open_stream_send_window() throws Exception {
+    // Use case: Lowering INITIAL_WINDOW_SIZE mid-connection shrinks the send window of an already-open stream, so the
+    // response stalls at the new window until the client grants more credit.
+    int smallWindow = 10;
+    int bodyLength = 100;
+    CountDownLatch release = new CountDownLatch(1);
+    HTTPHandler handler = (req, res) -> {
+      try {
+        release.await(10, TimeUnit.SECONDS);
+      } catch (InterruptedException ignore) {
+      }
+      res.setStatus(200);
+      res.getOutputStream().write(new byte[bodyLength]);
+      res.getOutputStream().close();
+    };
+    try (var server = makeServer("http", handler, sniffListener()).withCompressByDefault(false).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+      sock.setSoTimeout(5000);
+      // Open stream 1; its handler waits before writing.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 | 0x1 /* END_HEADERS|END_STREAM */, 1);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+
+      // Shrink the initial window while the stream is open and wait for the ACK.
+      writeSetting(out, 0x4 /* INITIAL_WINDOW_SIZE */, smallWindow);
+      awaitFrame(in, 0x4, 0x1 /* ACK */);
+
+      // Let the handler write; only the shrunken window's worth of DATA may arrive.
+      release.countDown();
+      int received = 0;
+      while (received < smallWindow) {
+        received += awaitFrame(in, 0x0 /* DATA */, 0).length;
+      }
+      assertEquals(received, smallWindow, "DATA beyond the shrunken stream window was sent");
+      sock.setSoTimeout(500);
+      expectThrows(SocketTimeoutException.class, () -> readFrameHeader(in));
+
+      // Granting the rest of the body's credit lets the response finish.
+      sock.setSoTimeout(5000);
+      writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 1);
+      out.write(new byte[]{0, 0, 0, (byte) (bodyLength - smallWindow)});
+      out.flush();
+      while (true) {
+        int[] header = readFrameHeader(in);
+        assertEquals(in.readNBytes(header[3]).length, header[3]);
+        if (header[0] == 0x0) {
+          received += header[3];
+          if ((header[1] & 0x1) != 0) {
+            break;
+          }
+        }
+      }
+      assertEquals(received, bodyLength);
+    }
+  }
+
+  /** Writes a SETTINGS frame with a single parameter. */
+  private void writeSetting(OutputStream out, int id, int value) throws Exception {
+    writeFrameHeader(out, 6, 0x4 /* SETTINGS */, 0, 0);
+    out.write(new byte[]{(byte) (id >> 8), (byte) id, (byte) (value >> 24), (byte) (value >> 16), (byte) (value >> 8), (byte) value});
+    out.flush();
   }
 }

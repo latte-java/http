@@ -20,14 +20,16 @@ import static org.testng.Assert.*;
  * <p>All tests use raw sockets over h2c prior-knowledge. The {@code openH2CConnection} helper establishes a
  * compliant handshake, and the {@code readUntilGoaway} helper drains frames until GOAWAY arrives.
  *
- * <p>Empty-DATA flood: intentionally omitted. A meaningful DATA flood test requires an open, half-open stream to
- * send DATA on, which substantially complicates test setup (requires a valid HEADERS frame with HPACK encoding first).
- * The empty-DATA rate-limit code path in {@link HTTP2Connection} is exercised by the
- * unit tests in {@link HTTP2RateLimitsTest}. A future plan (Plan F) should add the integration-level coverage.
+ * <p>Each guard also has a boundary test against a small configured threshold: exactly the maximum number of frames in
+ * the window is served, and one more trips the guard. The empty-DATA and stream-level WINDOW_UPDATE floods are sent on
+ * an open stream whose handler waits for a body that never ends.
  *
  * @author Daniel DeGroff
  */
 public class HTTP2SecurityTest extends BaseHTTP2RawTest {
+  /** The small rate-limit threshold the boundary tests configure. */
+  private static final int MAX = 5;
+
   @Test
   public void continuation_flood_triggers_goaway() throws Exception {
     // CVE-2024-27316: many CONTINUATION frames whose cumulative size exceeds MAX_HEADER_LIST_SIZE.
@@ -80,7 +82,8 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
   }
 
   /**
-   * RFC 9113 §8.1.2.6 — a malformed content-length (unparseable or negative) is a stream error of type PROTOCOL_ERROR.
+   * RFC 9113 §8.1.2.6 — an unparseable content-length is a stream error of type PROTOCOL_ERROR (the negative case is
+   * {@link #negative_content_length_yields_rst_stream_protocol_error()}).
    * nghttp2, Caddy, and Apache Traffic Server all treat this consistently. Previously was silently ignored, letting the
    * handler run with {@code declaredContentLength == -1} which disabled DATA-frame overflow protection.
    */
@@ -169,7 +172,7 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
         byte[] minimalHeaders = {
             (byte) 0x82,                                    // :method: GET
             (byte) 0x84,                                    // :path: /
-            (byte) 0x86,                                    // :scheme: https
+            (byte) 0x86,                                    // :scheme: http
             (byte) 0x41, 0x09,                              // :authority: localhost (literal)
             'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'
         };
@@ -226,5 +229,136 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
         assertEquals(errorCode, 0xb, "Expected GOAWAY(ENHANCE_YOUR_CALM=0xb), got: " + errorCode);
       }
     }
+  }
+
+  @Test
+  public void negative_content_length_yields_rst_stream_protocol_error() throws Exception {
+    // Use case: A request whose content-length is negative is reset with PROTOCOL_ERROR, the handler never runs, and
+    // the connection keeps serving.
+    AtomicBoolean handlerRan = new AtomicBoolean();
+    HTTPHandler handler = (req, res) -> {
+      handlerRan.set(true);
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      // POST with a negative content-length (literal with indexing, static name index 28).
+      byte[] headers = new byte[]{
+          (byte) 0x83,
+          (byte) 0x84,
+          (byte) 0x86,
+          (byte) 0x41, 0x09, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't',
+          (byte) 0x5c, 0x02, '-', '1'
+      };
+      writeFrameHeader(out, headers.length, 0x1, 0x4 /* END_HEADERS */, 1);
+      out.write(headers);
+      out.flush();
+
+      sock.setSoTimeout(5000);
+      int code = readUntilRstStream(sock.getInputStream());
+      assertEquals(code, HTTP2ErrorCode.PROTOCOL_ERROR.value, "Expected RST_STREAM(PROTOCOL_ERROR); got [" + code + "]");
+      assertPingAcked(sock);
+      assertFalse(handlerRan.get(), "The handler must not run for a request with a negative content-length");
+    }
+  }
+
+  @DataProvider
+  public Object[][] floodGuards() {
+    return new Object[][]{
+        // Guard, its limit, whether the frames need an open stream, the frame type the server acknowledges each one
+        // with (or -1 for none), the frame
+        {"empty DATA", limit(rl -> rl.withEmptyDataMax(MAX).withEmptyDataWindowMs(60_000)), true, -1,
+            frame((out, i) -> writeFrameHeader(out, 0, 0x0 /* DATA */, 0, 1))},
+        {"stream WINDOW_UPDATE", limit(rl -> rl.withWindowUpdateMax(MAX).withWindowUpdateWindowMs(60_000)), true, -1,
+            frame((out, i) -> {
+              writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 1);
+              out.write(new byte[]{0, 0, 0, 0x1});
+            })},
+        {"connection WINDOW_UPDATE", limit(rl -> rl.withWindowUpdateMax(MAX).withWindowUpdateWindowMs(60_000)), false, -1,
+            frame((out, i) -> {
+              writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 0);
+              out.write(new byte[]{0, 0, 0, 0x1});
+            })},
+        {"PING", limit(rl -> rl.withPingMax(MAX).withPingWindowMs(60_000)), false, 0x6,
+            frame((out, i) -> {
+              writeFrameHeader(out, 8, 0x6 /* PING */, 0, 0);
+              out.write(new byte[8]);
+            })},
+        {"SETTINGS", limit(rl -> rl.withSettingsMax(MAX).withSettingsWindowMs(60_000)), false, 0x4,
+            frame((out, i) -> writeFrameHeader(out, 0, 0x4 /* SETTINGS */, 0, 0))},
+        {"RST_STREAM", limit(rl -> rl.withRstStreamMax(MAX).withRstStreamWindowMs(60_000)), false, -1,
+            frame((out, i) -> {
+              // Open a new stream and immediately cancel it.
+              int streamId = 1 + 2 * i;
+              openStreamWithBodyPending(out, streamId);
+              writeFrameHeader(out, 4, 0x3 /* RST_STREAM */, 0, streamId);
+              out.write(new byte[]{0, 0, 0, 0x8});
+            })}
+    };
+  }
+
+  @Test(dataProvider = "floodGuards")
+  public void flood_triggers_goaway_at_boundary(String guard, Consumer<HTTP2RateLimits> limit, boolean openStream,
+                                                int ackType, FloodFrame frame) throws Exception {
+    // Use case: Frames of a rate-limited kind up to the configured maximum are served; one more within the window is a
+    // connection ENHANCE_YOUR_CALM.
+    try (var server = makeServer("http", bodyWaitingHandler(), sniffListener()).withHTTP2(h2 -> h2.withRateLimits(limit)).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+      sock.setSoTimeout(5000);
+      if (openStream) {
+        openStreamWithBodyPending(out, 1);
+      }
+
+      // Exactly the maximum is served.
+      for (int i = 0; i < MAX; i++) {
+        frame.write(out, i);
+      }
+      out.flush();
+      if (ackType == -1) {
+        assertPingAcked(sock);
+      } else {
+        for (int i = 0; i < MAX; i++) {
+          awaitFrame(in, ackType, 0x1 /* ACK */);
+        }
+      }
+
+      // One more trips the guard.
+      frame.write(out, MAX);
+      out.flush();
+      assertEquals(readGoaway(in)[1], HTTP2ErrorCode.ENHANCE_YOUR_CALM.value, guard);
+    }
+  }
+
+  /** Handler that waits for a request body; streams opened without END_STREAM stay open. */
+  private static HTTPHandler bodyWaitingHandler() {
+    return (req, res) -> {
+      req.getInputStream().readAllBytes();
+      res.setStatus(200);
+    };
+  }
+
+  /** Writes HEADERS for a GET on {@code streamId} with END_HEADERS but no END_STREAM. */
+  private void openStreamWithBodyPending(OutputStream out, int streamId) throws Exception {
+    writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 /* END_HEADERS */, streamId);
+    out.write(MINIMAL_HPACK_GET);
+  }
+
+  /** Names a lambda as a {@link FloodFrame} so it can sit in a data provider row. */
+  private static FloodFrame frame(FloodFrame frame) {
+    return frame;
+  }
+
+  /** Names a lambda as a rate-limit configurer so it can sit in a data provider row. */
+  private static Consumer<HTTP2RateLimits> limit(Consumer<HTTP2RateLimits> limit) {
+    return limit;
+  }
+
+  /** Writes the frame for position {@code index} in a flood. */
+  @FunctionalInterface
+  private interface FloodFrame {
+    void write(OutputStream out, int index) throws Exception;
   }
 }

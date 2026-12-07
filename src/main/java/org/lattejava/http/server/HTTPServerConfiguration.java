@@ -413,7 +413,7 @@ public class HTTPServerConfiguration implements Configurable<HTTPServerConfigura
   public HTTPServerConfiguration withKeepAliveTimeoutDuration(Duration duration) {
     Objects.requireNonNull(duration, "You cannot set the keep-alive timeout duration to null");
     if (duration.isZero() || duration.isNegative()) {
-      throw new IllegalArgumentException("The keep-alive timeout duration must be grater than 0");
+      throw new IllegalArgumentException("The keep-alive timeout duration must be greater than 0");
     }
 
     this.keepAliveTimeoutDuration = duration;
@@ -570,7 +570,7 @@ public class HTTPServerConfiguration implements Configurable<HTTPServerConfigura
   public HTTPServerConfiguration withProcessingTimeoutDuration(Duration duration) {
     Objects.requireNonNull(duration, "You cannot set the processing timeout duration to null");
     if (duration.isZero() || duration.isNegative()) {
-      throw new IllegalArgumentException("The processing timeout duration must be grater than 0");
+      throw new IllegalArgumentException("The processing timeout duration must be greater than 0");
     }
 
     this.processingTimeoutDuration = duration;
@@ -584,7 +584,7 @@ public class HTTPServerConfiguration implements Configurable<HTTPServerConfigura
   public HTTPServerConfiguration withReadThroughputCalculationDelayDuration(Duration duration) {
     Objects.requireNonNull(duration, "You cannot set the read throughput delay duration to null");
     if (duration.isZero() || duration.isNegative()) {
-      throw new IllegalArgumentException("The read throughput delay duration must be grater than 0");
+      throw new IllegalArgumentException("The read throughput delay duration must be greater than 0");
     }
 
     this.readThroughputCalculationDelayDuration = duration;
@@ -633,7 +633,7 @@ public class HTTPServerConfiguration implements Configurable<HTTPServerConfigura
   public HTTPServerConfiguration withShutdownDuration(Duration duration) {
     Objects.requireNonNull(duration, "You cannot set the shutdown duration to null");
     if (duration.isZero() || duration.isNegative()) {
-      throw new IllegalArgumentException("The shutdown duration must be grater than 0");
+      throw new IllegalArgumentException("The shutdown duration must be greater than 0");
     }
 
     this.shutdownDuration = duration;
@@ -657,7 +657,7 @@ public class HTTPServerConfiguration implements Configurable<HTTPServerConfigura
   public HTTPServerConfiguration withWriteThroughputCalculationDelayDuration(Duration duration) {
     Objects.requireNonNull(duration, "You cannot set the write throughput delay duration to null");
     if (duration.isZero() || duration.isNegative()) {
-      throw new IllegalArgumentException("The write throughput delay duration must be grater than 0");
+      throw new IllegalArgumentException("The write throughput delay duration must be greater than 0");
     }
 
     this.writeThroughputCalculationDelayDuration = duration;

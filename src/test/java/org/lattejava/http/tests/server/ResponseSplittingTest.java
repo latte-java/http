@@ -24,19 +24,6 @@ import static org.testng.Assert.*;
  * @author Brian Pontarelli
  */
 public class ResponseSplittingTest extends BaseHTTP2RawTest {
-  /**
-   * Minimal HPACK block for a valid GET / request: {@code 0x82} (:method: GET), {@code 0x84} (:path: /), {@code 0x86}
-   * (:scheme: http), then a literal {@code :authority: localhost} (RFC 7541 §6.1/§6.2).
-   */
-  private static final byte[] MINIMAL_HPACK_GET = {
-      (byte) 0x82,                          // :method: GET
-      (byte) 0x84,                          // :path: /
-      (byte) 0x86,                          // :scheme: http
-      // :authority: localhost (literal with indexing, name from static table index 1)
-      (byte) 0x41, 0x09,
-      'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'
-  };
-
   @DataProvider(name = "badHeaderNames")
   public static Object[][] badHeaderNames() {
     return new Object[][]{
