@@ -536,6 +536,42 @@ public class HTTP11SocketTest extends BaseSocketTest {
    * does not wait for either framing.
    */
   @Test
+  public void empty_cookie_value_reaches_handler() throws Exception {
+    // Use case: Cookies sent with an empty value reach the handler with an empty-string value, in the middle and at the
+    // end of the Cookie header, and an empty first duplicate is the one returned for its name.
+    var session = new AtomicReference<String>();
+    var all = new AtomicReference<List<String>>();
+    var trailing = new AtomicReference<String>();
+    var names = new AtomicReference<List<String>>();
+    HTTPHandler handler = (req, res) -> {
+      session.set(req.getCookie("session").value);
+      all.set(req.getCookies("session").stream().map(c -> c.value).toList());
+      trailing.set(req.getCookie("csrf").value);
+      names.set(req.getCookies().stream().map(c -> c.name).toList());
+      res.setStatus(200);
+    };
+
+    withRequest("""
+        GET / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Cookie: session=; theme=dark; session=other; csrf=\r
+        \r
+        """)
+        .withHandler(handler)
+        .expectResponse("""
+            HTTP/1.1 200 \r
+            connection: keep-alive\r
+            content-length: 0\r
+            \r
+            """);
+
+    assertEquals(session.get(), "");
+    assertEquals(all.get(), List.of("", "other"));
+    assertEquals(trailing.get(), "");
+    assertEquals(names.get(), List.of("session", "theme", "csrf"));
+  }
+
+  @Test
   public void get_handlerSetsBothContentLengthAndTransferEncoding_noWrite_defensiveContentLengthZero() throws Exception {
     HTTPHandler handler = (_, res) -> {
       res.setStatus(200);

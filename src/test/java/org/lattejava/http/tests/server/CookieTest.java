@@ -70,11 +70,12 @@ public class CookieTest extends BaseTest {
     assertEquals(cookies.get(0), new Cookie("foo", "bar=="));
     assertEquals(cookies.get(1), new Cookie("baz", "fred=="));
 
+    // An empty value is legal (RFC 6265 section 4.1.1), so the cookie is kept with an empty-string value
     cookies = Cookie.fromRequestHeader("foo=; baz=");
-    assertEquals(cookies.size(), 0);
+    assertEquals(cookies, List.of(new Cookie("foo", ""), new Cookie("baz", "")));
 
     cookies = Cookie.fromRequestHeader("foo=");
-    assertEquals(cookies.size(), 0);
+    assertEquals(cookies, List.of(new Cookie("foo", "")));
 
     cookies = Cookie.fromRequestHeader("=");
     assertEquals(cookies.size(), 0);
@@ -106,11 +107,92 @@ public class CookieTest extends BaseTest {
   }
 
   @Test
+  public void fromRequestHeader_emptyName() {
+    // Use case: A pair with an empty name is skipped whether or not it has a value, and the cookies around it are kept.
+    assertEquals(Cookie.fromRequestHeader("=value"), List.of());
+    assertEquals(Cookie.fromRequestHeader("="), List.of());
+    assertEquals(Cookie.fromRequestHeader("a=b; =value; =; session="),
+        List.of(new Cookie("a", "b"), new Cookie("session", "")));
+    assertEquals(Cookie.fromRequestHeader("a=b; ="), List.of(new Cookie("a", "b")));
+  }
+
+  @Test
+  public void fromRequestHeader_emptyValue() {
+    // Use case: A cookie sent with an empty value is kept with an empty-string value, never a null one, wherever it
+    // sits in the header.
+    List<Cookie> cookies = Cookie.fromRequestHeader("a=b; session=; theme=dark");
+    assertEquals(cookies, List.of(new Cookie("a", "b"), new Cookie("session", ""), new Cookie("theme", "dark")));
+    assertNotNull(cookies.get(1).value);
+
+    // First in the header
+    assertEquals(Cookie.fromRequestHeader("session=; a=b"), List.of(new Cookie("session", ""), new Cookie("a", "b")));
+
+    // No space after the separator
+    assertEquals(Cookie.fromRequestHeader("session=;a=b"), List.of(new Cookie("session", ""), new Cookie("a", "b")));
+  }
+
+  @Test
+  public void fromRequestHeader_emptyValueDuplicateName() {
+    // Use case: Cookies that share a name are all kept in the order sent when one of them has an empty value.
+    assertEquals(Cookie.fromRequestHeader("session=; session=other"),
+        List.of(new Cookie("session", ""), new Cookie("session", "other")));
+    assertEquals(Cookie.fromRequestHeader("session=other; session="),
+        List.of(new Cookie("session", "other"), new Cookie("session", "")));
+  }
+
+  @Test
+  public void fromRequestHeader_emptyValueLastPair() {
+    // Use case: An empty-valued cookie at the end of the header is kept with an empty-string value, with or without a
+    // terminating semicolon.
+    assertEquals(Cookie.fromRequestHeader("a=b; session="), List.of(new Cookie("a", "b"), new Cookie("session", "")));
+    assertEquals(Cookie.fromRequestHeader("a=b; session=;"), List.of(new Cookie("a", "b"), new Cookie("session", "")));
+    assertEquals(Cookie.fromRequestHeader("session="), List.of(new Cookie("session", "")));
+    assertNotNull(Cookie.fromRequestHeader("session=").getFirst().value);
+  }
+
+  @Test
   public void fromRequestHeader_leadingNamelessPair() {
     // Use case: A leading pair that has a value but no name is skipped, leaving only the named cookies that follow it.
     assertEquals(Cookie.fromRequestHeader("=value; session=x"), List.of(new Cookie("session", "x")));
     assertEquals(Cookie.fromRequestHeader("=value;session=x; theme=dark"),
         List.of(new Cookie("session", "x"), new Cookie("theme", "dark")));
+  }
+
+  @Test
+  public void fromRequestHeader_pairWithoutEquals() {
+    // Use case: A pair with no equals sign is skipped rather than becoming a cookie with an empty value, and the
+    // empty-valued cookies around it are kept.
+    assertEquals(Cookie.fromRequestHeader("foo"), List.of());
+    assertEquals(Cookie.fromRequestHeader("foo; session="), List.of(new Cookie("session", "")));
+    assertEquals(Cookie.fromRequestHeader("session=; foo"), List.of(new Cookie("session", "")));
+    assertEquals(Cookie.fromRequestHeader("session=; foo; a=b"),
+        List.of(new Cookie("session", ""), new Cookie("a", "b")));
+  }
+
+  @Test
+  public void fromRequestHeader_quotedEmptyValue() {
+    // Use case: A quoted empty value parses without error and, like every quoted request value, keeps its quotes.
+    assertEquals(Cookie.fromRequestHeader("session=\"\"; a=b"),
+        List.of(new Cookie("session", "\"\""), new Cookie("a", "b")));
+    assertEquals(Cookie.fromRequestHeader("a=b; session=\"\""),
+        List.of(new Cookie("a", "b"), new Cookie("session", "\"\"")));
+
+    // A non-empty quoted value and a lone quote behave the same way
+    assertEquals(Cookie.fromRequestHeader("session=\"x\""), List.of(new Cookie("session", "\"x\"")));
+    assertEquals(Cookie.fromRequestHeader("session=\"; a=b"),
+        List.of(new Cookie("session", "\""), new Cookie("a", "b")));
+  }
+
+  @Test
+  public void fromRequestHeader_whitespaceOnlyValue() {
+    // Use case: Whitespace inside a value is kept as sent, so a whitespace-only value is kept as that whitespace, the
+    // same as the whitespace around a non-empty value.
+    assertEquals(Cookie.fromRequestHeader("session= ; a=b"), List.of(new Cookie("session", " "), new Cookie("a", "b")));
+    assertEquals(Cookie.fromRequestHeader("a=b; session= "), List.of(new Cookie("a", "b"), new Cookie("session", " ")));
+
+    // Non-empty values are not trimmed either
+    assertEquals(Cookie.fromRequestHeader("session= x ; a=b"),
+        List.of(new Cookie("session", " x "), new Cookie("a", "b")));
   }
 
   @SuppressWarnings("ConstantConditions")
