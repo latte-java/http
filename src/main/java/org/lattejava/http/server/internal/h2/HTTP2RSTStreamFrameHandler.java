@@ -26,14 +26,9 @@ public class HTTP2RSTStreamFrameHandler {
     stream.close();
     // Wake a handler parked waiting for send credit; its write fails because the stream is gone.
     stream.sendWindow().close();
-    BlockingQueue<byte[]> pipe = stream.pipe();
-    if (pipe != null) {
-      try {
-        pipe.put(HTTP2InputStream.eofSentinel());
-      } catch (InterruptedException ignore) {
-        Thread.currentThread().interrupt();
-      }
-    }
+    // A handler reading the body must see the reset, not a clean end of body. A body that already ended is unaffected
+    // when the handler has read it; one it has not read yet is dropped with the rest of the stream.
+    stream.abortBody();
     return HTTP2Result.OK;
   }
 }
