@@ -125,9 +125,14 @@ public class HTTP2HandlerDelegate implements Runnable {
       stream.deregister();
     } catch (Exception e) {
       if (stream.sendWindow().isClosed()) {
-        // The stream was reset by either side, so the handler's write failed. Not a server error, and RFC 9113 §5.4.2
-        // forbids answering a reset with another RST_STREAM.
-        logger.log(Level.DEBUG, "h2 handler on reset stream [{0}] ended with [{1}]", stream.streamId(), e.toString());
+        // The stream was reset by either side, and RFC 9113 §5.4.2 forbids answering a reset with another RST_STREAM.
+        // A failed read or write is what a reset causes, so it isn't a server error. Anything else is the handler's
+        // own failure and is logged as one, so that a reset doesn't hide it.
+        if (e instanceof IOException || e instanceof UncheckedIOException) {
+          logger.log(Level.DEBUG, "h2 handler on reset stream [{0}] ended with [{1}]", stream.streamId(), e.toString());
+        } else {
+          logger.log(Level.ERROR, MessageFormat.format("h2 handler exception on reset stream [{0}]", stream.streamId()), e);
+        }
         stream.deregister();
         return;
       }
