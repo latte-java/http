@@ -71,22 +71,27 @@ public class Throughput {
    *                       failed. Nothing is recorded for a negative number.
    * @param readStartNanos The value {@link #readStarted()} returned for this read.
    */
-  public synchronized void readFinished(long numberOfBytes, long readStartNanos) {
-    readInProgress = false;
-    if (numberOfBytes < 0) {
-      return;
-    }
+  public void readFinished(long numberOfBytes, long readStartNanos) {
+    // Take the end of the read before the lock, in a synchronized block rather than a synchronized method, so that time
+    // spent waiting for the lock is not counted as time spent waiting on the client.
+    long readEndNanos = System.nanoTime();
+    synchronized (this) {
+      readInProgress = false;
+      if (numberOfBytes < 0) {
+        return;
+      }
 
-    long now = System.currentTimeMillis();
-    if (firstReadInstant == 0) {
-      // The clock starts at the first byte of the epoch, so the wait for that byte does not count.
-      firstReadInstant = now;
-    } else {
-      readWaitNanos += System.nanoTime() - readStartNanos;
-    }
+      long now = System.currentTimeMillis();
+      if (firstReadInstant == 0) {
+        // The clock starts at the first byte of the epoch, so the wait for that byte does not count.
+        firstReadInstant = now;
+      } else {
+        readWaitNanos += readEndNanos - readStartNanos;
+      }
 
-    numberOfBytesRead += numberOfBytes;
-    lastReadInstant = now;
+      numberOfBytesRead += numberOfBytes;
+      lastReadInstant = now;
+    }
   }
 
   /**
