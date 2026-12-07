@@ -1760,7 +1760,9 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
         {"PRIORITY on the connection stream", frames(out -> writeFrame(out, 0x2 /* PRIORITY */, 0, 0, new byte[]{0, 0, 0, 0, 15})), protocol},
         {"RST_STREAM on the connection stream", frames(out -> writeFrame(out, 0x3 /* RST_STREAM */, 0, 0, new byte[]{0, 0, 0, 0x8})), protocol},
         {"CONTINUATION on the connection stream inside an open header block", frames(out -> {
-          // Open a header block on stream 1 without END_HEADERS, then continue it on stream 0.
+          // Open a header block on stream 1 without END_HEADERS, then continue it on stream 0. The server has two
+          // checks that reject this, CONTINUATION on stream 0 and CONTINUATION on a different stream than the open
+          // header block. Both answer PROTOCOL_ERROR, so this row cannot tell which one fired.
           writeFrameHeader(out, 3, 0x1 /* HEADERS */, 0x1 /* END_STREAM */, 1);
           out.write(MINIMAL_HPACK_GET, 0, 3);
           writeFrameHeader(out, MINIMAL_HPACK_GET.length - 3, 0x9 /* CONTINUATION */, 0x4 /* END_HEADERS */, 0);

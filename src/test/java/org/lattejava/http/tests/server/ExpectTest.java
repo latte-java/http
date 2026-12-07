@@ -188,6 +188,28 @@ public class ExpectTest extends BaseTest {
   }
 
   @Test
+  public void expect_on_http_10_with_unsupported_expectation_returns_417() throws Exception {
+    // Use case: An unsupported expectation on an HTTP/1.0 request is rejected with 417 and the handler does not run,
+    // the same as on HTTP/1.1.
+    AtomicBoolean handlerCalled = new AtomicBoolean(false);
+    HTTPHandler handler = (req, res) -> {
+      handlerCalled.set(true);
+      res.setStatus(200);
+    };
+
+    try (HTTPServer ignored = makeServer("http", handler).withSendDateHeader(false).start();
+         Socket socket = makeClientSocket("http")) {
+      socket.setSoTimeout((int) Duration.ofSeconds(10).toMillis());
+
+      var request = "POST / HTTP/1.0\r\nHost: localhost\r\nExpect: 200-ok\r\nContent-Length: 4\r\n\r\nbody";
+      socket.getOutputStream().write(request.getBytes(StandardCharsets.UTF_8));
+
+      assertHTTPResponseEquals(socket, "HTTP/1.1 417 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+      assertFalse(handlerCalled.get(), "Handler should not run when Expect is unsupported");
+    }
+  }
+
+  @Test
   public void expect_validator_other_status_closes_connection() throws Exception {
     // Use case: When the validator answers with a final status other than continue, that status is written as the
     // response, the handler does not run, and the connection is closed without reading a body.
