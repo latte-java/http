@@ -269,6 +269,79 @@ public class HTTPRequestTest {
   }
 
   @Test
+  public void decodedHeaders_directChangesLastUntilTheHeaderChanges() {
+    // Use case: locales and encodings added or set directly are kept alongside the ones from the header, and are discarded
+    // the next time that header is added, set or removed.
+    HTTPRequest request = new HTTPRequest();
+
+    // Direct additions follow the values decoded from the header
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip");
+    request.addAcceptEncoding("br");
+    request.addAcceptEncodings(List.of("zstd"));
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "en");
+    request.addLocales(Locale.forLanguageTag("fr"));
+    request.addLocales(List.of(Locale.forLanguageTag("de")));
+    request.addHeader(HTTPValues.Headers.ContentEncoding, "gzip");
+    request.addContentEncoding("deflate");
+    request.addContentEncodings(List.of("br"));
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "br", "zstd"));
+    assertEquals(request.getLocales(), List.of(Locale.forLanguageTag("en"), Locale.forLanguageTag("fr"), Locale.forLanguageTag("de")));
+    assertEquals(request.getLocale(), Locale.forLanguageTag("en"));
+    assertEquals(request.getContentEncodings(), List.of("gzip", "deflate", "br"));
+
+    // An unrelated header leaves them alone
+    request.addHeader(HTTPValues.Headers.ContentType, "text/plain");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "br", "zstd"));
+    assertEquals(request.getLocales(), List.of(Locale.forLanguageTag("en"), Locale.forLanguageTag("fr"), Locale.forLanguageTag("de")));
+    assertEquals(request.getContentEncodings(), List.of("gzip", "deflate", "br"));
+
+    // Setting the lists directly replaces what the header decoded to, without the header having been read first
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "deflate");
+    request.setAcceptEncodings(List.of("br"));
+    request.addHeader(HTTPValues.Headers.ContentEncoding, "deflate");
+    request.setContentEncodings(List.of("br"));
+    assertEquals(request.getAcceptEncodings(), List.of("br"));
+    assertEquals(request.getContentEncodings(), List.of("br"));
+
+    // Adding to each header discards the direct changes
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "identity");
+    request.addHeader(HTTPValues.Headers.AcceptLanguage, "es");
+    request.addHeader(HTTPValues.Headers.ContentEncoding, "gzip");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "deflate", "identity"));
+    assertEquals(request.getLocales(), List.of(Locale.forLanguageTag("en"), Locale.forLanguageTag("es")));
+    assertEquals(request.getContentEncodings(), List.of("gzip", "deflate", "gzip"));
+
+    // Removing each header discards them too
+    request.addAcceptEncoding("br");
+    request.addLocales(Locale.forLanguageTag("fr"));
+    request.addContentEncoding("br");
+    request.removeHeader(HTTPValues.Headers.AcceptEncoding);
+    request.removeHeader(HTTPValues.Headers.AcceptLanguage);
+    request.removeHeader(HTTPValues.Headers.ContentEncoding);
+    assertEquals(request.getAcceptEncodings(), List.of());
+    assertEquals(request.getLocales(), List.of());
+    assertEquals(request.getContentEncodings(), List.of());
+  }
+
+  @Test(timeOut = 10_000)
+  public void decodedHeaders_manyHeaderLinesDecodeInLinearTime() {
+    // Use case: a request with thousands of Accept-Encoding, Accept-Language and Content-Encoding header lines is decoded in
+    // time proportional to the number of lines. Decoding every line again for each line added takes minutes and times out.
+    int lines = 20_000;
+    HTTPRequest request = new HTTPRequest();
+    for (int i = 0; i < lines; i++) {
+      request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip");
+      request.addHeader(HTTPValues.Headers.AcceptLanguage, "en;q=0.5");
+      request.addHeader(HTTPValues.Headers.ContentEncoding, "gzip");
+    }
+
+    assertEquals(request.getAcceptEncodings().size(), lines);
+    assertEquals(request.getLocales().size(), lines);
+    assertEquals(request.getLocale(), Locale.forLanguageTag("en"));
+    assertEquals(request.getContentEncodings().size(), lines);
+  }
+
+  @Test
   public void cookies_addCookiesReplaces() {
     HTTPRequest request = new HTTPRequest();
     request.addHeader(HTTPValues.Headers.Cookie, "session=first; session=second");

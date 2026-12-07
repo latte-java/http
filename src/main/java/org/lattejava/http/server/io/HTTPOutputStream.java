@@ -29,7 +29,6 @@ import org.lattejava.http.server.internal.*;
  * @author Brian Pontarelli
  */
 public class HTTPOutputStream extends OutputStream {
-  private final List<String> acceptEncodings;
   private final Instrumenter instrumenter;
   private final HTTPOutputProtocol protocol;
   private final HTTPRequest request;
@@ -42,7 +41,6 @@ public class HTTPOutputStream extends OutputStream {
   private boolean suppressBody;
 
   public HTTPOutputStream(HTTPServerConfiguration configuration, HTTPRequest request, HTTPResponse response, HTTPOutputProtocol protocol) {
-    this.acceptEncodings = request.getAcceptEncodings();
     this.compress = configuration.isCompressByDefault();
     this.instrumenter = configuration.getInstrumenter();
     this.request = request;
@@ -186,7 +184,7 @@ public class HTTPOutputStream extends OutputStream {
   public boolean willCompress() {
     // A client that won't accept the body without a content coding gets one even when compression is off
     if (compress || !request.isIdentityEncodingAcceptable()) {
-      for (String encoding : acceptEncodings) {
+      for (String encoding : request.getAcceptEncodings()) {
         if (encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Gzip) || encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Deflate)) {
           return true;
         }
@@ -256,7 +254,7 @@ public class HTTPOutputStream extends OutputStream {
     boolean deflate = false;
     // A client that won't accept the body without a content coding gets one even when compression is off
     if (framingBody && (compress || !request.isIdentityEncodingAcceptable())) {
-      for (String encoding : acceptEncodings) {
+      for (String encoding : request.getAcceptEncodings()) {
         if (encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Gzip)) {
           response.setHeader(HTTPValues.Headers.ContentEncoding, HTTPValues.ContentEncodings.Gzip);
           response.setHeader(HTTPValues.Headers.Vary, HTTPValues.Headers.AcceptEncoding);
