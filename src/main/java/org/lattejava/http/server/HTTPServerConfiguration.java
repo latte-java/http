@@ -228,7 +228,7 @@ public class HTTPServerConfiguration implements Configurable<HTTPServerConfigura
 
   /**
    * This configuration is the minimum number of bytes per second that a client must send a request to the server before
-   * the server closes the connection.
+   * the server closes the connection. It applies to the request headers and to the request body.
    * <p>
    * A value of -1 indicates the minimum read throughput limitation has been disabled.
    *

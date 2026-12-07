@@ -14,38 +14,139 @@ import static org.testng.Assert.*;
 
 public class ThroughputTest {
   @Test
-  public void resetReadDoesNotTouchTheWriteSide() {
+  public void readFinished_endOfStreamRecordsNothing() {
+    // Use case: A read that hits the end of the stream ends the in-progress read without counting bytes or activity.
     var t = new Throughput(0, 0);
-    t.wrote(500);
-    t.resetRead();
-    assertTrue(t.lastUsed() != Long.MAX_VALUE, "lastWroteInstant must survive resetRead");
+    long start = t.readStarted();
+    assertTrue(t.readInProgress());
+
+    t.readFinished(-1, start);
+    assertFalse(t.readInProgress());
+    assertEquals(t.lastUsed(), Long.MAX_VALUE);
+    assertEquals(t.readThroughput(System.currentTimeMillis()), Long.MAX_VALUE);
   }
 
   @Test
-  public void resetReadStartsAFreshEpoch() throws Exception {
-    var t = new Throughput(0, 0); // Zero calculation delay: rate math applies immediately.
-    t.read(500);
-    Thread.sleep(30);
-    t.read(500);              // 1000 bytes over ~30ms - a high rate.
-    t.wrote(100);             // Written bytes disable the read-delay grace, as in production after a response.
+  public void readInProgress_onlyWhileAReadIsWaiting() {
+    // Use case: A read is reported as in progress from the moment it starts until it returns.
+    var t = new Throughput(0, 0);
+    assertFalse(t.readInProgress());
 
-    long stale = t.readThroughput(System.currentTimeMillis());
-    assertTrue(stale > 10_000, "Expected a healthy rate, got [" + stale + "]");
+    long start = t.readStarted();
+    assertTrue(t.readInProgress());
 
-    t.resetRead();
-    // Fresh epoch: no reads yet - the same guard as a brand-new connection (Long.MAX_VALUE).
+    t.readFinished(10, start);
+    assertFalse(t.readInProgress());
+  }
+
+  @Test
+  public void readThroughput_countsOnlyTimeSpentWaiting() throws Exception {
+    // Use case: Time that passes between reads is not charged to the client, so the rate is the bytes read over the
+    // time the reads themselves waited.
+    var t = new Throughput(0, 0);
+    read(t, 500, 0);
+    Thread.sleep(200);
+    read(t, 500, 10);
+
+    // The pause between the reads would make this a few thousand bytes per second if it counted.
+    long rate = t.readThroughput(System.currentTimeMillis());
+    assertTrue(rate > 50_000 && rate <= 100_000, "Expected a rate from the waited time only, got [" + rate + "]");
+  }
+
+  @Test
+  public void readThroughput_firstReadStartsTheClock() {
+    // Use case: The wait for the first byte of an epoch is not measured, so a single read has no rate however long it
+    // waited, and later waits are measured from there.
+    var t = new Throughput(0, 0);
+    read(t, 1_000, 60_000);
     assertEquals(t.readThroughput(System.currentTimeMillis()), Long.MAX_VALUE);
 
-    t.read(100);
-    Thread.sleep(30);
-    t.read(100);
+    read(t, 1_000, 1_000);
+    long rate = t.readThroughput(System.currentTimeMillis());
+    assertTrue(rate > 1_900 && rate <= 2_000, "Expected the rate since the first byte, got [" + rate + "]");
+  }
+
+  @Test
+  public void readThroughput_timeBetweenReadsCounts() throws Exception {
+    // Use case: When the time between reads counts, the rate is the bytes read over all the time from the first read
+    // to the last.
+    var t = new Throughput(0, 0);
+    t.timeBetweenReadsCounts();
+    read(t, 500, 0);
+    Thread.sleep(200);
+    read(t, 500, 0);
+
+    long rate = t.readThroughput(System.currentTimeMillis());
+    assertTrue(rate > 1_000 && rate <= 5_000, "Expected a rate over the whole elapsed time, got [" + rate + "]");
+  }
+
+  @Test
+  public void readThroughput_withinDelayIsUnmeasured() {
+    // Use case: Within the read delay, read throughput is reported as unmeasured whether or not anything was written.
+    var t = new Throughput(60_000, 0);
+    read(t, 1, 0);
+    read(t, 1, 5_000);
+    assertEquals(t.readThroughput(System.currentTimeMillis()), Long.MAX_VALUE);
+
+    t.wrote(100);
+    assertEquals(t.readThroughput(System.currentTimeMillis()), Long.MAX_VALUE);
+
+    // Once the delay has passed since the first byte, the same reads are measured.
+    assertEquals(t.readThroughput(System.currentTimeMillis() + 60_000), 0);
+  }
+
+  @Test
+  public void readThroughput_writesDoNotAffectTheRate() {
+    // Use case: Read throughput is the measured read rate whether or not anything has been written.
+    var t = new Throughput(0, 0);
+    read(t, 500, 0);
+    read(t, 500, 100);
+    long before = t.readThroughput(System.currentTimeMillis());
+    assertTrue(before > 9_000 && before <= 10_000, "Expected the measured read rate, got [" + before + "]");
+
+    t.wrote(100);
+    assertEquals(t.readThroughput(System.currentTimeMillis()), before);
+  }
+
+  @Test
+  public void resetRead_keepsTheLastActivity() {
+    // Use case: Starting a new read epoch leaves the connection's last activity in place, for reads and writes alike.
+    var t = new Throughput(0, 0);
+    read(t, 500, 0);
+    long lastUsed = t.lastUsed();
+    t.resetRead();
+    assertEquals(t.lastUsed(), lastUsed);
+
+    var written = new Throughput(0, 0);
+    written.wrote(500);
+    written.resetRead();
+    assertEquals(written.lastUsed(), written.lastWroteInstant());
+  }
+
+  @Test
+  public void resetRead_startsAFreshEpoch() {
+    // Use case: After a reset nothing is measured until the new epoch has its own reads, and the rate then comes from
+    // those reads alone.
+    var t = new Throughput(0, 0);
+    read(t, 500_000, 0);
+    read(t, 500_000, 100);
+    long stale = t.readThroughput(System.currentTimeMillis());
+    assertTrue(stale > 1_000_000, "Expected a high rate, got [" + stale + "]");
+
+    // A fresh epoch has the same guard as a brand-new connection.
+    t.resetRead();
+    assertEquals(t.readThroughput(System.currentTimeMillis()), Long.MAX_VALUE);
+
+    // The first read of the new epoch restarts the clock, so its wait is not measured either.
+    read(t, 100, 60_000);
+    read(t, 100, 100);
     long fresh = t.readThroughput(System.currentTimeMillis());
-    // Rate computed from the 200 bytes over ~30ms of THIS epoch, not the 1000-byte history.
-    assertTrue(fresh > 1_000 && fresh < 100_000, "Expected an epoch-local rate, got [" + fresh + "]");
+    assertTrue(fresh > 1_900 && fresh <= 2_000, "Expected an epoch-local rate, got [" + fresh + "]");
   }
 
   @Test
   public void resetWriteStartsAFreshEpoch() {
+    // Use case: After a write reset, write throughput reports no measurement.
     var t = new Throughput(0, 0);
     t.wrote(1_000_000);
     t.resetWrite();
@@ -53,43 +154,24 @@ public class ThroughputTest {
   }
 
   @Test
-  public void readThroughputBeforeAnyWriteIsTheReadRate() throws Exception {
-    // Use case: Once the read delay has passed, read throughput is the measured read rate even when nothing has been
-    // written yet.
+  public void throughputInputStream_recordsEachKindOfRead() throws Exception {
+    // Use case: Single-byte reads, array reads and skips through ThroughputInputStream are all counted, whatever the
+    // byte values, and the end of the stream is not.
     var t = new Throughput(0, 0);
-    t.read(500);
-    Thread.sleep(30);
-    t.read(500);
-    long rate = t.readThroughput(System.currentTimeMillis());
-    assertTrue(rate > 1_000 && rate < Long.MAX_VALUE, "Expected the measured read rate, got [" + rate + "]");
-  }
-
-  @Test
-  public void readThroughputWithinDelayIsUnmeasured() throws Exception {
-    // Use case: Within the read delay, read throughput is reported as unmeasured whether or not anything was written.
-    var t = new Throughput(60_000, 0);
-    t.read(1);
-    Thread.sleep(5);
-    t.read(1);
-    assertEquals(t.readThroughput(System.currentTimeMillis()), Long.MAX_VALUE);
-
-    t.wrote(100);
-    assertEquals(t.readThroughput(System.currentTimeMillis()), Long.MAX_VALUE);
-  }
-
-  @Test
-  public void singleByteReadCountsOneByte() throws Exception {
-    // Use case: A single-byte read through ThroughputInputStream records one byte read, whatever the byte's value.
-    var t = new Throughput(0, 0);
-    try (var in = new ThroughputInputStream(new ByteArrayInputStream(new byte[]{0, 0}), t)) {
+    t.timeBetweenReadsCounts();
+    try (var in = new ThroughputInputStream(new ByteArrayInputStream(new byte[6]), t)) {
       assertEquals(in.read(), 0);
-      Thread.sleep(30);
-      assertEquals(in.read(), 0);
+      Thread.sleep(100);
+      assertEquals(in.read(new byte[2]), 2);
+      assertEquals(in.read(new byte[2], 0, 1), 1);
+      assertEquals(in.skip(2), 2);
+      assertEquals(in.read(), -1);
+      assertFalse(t.readInProgress());
     }
 
-    // Two bytes over the elapsed time is a low, measurable rate.
+    // Six bytes over the elapsed time is a low, measurable rate.
     long rate = t.readThroughput(System.currentTimeMillis());
-    assertTrue(rate > 0 && rate < 1_000, "Expected a rate for two bytes, got [" + rate + "]");
+    assertTrue(rate > 5 && rate <= 60, "Expected a rate for all the bytes read, got [" + rate + "]");
   }
 
   @Test
@@ -132,5 +214,12 @@ public class ThroughputTest {
     var t = new Throughput(0, 0);
     t.wrote(1_000);
     assertEquals(t.writeThroughput(t.lastWroteInstant()), Long.MAX_VALUE);
+  }
+
+  /**
+   * Records a read of the given size that waited the given time on the client.
+   */
+  private static void read(Throughput t, long numberOfBytes, long waitedMillis) {
+    t.readFinished(numberOfBytes, System.nanoTime() - waitedMillis * 1_000_000);
   }
 }

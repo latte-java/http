@@ -44,7 +44,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
   private final HTTPListenerConfiguration listener;
 
   // The current request's body stream, or null for a bodyless request. Used to tell a truncated request body apart from
-  // other IO failures.
+  // other IO failures, and read by the reaper to apply the minimum read throughput to a body the client still owes.
   private volatile HTTPInputStream bodyInputStream;
 
   private long handledRequests;
@@ -191,6 +191,12 @@ public class HTTP1Connection extends BaseHTTPConnection {
         // the handler can override (set a different value) or suppress (call removeHeader) per-response without needing extra API.
         if (configuration.isSendDateHeader()) {
           response.setHeader(HTTPValues.Headers.Date, DateTools.currentHTTPDate());
+        }
+
+        // The request body is its own read phase: the clock starts at its first byte, so the headers and any pause
+        // before the body are not part of the measurement.
+        if (httpInputStream != null) {
+          throughput.resetRead();
         }
 
         // Transition to processing
@@ -365,7 +371,14 @@ public class HTTP1Connection extends BaseHTTPConnection {
 
   @Override
   protected boolean readingRequest() {
-    return state == State.Read;
+    if (state == State.Read) {
+      return true;
+    }
+
+    // Past the headers, the client owes request bytes only while a read is waiting on a body it hasn't finished
+    // sending. A handler that is busy between reads, or done reading, is not waiting on the client.
+    HTTPInputStream body = bodyInputStream;
+    return body != null && !body.isFinished() && throughput.readInProgress();
   }
 
   @Override
