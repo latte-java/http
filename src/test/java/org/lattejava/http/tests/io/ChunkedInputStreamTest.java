@@ -69,11 +69,16 @@ public class ChunkedInputStreamTest {
     return new Object[][]{
         // Chunk size line, the parser state that rejects it
         {"3;@", "ChunkExtensionStart"},
-        {"3;foo bar", "ChunkExtensionName"},
+        {"3;foo bar", "ChunkExtensionNameBWS"},       // a second token after a name without = or ;
         {"3;foo@", "ChunkExtensionName"},
         {"3;foo=@", "ChunkExtensionValueSep"},
-        {"3;foo=bar baz", "ChunkExtensionValue"},
+        {"3;foo=bar baz", "ChunkExtensionBWS"},       // a second token after a value without ;
         {"3;foo\rX", "ChunkExtensionCR"},
+        {"3;foo=\"bar", "ChunkExtensionQuotedValue"},  // unterminated quoted-string
+        {"3;foo=\"a\u0001b\"", "ChunkExtensionQuotedValue"}, // control character inside the quotes
+        {"3;foo=\"a\"b", "ChunkExtensionQuotedValueEnd"},  // characters after the closing quote
+        {"3 ", "ChunkExtensionBWS"},                   // whitespace after the size without an extension
+        {"3;foo ", "ChunkExtensionNameBWS"},           // whitespace after a name without = or ;
     };
   }
 
@@ -163,23 +168,6 @@ public class ChunkedInputStreamTest {
             """)
         .assertResult("Hi mom! Look!")
         .assertLeftOverBytes(0);
-  }
-
-  @DataProvider
-  public Object[][] invalidChunkExtensions() {
-    return new Object[][]{
-        {"3;foo=\"bar\r\nABC\r\n0\r\n\r\n"},      // unterminated quoted-string
-        {"3;foo=\"a\u0001b\"\r\nABC\r\n0\r\n\r\n"}, // control character inside the quotes
-        {"3;foo=\"a\"b\r\nABC\r\n0\r\n\r\n"},     // characters after the closing quote
-        {"3 \r\nABC\r\n0\r\n\r\n"},                // whitespace after the size without an extension
-        {"3;foo \r\nABC\r\n0\r\n\r\n"},            // whitespace after a name without = or ;
-    };
-  }
-
-  @Test(dataProvider = "invalidChunkExtensions")
-  public void chunkExtensionsInvalid(String body) {
-    // Use case: Extensions that break the chunk-ext grammar are rejected with a parse error.
-    expectThrows(ParseException.class, () -> withBody(body).assertResult("ABC"));
   }
 
   @Test

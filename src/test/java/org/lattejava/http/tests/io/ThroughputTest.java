@@ -92,49 +92,7 @@ public class ThroughputTest {
     assertTrue(rate > 0 && rate < 1_000, "Expected a rate for two bytes, got [" + rate + "]");
   }
 
-import module java.base;
-import org.lattejava.http.server.io.ThroughputInputStream;
-
   @Test
-  public void readThroughputBeforeAnyWriteIsTheReadRate() throws Exception {
-    // Use case: Once the read delay has passed, read throughput is the measured read rate even when nothing has been
-    // written yet.
-    var t = new Throughput(0, 0);
-    t.read(500);
-    Thread.sleep(30);
-    t.read(500);
-    long rate = t.readThroughput(System.currentTimeMillis());
-    assertTrue(rate > 1_000 && rate < Long.MAX_VALUE, "Expected the measured read rate, got [" + rate + "]");
-  }
-
-  @Test
-  public void readThroughputWithinDelayIsUnmeasured() throws Exception {
-    // Use case: Within the read delay, read throughput is reported as unmeasured whether or not anything was written.
-    var t = new Throughput(60_000, 0);
-    t.read(1);
-    Thread.sleep(5);
-    t.read(1);
-    assertEquals(t.readThroughput(System.currentTimeMillis()), Long.MAX_VALUE);
-
-    t.wrote(100);
-    assertEquals(t.readThroughput(System.currentTimeMillis()), Long.MAX_VALUE);
-  }
-
-  @Test
-  public void singleByteReadCountsOneByte() throws Exception {
-    // Use case: A single-byte read through ThroughputInputStream records one byte read, whatever the byte's value.
-    var t = new Throughput(0, 0);
-    try (var in = new ThroughputInputStream(new ByteArrayInputStream(new byte[]{0, 0}), t)) {
-      assertEquals(in.read(), 0);
-      Thread.sleep(30);
-      assertEquals(in.read(), 0);
-    }
-
-    // Two bytes over the elapsed time is a low, measurable rate.
-    long rate = t.readThroughput(System.currentTimeMillis());
-    assertTrue(rate > 0 && rate < 1_000, "Expected a rate for two bytes, got [" + rate + "]");
-  }
-
   public void writeThroughput_beforeAnyWrite() {
     // Use case: Before anything has been written, write throughput reports no measurement.
     var t = new Throughput(0, 0);
