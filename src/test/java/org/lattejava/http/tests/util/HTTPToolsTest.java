@@ -70,6 +70,31 @@ public class HTTPToolsTest extends BaseTest {
   }
 
   @Test
+  public void parseAcceptEncoding_invalidQValue() {
+    // Use case: a q parameter that is not a qvalue as RFC 9110 section 12.4.2 defines it is ignored. The coding is
+    // acceptable and keeps its place among the codings sent without a weight.
+    List<String> invalid = List.of(
+        // Not a number, or not finite
+        "NaN", "Infinity", "-Infinity", "abc", "", " ",
+        // Signed
+        "-1", "-0", "-0.5", "+0.5", "+1",
+        // Above one
+        "5", "2", "1.5", "1.001",
+        // More than three decimal places, or no leading digit
+        "0.1234", "0.0000", "1.0000", ".5",
+        // Forms that only a Java floating point parser accepts
+        "1f", "0.5d", "0x1p-1", "1e-1", "5e-1"
+    );
+
+    for (String q : invalid) {
+      List<String> notAcceptable = new ArrayList<>();
+      List<String> acceptable = HTTPTools.parseAcceptEncoding("low;q=0.5, first, bad;q=" + q + ", last", notAcceptable);
+      assertEquals(acceptable, List.of("first", "bad", "last", "low"), "q=[" + q + "]");
+      assertEquals(notAcceptable, List.of(), "q=[" + q + "]");
+    }
+  }
+
+  @Test
   public void parseEncodedData() {
     // Happy path
     assertEncodedData("bar", "bar", StandardCharsets.UTF_8);

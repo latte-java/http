@@ -37,6 +37,26 @@ public class HTTPRequestTest {
   }
 
   @Test
+  public void acceptEncoding_invalidQValue() {
+    // Use case: an Accept-Encoding weight that is not a valid qvalue is ignored, so it neither rules a coding out nor moves
+    // it ahead of the others.
+    HTTPRequest request = new HTTPRequest();
+
+    // Not a number, which must not rule out a response with no content coding
+    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip, identity;q=NaN");
+    assertEquals(request.getAcceptEncodings(), List.of("gzip", "identity"));
+    assertTrue(request.isIdentityEncodingAcceptable());
+
+    // Negative
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "deflate, gzip;q=-1");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate", "gzip"));
+
+    // Above one
+    request.setHeader(HTTPValues.Headers.AcceptEncoding, "deflate, br;q=5, gzip;q=Infinity");
+    assertEquals(request.getAcceptEncodings(), List.of("deflate", "br", "gzip"));
+  }
+
+  @Test
   public void acceptEncoding_multipleHeaderLines() {
     // Use case: Accept-Encoding sent on more than one header line is one list, ordered by weight across all the lines.
     HTTPRequest request = new HTTPRequest();

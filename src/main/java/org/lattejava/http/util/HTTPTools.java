@@ -162,10 +162,16 @@ public final class HTTPTools {
 
   /**
    * Parse an Accept-Encoding header value into the list of encodings ordered by RFC 9110 priority — q-value descending,
-   * original-position ascending for ties. A coding with a q-value of zero is not acceptable and is left out. Walks the input with indexOf() instead of {@link String#split(String)} +
-   * {@link java.util.TreeSet} + a stream pipeline. The previous implementation showed up at ~17% of CPU and was the top
-   * single-source allocator in JFR profiling. Browsers send 1–4 entries with no q-values in the common case; for that
-   * path the insertion sort is O(N) over already-sorted weights.
+   * original-position ascending for ties. A coding with a q-value of zero is not acceptable and is left out. Walks the
+   * input with indexOf() instead of {@link String#split(String)} + {@link java.util.TreeSet} + a stream pipeline. The
+   * previous implementation showed up at ~17% of CPU and was the top single-source allocator in JFR profiling. Browsers
+   * send 1–4 entries with no q-values in the common case; for that path the insertion sort is O(N) over already-sorted
+   * weights.
+   * <p>
+   * A {@code q} parameter counts only when it is a qvalue as RFC 9110 section 12.4.2 defines it: {@code 0} or {@code 1},
+   * optionally followed by a decimal point and up to three digits, which must all be zero after {@code 1}. Anything else
+   * (a sign, a value above one, more digits, an exponent, {@code NaN}) is ignored, and the coding gets the default weight
+   * of one as if it had no {@code q} parameter.
    *
    * @param value the raw header value, e.g. {@code "gzip, deflate, br;q=0.5"}
    * @return the encodings in priority order, never null
@@ -231,11 +237,7 @@ public final class HTTPTools {
               if (qEnd < 0 || qEnd > end) {
                 qEnd = end;
               }
-              try {
-                weight = Double.parseDouble(value.substring(qStart, qEnd).trim());
-              } catch (NumberFormatException ignored) {
-                // Malformed q-value — leave weight at default 1.0.
-              }
+              weight = parseQValue(value, qStart, qEnd);
               break;
             }
             int next = value.indexOf(';', p);
@@ -781,6 +783,52 @@ public final class HTTPTools {
     if (!parameters.containsKey(name) || encoded) {
       parameters.put(name, value);
     }
+  }
+
+  /**
+   * Parses a qvalue (RFC 9110 section 12.4.2), ignoring whitespace around it.
+   *
+   * <pre>
+   *   qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
+   * </pre>
+   *
+   * @param value the string that holds the qvalue
+   * @param start the index of its first character
+   * @param end   the index after its last character
+   * @return the weight, or the default weight of one if the characters are not a qvalue
+   */
+  private static double parseQValue(String value, int start, int end) {
+    while (start < end && (value.charAt(start) == ' ' || value.charAt(start) == '\t')) {
+      start++;
+    }
+    while (end > start && (value.charAt(end - 1) == ' ' || value.charAt(end - 1) == '\t')) {
+      end--;
+    }
+
+    // At most a digit, a decimal point and three more digits
+    int length = end - start;
+    if (length < 1 || length > 5) {
+      return 1.0;
+    }
+
+    char first = value.charAt(start);
+    if ((first != '0' && first != '1') || (length > 1 && value.charAt(start + 1) != '.')) {
+      return 1.0;
+    }
+
+    int thousandths = 0;
+    int place = 100;
+    for (int i = start + 2; i < end; i++) {
+      char c = value.charAt(i);
+      if (c < '0' || c > '9' || (first == '1' && c != '0')) {
+        return 1.0;
+      }
+
+      thousandths += (c - '0') * place;
+      place /= 10;
+    }
+
+    return first == '1' ? 1.0 : thousandths / 1000.0;
   }
 
   /**
