@@ -536,6 +536,106 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     }
   }
 
+  @DataProvider
+  public Object[][] malformedRequestHeaders() {
+    // A field name that is not lowercase.
+    var invalidName = new ByteArrayOutputStream();
+    invalidName.writeBytes(postWithContentLength(null));
+    invalidName.writeBytes(new byte[]{0x00, 0x01, 'X', 0x01, 'v'});
+
+    // A priority block that makes the stream depend on itself.
+    var selfDependency = new ByteArrayOutputStream();
+    selfDependency.writeBytes(new byte[]{0, 0, 0, 1, 16});
+    selfDependency.writeBytes(postWithContentLength(null));
+
+    return new Object[][]{
+        {"content-length", 0x4 /* END_HEADERS */, postWithContentLength("x")},
+        {"field name", 0x4 /* END_HEADERS */, invalidName.toByteArray()},
+        {"self dependency", 0x4 | 0x20 /* END_HEADERS | PRIORITY */, selfDependency.toByteArray()}
+    };
+  }
+
+  @Test(dataProvider = "malformedRequestHeaders")
+  public void trailers_after_malformed_request_headers_are_ignored(String malformed, int flags, byte[] payload)
+      throws Exception {
+    // Use case: A request reset for its malformed headers may already have its trailers in flight. They are ignored,
+    // and the connection stays open and serves the next request.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    try (var server = makeServer("http", (_, res) -> res.setStatus(200), listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Open a stream with malformed headers and a body still to come.
+      writeFrame(out, 0x1 /* HEADERS */, flags, 1, payload);
+      out.flush();
+      assertEquals(readUntilRstStream(in), 0x1 /* PROTOCOL_ERROR */);
+
+      // Trailers the client sent before it saw the reset.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, LITERAL_TRAILER);
+      out.flush();
+      assertPingAcked(sock);
+
+      // The connection still serves a new request.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3, MINIMAL_HPACK_GET);
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 3);
+    }
+  }
+
+  @DataProvider
+  public Object[][] handlerResets() {
+    // Whether the handler fails on its own, and the RST_STREAM code the server sends.
+    return new Object[][]{
+        {false, 0x0 /* NO_ERROR */},
+        {true, 0x2 /* INTERNAL_ERROR */}
+    };
+  }
+
+  @Test(dataProvider = "handlerResets")
+  public void trailers_after_handler_reset_are_ignored(boolean handlerFails, int expectedCode) throws Exception {
+    // Use case: A stream reset after its handler ended early, on a body over the size limit or on the handler's own
+    // failure, may still have trailers in flight. They are ignored and the connection serves the next request.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var handlerThread = new AtomicReference<Thread>();
+    HTTPHandler handler = (req, res) -> {
+      if (req.getMethod().is(HTTPMethod.POST)) {
+        handlerThread.set(Thread.currentThread());
+        if (handlerFails) {
+          throw new IllegalStateException("Expected by the test");
+        }
+        req.getInputStream().readAllBytes();
+      }
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).withMaxRequestBodySize(Map.of("*", 10L)).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Send a request whose body is over the size limit and still open.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, postWithContentLength(null));
+      writeFrame(out, 0x0 /* DATA */, 0, 1, new byte[100]);
+      out.flush();
+
+      // The server resets the stream. Wait for it to finish cleaning up after the handler.
+      assertEquals(readUntilRstStream(in), expectedCode);
+      assertTrue(handlerThread.get().join(Duration.ofSeconds(30)), "The handler never completed");
+
+      // Trailers the client sent before it saw the reset.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, LITERAL_TRAILER);
+      out.flush();
+      assertPingAcked(sock);
+
+      // The connection still serves a new request.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3, MINIMAL_HPACK_GET);
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 3);
+    }
+  }
+
   /**
    * RFC 9113 §5.1 — a DATA frame on a recently-closed stream (one the client just RST'd) must produce
    * {@code GOAWAY(STREAM_CLOSED)} (error code {@code 0x5}).

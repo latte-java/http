@@ -109,12 +109,12 @@ public class HTTP2HeaderFrameHandler {
     // RFC 9113 §5.3.1 — a stream cannot depend on itself. Checked after the HPACK decode so the dynamic table stays
     // synchronized even though the request is rejected.
     if (f.priorityDependency() == stream.streamId()) {
-      stream.deregister();
+      stream.deregisterReset();
       return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
     }
 
     if (!HTTP2Tools.validateHeaders(fields, false)) {
-      stream.deregister();
+      stream.deregisterReset();
       return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
     }
 
@@ -135,7 +135,7 @@ public class HTTP2HeaderFrameHandler {
           // RFC 9113 §8.1.2.6 — a content-length that isn't all digits (signed, negative, or unparseable) is a stream
           // error of type PROTOCOL_ERROR.
           logger.log(Level.DEBUG, "Malformed content-length [{0}] on stream [{1}]", field.value(), stream.streamId());
-          stream.deregister();
+          stream.deregisterReset();
           return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
         }
         break;
@@ -150,7 +150,7 @@ public class HTTP2HeaderFrameHandler {
       }
     } catch (IllegalStateException e) {
       // RFC 9113 §8.1 — HEADERS received in a state where the stream cannot accept them is a stream error.
-      stream.deregister();
+      stream.deregisterReset();
       return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.STREAM_CLOSED);
     }
 

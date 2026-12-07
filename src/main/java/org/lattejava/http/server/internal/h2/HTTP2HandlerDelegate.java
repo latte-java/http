@@ -122,7 +122,7 @@ public class HTTP2HandlerDelegate implements Runnable {
       if (stream.state() != HTTP2Stream.State.CLOSED) {
         writer.enqueueOrCloseWriter(new HTTP2Frame.RSTStreamFrame(stream.streamId(), HTTP2ErrorCode.NO_ERROR.value));
       }
-      stream.deregister();
+      stream.deregisterReset();
     } catch (Exception e) {
       if (stream.sendWindow().isClosed()) {
         // The stream was reset by either side, and RFC 9113 §5.4.2 forbids answering a reset with another RST_STREAM.
@@ -149,7 +149,7 @@ public class HTTP2HandlerDelegate implements Runnable {
       } catch (InterruptedException ie) {
         Thread.currentThread().interrupt();
       }
-      stream.deregister();
+      stream.deregisterReset();
     } finally {
       // Clean up temporary files if instructed to do so, using the request-scoped configuration as HTTP/1.1 does.
       request.getMultiPartStreamProcessor().deleteTemporaryFiles();
