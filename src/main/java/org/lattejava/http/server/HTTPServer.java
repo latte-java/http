@@ -42,6 +42,11 @@ public class HTTPServer implements Closeable, Configurable<HTTPServer> {
   /**
    * Shuts down every listener and resets the server so that {@link #start()} can be called again. Safe to call on a
    * server that was never started or whose start failed.
+   * <p>
+   * This method blocks while requests in flight finish, for up to the configured shutdown duration, and then interrupts
+   * whatever is left. A handler that calls it from its own request thread always waits the full duration, because its
+   * own request is one of the requests in flight and can't finish until this method returns. To shut down from a
+   * handler, call this method from another thread so the handler can return and send its response.
    */
   @Override
   public synchronized void close() {
