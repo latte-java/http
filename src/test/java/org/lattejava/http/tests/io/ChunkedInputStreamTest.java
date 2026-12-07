@@ -64,7 +64,7 @@ public class ChunkedInputStreamTest {
     assertEquals(e.getState(), "ChunkCR");
   }
 
-  @DataProvider(name = "invalidChunkExtensions")
+  @DataProvider
   public Object[][] invalidChunkExtensions() {
     return new Object[][]{
         // Chunk size line, the parser state that rejects it

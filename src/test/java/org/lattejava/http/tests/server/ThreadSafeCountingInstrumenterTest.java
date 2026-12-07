@@ -14,7 +14,7 @@ import static org.testng.Assert.*;
 /**
  * Drives real HTTP/1.1 traffic through a server and checks every {@link ThreadSafeCountingInstrumenter} counter.
  */
-public class ThreadSafeCountingInstrumenterTest {
+public class ThreadSafeCountingInstrumenterTest extends BaseTest {
   @Test
   public void countersTrackRealTraffic() throws Exception {
     // Use case: A chunked request answered with a chunked response, followed by a malformed request, moves each
@@ -33,6 +33,7 @@ public class ThreadSafeCountingInstrumenterTest {
 
     try (var server = new HTTPServer().withHandler(handler)
                                       .withInstrumenter(instrumenter)
+                                      .withSendDateHeader(false)
                                       .withListener(new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0))
                                       .start()) {
       assertEquals(instrumenter.getServers(), 1);
@@ -53,8 +54,16 @@ public class ThreadSafeCountingInstrumenterTest {
         socket.setSoTimeout(10_000);
         socket.getOutputStream().write(request);
         String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        assertTrue(response.startsWith("HTTP/1.1 200 "), response);
-        assertTrue(response.contains("transfer-encoding: chunked\r\n"), response);
+        assertEquals(response, """
+            HTTP/1.1 200 \r
+            connection: close\r
+            transfer-encoding: chunked\r
+            \r
+            d\r
+            response-body\r
+            0\r
+            \r
+            """);
       }
 
       waitFor(() -> instrumenter.getWorkers() == 0);
@@ -71,9 +80,8 @@ public class ThreadSafeCountingInstrumenterTest {
       // A request without a Host header is rejected with a 400 and an unexpected close.
       try (var socket = new Socket("127.0.0.1", server.getActualPort())) {
         socket.setSoTimeout(10_000);
-        socket.getOutputStream().write("GET / HTTP/1.1\r\n\r\n".getBytes(StandardCharsets.UTF_8));
-        String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        assertTrue(response.startsWith("HTTP/1.1 400 "), response);
+        assertEquals(sendAndReadUntilClose(socket, "GET / HTTP/1.1\r\n\r\n"),
+            "HTTP/1.1 400 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
       }
 
       waitFor(() -> instrumenter.getWorkers() == 0);

@@ -270,6 +270,7 @@ public class HTTPContextTest {
     try (var server = new HTTPServer().withHandler(handler)
                                       .withBaseDir(tempDir)
                                       .withContextPath("/app")
+                                      .withSendDateHeader(false)
                                       .withListener(new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0))
                                       .start();
          var socket = new Socket("127.0.0.1", server.getActualPort())) {
@@ -279,7 +280,7 @@ public class HTTPContextTest {
       socket.setSoTimeout(10_000);
       socket.getOutputStream().write("GET /app/index.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.UTF_8));
       String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-      assertTrue(response.startsWith("HTTP/1.1 200 "), response);
+      assertEquals(response, "HTTP/1.1 200 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
 
       assertSame(observedContext.get(), server.getContext());
       assertEquals(observedContext.get().baseDir, tempDir);

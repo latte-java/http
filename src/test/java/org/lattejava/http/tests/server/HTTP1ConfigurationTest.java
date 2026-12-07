@@ -11,6 +11,15 @@ import module org.testng;
 import static org.testng.Assert.*;
 
 public class HTTP1ConfigurationTest extends BaseTest {
+  private static final ConfigurationSetting<HTTP1Configuration, Integer> ChunkedBufferSize = new ConfigurationSetting<>(
+      "chunkedBufferSize", HTTP1Configuration::withChunkedBufferSize, HTTP1Configuration::getChunkedBufferSize);
+
+  private static final ConfigurationSetting<HTTP1Configuration, Integer> MaxRequestChunkSize = new ConfigurationSetting<>(
+      "maxRequestChunkSize", HTTP1Configuration::withMaxRequestChunkSize, HTTP1Configuration::getMaxRequestChunkSize);
+
+  private static final ConfigurationSetting<HTTP1Configuration, Integer> MaxResponseChunkSize = new ConfigurationSetting<>(
+      "maxResponseChunkSize", HTTP1Configuration::withMaxResponseChunkSize, HTTP1Configuration::getMaxResponseChunkSize);
+
   @Test
   public void builder_round_trips() {
     var c = new HTTP1Configuration()
@@ -36,14 +45,23 @@ public class HTTP1ConfigurationTest extends BaseTest {
     new HTTP1Configuration().withExpectValidator(null);
   }
 
-  @Test
-  public void chunked_buffer_size_range() {
-    // Use case: Chunked buffer sizes above the minimum are accepted and sizes below it are rejected with an
-    // IllegalArgumentException.
-    assertEquals(new HTTP1Configuration().withChunkedBufferSize(1025).getChunkedBufferSize(), 1025);
+  @DataProvider
+  public Object[][] acceptedValues() {
+    return new Object[][]{
+        // Setting, a value at the edge of its accepted range
+        {ChunkedBufferSize, 1025},
+        {MaxRequestChunkSize, 1},
+        {MaxRequestChunkSize, 0x0FFFFFFF},
+        {MaxResponseChunkSize, 128}
+    };
+  }
 
-    var e = expectThrows(IllegalArgumentException.class, () -> new HTTP1Configuration().withChunkedBufferSize(1023));
-    assertEquals(e.getMessage(), "The chunked buffer size must be greater than or equal to 1024 bytes");
+  @Test(dataProvider = "acceptedValues")
+  public void accepts_value_at_range_boundary(ConfigurationSetting<HTTP1Configuration, ?> setting, Object value) {
+    // Use case: A value on the edge of a setting's accepted range is accepted and stored.
+    var config = new HTTP1Configuration();
+    setting.set(config, value);
+    assertEquals(setting.get(config), value);
   }
 
   @Test
@@ -66,52 +84,49 @@ public class HTTP1ConfigurationTest extends BaseTest {
         + Integer.toHexString(body.length()) + "\r\n" + body + "\r\n0\r\n\r\n";
 
     // Under the default maximum the chunk is read intact.
-    try (var ignore = makeServer("http", handler).start(); var socket = makeClientSocket("http")) {
+    try (var ignore = makeServer("http", handler).withSendDateHeader(false).start(); var socket = makeClientSocket("http")) {
       socket.setSoTimeout(10_000);
-      socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
-      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
-      assertTrue(response.startsWith("HTTP/1.1 200 "), response);
+      assertEquals(sendAndReadUntilClose(socket, request), "HTTP/1.1 200 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
       assertEquals(received.get(), body);
       assertNull(failure.get());
     }
 
     // Under a maximum smaller than the chunk the read fails.
     received.set(null);
-    var server = makeServer("http", handler).withHTTP1(h1 -> h1.withMaxRequestChunkSize(body.length() - 1));
+    var server = makeServer("http", handler).withSendDateHeader(false)
+                                            .withHTTP1(h1 -> h1.withMaxRequestChunkSize(body.length() - 1));
     try (var ignore = server.start();
          var socket = makeClientSocket("http")) {
       socket.setSoTimeout(10_000);
-      socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
-      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
-      assertTrue(response.startsWith("HTTP/1.1 400 "), response);
+      assertEquals(sendAndReadUntilClose(socket, request), "HTTP/1.1 400 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
       assertNull(received.get());
-      assertTrue(failure.get() instanceof ChunkException, String.valueOf(failure.get()));
+      assertEquals(failure.get().getClass(), ChunkException.class);
+      assertEquals(failure.get().getMessage(), "Chunk size [32] exceeds the configured maximum of [31] bytes.");
     }
   }
 
-  @Test
-  public void max_request_chunk_size_range() {
-    // Use case: Maximum request chunk sizes from the minimum through the maximum are accepted, and one past either end
-    // is rejected with an IllegalArgumentException.
-    assertEquals(new HTTP1Configuration().withMaxRequestChunkSize(1).getMaxRequestChunkSize(), 1);
-    assertEquals(new HTTP1Configuration().withMaxRequestChunkSize(0x0FFFFFFF).getMaxRequestChunkSize(), 0x0FFFFFFF);
-
-    String message = "The maximum request chunk size must be between 1 and [" + 0x0FFFFFFF + "] (~256 Megabytes).";
-    var below = expectThrows(IllegalArgumentException.class, () -> new HTTP1Configuration().withMaxRequestChunkSize(0));
-    assertEquals(below.getMessage(), message);
-    var above = expectThrows(IllegalArgumentException.class,
-        () -> new HTTP1Configuration().withMaxRequestChunkSize(0x0FFFFFFF + 1));
-    assertEquals(above.getMessage(), message);
+  @DataProvider
+  public Object[][] rejectedValues() {
+    String requestChunkSize = "The maximum request chunk size must be between 1 and [" + 0x0FFFFFFF + "] (~256 Megabytes).";
+    return new Object[][]{
+        // Setting, a value just outside its accepted range, expected message
+        {ChunkedBufferSize, 1023, "The chunked buffer size must be greater than or equal to 1024 bytes"},
+        {MaxRequestChunkSize, 0, requestChunkSize},
+        {MaxRequestChunkSize, 0x0FFFFFFF + 1, requestChunkSize},
+        {MaxResponseChunkSize, 127, "The maximum chunk size must be greater than or equal to 128."}
+    };
   }
 
-  @Test
-  public void max_response_chunk_size_range() {
-    // Use case: The minimum maximum response chunk size is accepted and one below it is rejected with an
-    // IllegalArgumentException.
-    assertEquals(new HTTP1Configuration().withMaxResponseChunkSize(128).getMaxResponseChunkSize(), 128);
+  @Test(dataProvider = "rejectedValues")
+  public void rejects_value_outside_range(ConfigurationSetting<HTTP1Configuration, ?> setting, Object value,
+                                          String expectedMessage) {
+    // Use case: A value just outside a setting's accepted range is rejected with an IllegalArgumentException that
+    // explains the range, and the setting keeps its previous value.
+    var config = new HTTP1Configuration();
+    Object before = setting.get(config);
 
-    var e = expectThrows(IllegalArgumentException.class, () -> new HTTP1Configuration().withMaxResponseChunkSize(127));
-    assertEquals(e.getMessage(), "The maximum chunk size must be greater than or equal to 128.");
+    var e = expectThrows(IllegalArgumentException.class, () -> setting.set(config, value));
+    assertEquals(e.getMessage(), expectedMessage);
+    assertEquals(setting.get(config), before);
   }
-
 }

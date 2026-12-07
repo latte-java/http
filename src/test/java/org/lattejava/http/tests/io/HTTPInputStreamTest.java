@@ -49,7 +49,7 @@ public class HTTPInputStreamTest extends BaseTest {
     var stream = unreadBody(1025, 1024);
     var e = expectThrows(TooManyBytesToDrainException.class, stream::drain);
     assertEquals(e.getMaximumDrainedBytes(), 1024);
-    assertTrue(e.getDrainedBytes() > 1024, "Drained [" + e.getDrainedBytes() + "]");
+    assertEquals(e.getDrainedBytes(), 1025);
   }
 
   @Test
@@ -101,7 +101,8 @@ public class HTTPInputStreamTest extends BaseTest {
     assertTrue(compressed.length < 64 * 1024);
 
     var stream = compressedBody(compressed, 64 * 1024);
-    expectThrows(ContentTooLargeException.class, stream::readAllBytes);
+    var e = expectThrows(ContentTooLargeException.class, stream::readAllBytes);
+    assertEquals(e.getMessage(), "The maximum request size has been exceeded. The maximum request size is [65536] bytes.");
   }
 
   @Test(dataProvider = "contentEncoding")

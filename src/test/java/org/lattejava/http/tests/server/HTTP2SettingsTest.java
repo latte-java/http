@@ -13,12 +13,6 @@ import org.lattejava.http.server.internal.h2.HTTP2Settings;
 import static org.testng.Assert.*;
 
 public class HTTP2SettingsTest extends BaseHTTP2RawTest {
-  /** Minimal HPACK GET: {@code :method GET}, {@code :path /}, {@code :scheme http}, {@code :authority localhost}. */
-  private static final byte[] MINIMAL_HPACK_GET = {
-      (byte) 0x82, (byte) 0x84, (byte) 0x86,
-      (byte) 0x41, 0x09, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'
-  };
-
   @Test
   public void defaults_match_rfc() {
     HTTP2Settings s = HTTP2Settings.defaults();
@@ -104,8 +98,8 @@ public class HTTP2SettingsTest extends BaseHTTP2RawTest {
 
   @Test(dataProvider = "settingsAtMaximum")
   public void mid_connection_setting_at_maximum_is_acknowledged(String name, int id, int value) throws Exception {
-    // Use case: A mid-connection SETTINGS carrying a parameter at its largest legal value is acknowledged and the
-    // connection keeps serving.
+    // Use case: A mid-connection SETTINGS carrying a parameter at the largest value the server accepts is acknowledged
+    // and the connection keeps serving.
     try (var server = makeServer("http", (req, res) -> res.setStatus(200), sniffListener()).start();
          var sock = openH2CConnection(server.getActualPort())) {
       sock.setSoTimeout(5000);
@@ -128,8 +122,8 @@ public class HTTP2SettingsTest extends BaseHTTP2RawTest {
   @Test(dataProvider = "settingsAboveMaximum")
   public void mid_connection_setting_above_maximum_triggers_protocol_error(String name, int id, int value)
       throws Exception {
-    // Use case: A mid-connection SETTINGS carrying a parameter one past its largest legal value is a connection
-    // PROTOCOL_ERROR.
+    // Use case: A mid-connection SETTINGS carrying a parameter one past the largest value the server accepts is a
+    // connection PROTOCOL_ERROR.
     try (var server = makeServer("http", (req, res) -> res.setStatus(200), sniffListener()).start();
          var sock = openH2CConnection(server.getActualPort())) {
       sock.setSoTimeout(5000);
@@ -196,10 +190,6 @@ public class HTTP2SettingsTest extends BaseHTTP2RawTest {
       }
       assertEquals(received, bodyLength);
     }
-  }
-
-  private static HTTPListenerConfiguration sniffListener() {
-    return new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
   }
 
   /** Writes a SETTINGS frame with a single parameter. */

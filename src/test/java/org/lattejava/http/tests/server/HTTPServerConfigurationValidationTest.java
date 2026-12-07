@@ -14,6 +14,7 @@ import org.lattejava.http.io.MultipartFileUploadPolicy;
 import org.lattejava.http.server.HTTPListenerConfiguration;
 import org.lattejava.http.server.HTTPServer;
 import org.lattejava.http.server.HTTPServerConfiguration;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
@@ -23,6 +24,51 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
 public class HTTPServerConfigurationValidationTest {
+  private static final ConfigurationSetting<HTTPServerConfiguration, Duration> InitialReadTimeout = new ConfigurationSetting<>("initialReadTimeout",
+      HTTPServerConfiguration::withInitialReadTimeout, HTTPServerConfiguration::getInitialReadTimeoutDuration);
+
+  private static final ConfigurationSetting<HTTPServerConfiguration, Duration> KeepAliveTimeout = new ConfigurationSetting<>("keepAliveTimeout",
+      HTTPServerConfiguration::withKeepAliveTimeoutDuration, HTTPServerConfiguration::getKeepAliveTimeoutDuration);
+
+  private static final ConfigurationSetting<HTTPServerConfiguration, Duration> MaxConnectionAge = new ConfigurationSetting<>("maxConnectionAge",
+      HTTPServerConfiguration::withMaxConnectionAgeDuration, HTTPServerConfiguration::getMaxConnectionAgeDuration);
+
+  private static final ConfigurationSetting<HTTPServerConfiguration, Integer> MaxPendingSocketConnections = new ConfigurationSetting<>("maxPendingSocketConnections",
+      HTTPServerConfiguration::withMaxPendingSocketConnections, HTTPServerConfiguration::getMaxPendingSocketConnections);
+
+  private static final ConfigurationSetting<HTTPServerConfiguration, Map<String, Long>> MaxRequestBodySize = new ConfigurationSetting<>("maxRequestBodySize",
+      HTTPServerConfiguration::withMaxRequestBodySize, HTTPServerConfiguration::getMaxRequestBodySize);
+
+  private static final ConfigurationSetting<HTTPServerConfiguration, Integer> MaxRequestHeaderSize = new ConfigurationSetting<>("maxRequestHeaderSize",
+      HTTPServerConfiguration::withMaxRequestHeaderSize, HTTPServerConfiguration::getMaxRequestHeaderSize);
+
+  private static final ConfigurationSetting<HTTPServerConfiguration, Integer> MaximumBytesToDrain = new ConfigurationSetting<>("maximumBytesToDrain",
+      HTTPServerConfiguration::withMaximumBytesToDrain, HTTPServerConfiguration::getMaxBytesToDrain);
+
+  private static final ConfigurationSetting<HTTPServerConfiguration, Long> MinimumReadThroughput = new ConfigurationSetting<>("minimumReadThroughput",
+      HTTPServerConfiguration::withMinimumReadThroughput, HTTPServerConfiguration::getMinimumReadThroughput);
+
+  private static final ConfigurationSetting<HTTPServerConfiguration, Long> MinimumWriteThroughput = new ConfigurationSetting<>("minimumWriteThroughput",
+      HTTPServerConfiguration::withMinimumWriteThroughput, HTTPServerConfiguration::getMinimumWriteThroughput);
+
+  private static final ConfigurationSetting<HTTPServerConfiguration, Duration> ProcessingTimeout = new ConfigurationSetting<>("processingTimeout",
+      HTTPServerConfiguration::withProcessingTimeoutDuration, HTTPServerConfiguration::getProcessingTimeoutDuration);
+
+  private static final ConfigurationSetting<HTTPServerConfiguration, Duration> ReadThroughputCalculationDelay = new ConfigurationSetting<>("readThroughputCalculationDelay",
+      HTTPServerConfiguration::withReadThroughputCalculationDelayDuration, HTTPServerConfiguration::getReadThroughputCalculationDelay);
+
+  private static final ConfigurationSetting<HTTPServerConfiguration, Integer> RequestBufferSize = new ConfigurationSetting<>("requestBufferSize",
+      HTTPServerConfiguration::withRequestBufferSize, HTTPServerConfiguration::getRequestBufferSize);
+
+  private static final ConfigurationSetting<HTTPServerConfiguration, Integer> ResponseBufferSize = new ConfigurationSetting<>("responseBufferSize",
+      HTTPServerConfiguration::withResponseBufferSize, HTTPServerConfiguration::getResponseBufferSize);
+
+  private static final ConfigurationSetting<HTTPServerConfiguration, Duration> ShutdownDuration = new ConfigurationSetting<>("shutdownDuration",
+      HTTPServerConfiguration::withShutdownDuration, HTTPServerConfiguration::getShutdownDuration);
+
+  private static final ConfigurationSetting<HTTPServerConfiguration, Duration> WriteThroughputCalculationDelay = new ConfigurationSetting<>("writeThroughputCalculationDelay",
+      HTTPServerConfiguration::withWriteThroughputCalculationDelayDuration, HTTPServerConfiguration::getWriteThroughputCalculationDelay);
+
   @Test
   public void keepAliveTimeout_defaults_to_20_seconds() {
     assertEquals(new HTTPServerConfiguration().getKeepAliveTimeoutDuration(), Duration.ofSeconds(20));
@@ -166,188 +212,165 @@ public class HTTPServerConfigurationValidationTest {
     }
   }
 
-  @Test
-  public void durations_reject_zero_and_negative() {
-    // Use case: Every timeout and delay duration that must be positive rejects zero and negative values with an
-    // IllegalArgumentException naming the setting.
-    Map<String, Consumer<Duration>> setters = new LinkedHashMap<>();
-    setters.put("client timeout", d -> new HTTPServerConfiguration().withInitialReadTimeout(d));
-    setters.put("keep-alive timeout", d -> new HTTPServerConfiguration().withKeepAliveTimeoutDuration(d));
-    setters.put("max connection age", d -> new HTTPServerConfiguration().withMaxConnectionAgeDuration(d));
-    setters.put("processing timeout", d -> new HTTPServerConfiguration().withProcessingTimeoutDuration(d));
-    setters.put("read throughput delay", d -> new HTTPServerConfiguration().withReadThroughputCalculationDelayDuration(d));
-    setters.put("shutdown duration", d -> new HTTPServerConfiguration().withShutdownDuration(d));
-    setters.put("write throughput delay", d -> new HTTPServerConfiguration().withWriteThroughputCalculationDelayDuration(d));
-
-    setters.forEach((name, setter) -> {
-      for (Duration invalid : List.of(Duration.ZERO, Duration.ofMillis(-1))) {
-        var e = expectThrows(IllegalArgumentException.class, () -> setter.accept(invalid));
-        assertTrue(e.getMessage().contains(name), "[" + name + "] message was: " + e.getMessage());
-      }
-    });
+  @DataProvider
+  public Object[][] acceptedValues() {
+    Duration smallest = Duration.ofMillis(1);
+    return new Object[][]{
+        // Setting, a value at the edge of its accepted range
+        {InitialReadTimeout, smallest},
+        {KeepAliveTimeout, smallest},
+        {MaxConnectionAge, smallest},
+        {ProcessingTimeout, smallest},
+        {ReadThroughputCalculationDelay, smallest},
+        {ShutdownDuration, smallest},
+        {WriteThroughputCalculationDelay, smallest},
+        {MaximumBytesToDrain, 1024},
+        {MaximumBytesToDrain, 256 * 1024 * 1024},
+        {MaxPendingSocketConnections, 25},
+        {MaxRequestHeaderSize, -1},
+        {MaxRequestHeaderSize, 1},
+        {MinimumReadThroughput, 512L},
+        {MinimumReadThroughput, -1L},
+        {MinimumWriteThroughput, 512L},
+        {MinimumWriteThroughput, -1L},
+        {RequestBufferSize, 1},
+        {ResponseBufferSize, -1},
+        {ResponseBufferSize, 1}
+    };
   }
 
-  @Test
-  public void durations_accept_smallest_positive_value() {
-    // Use case: The smallest positive duration is accepted and stored for each timeout and delay setting.
-    Duration min = Duration.ofMillis(1);
-    var config = new HTTPServerConfiguration().withInitialReadTimeout(min)
-                                              .withKeepAliveTimeoutDuration(min)
-                                              .withMaxConnectionAgeDuration(min)
-                                              .withProcessingTimeoutDuration(min)
-                                              .withReadThroughputCalculationDelayDuration(min)
-                                              .withShutdownDuration(min)
-                                              .withWriteThroughputCalculationDelayDuration(min);
-    assertEquals(config.getInitialReadTimeoutDuration(), min);
-    assertEquals(config.getKeepAliveTimeoutDuration(), min);
-    assertEquals(config.getMaxConnectionAgeDuration(), min);
-    assertEquals(config.getProcessingTimeoutDuration(), min);
-    assertEquals(config.getReadThroughputCalculationDelay(), min);
-    assertEquals(config.getShutdownDuration(), min);
-    assertEquals(config.getWriteThroughputCalculationDelay(), min);
-  }
-
-  @Test
-  public void durations_reject_null() {
-    // Use case: Every required duration rejects null, while the optional max connection age accepts null to clear it.
-    List<Runnable> setters = List.of(
-        () -> new HTTPServerConfiguration().withInitialReadTimeout(null),
-        () -> new HTTPServerConfiguration().withKeepAliveTimeoutDuration(null),
-        () -> new HTTPServerConfiguration().withProcessingTimeoutDuration(null),
-        () -> new HTTPServerConfiguration().withReadThroughputCalculationDelayDuration(null),
-        () -> new HTTPServerConfiguration().withShutdownDuration(null),
-        () -> new HTTPServerConfiguration().withWriteThroughputCalculationDelayDuration(null));
-    for (Runnable setter : setters) {
-      expectThrows(NullPointerException.class, setter::run);
-    }
-
-    assertNull(new HTTPServerConfiguration().withMaxConnectionAgeDuration(Duration.ofSeconds(1))
-                                            .withMaxConnectionAgeDuration(null)
-                                            .getMaxConnectionAgeDuration());
-  }
-
-  @Test
-  public void maxBytesToDrain_boundaries() {
-    // Use case: The drain limit accepts values from its minimum through its maximum and rejects one past either end.
+  @Test(dataProvider = "acceptedValues")
+  public void accepts_value_at_range_boundary(ConfigurationSetting<HTTPServerConfiguration, ?> setting, Object value) {
+    // Use case: A value on the edge of a setting's accepted range, or its disabled marker, is accepted and stored.
     var config = new HTTPServerConfiguration();
-    assertEquals(config.withMaximumBytesToDrain(1024).getMaxBytesToDrain(), 1024);
-    assertEquals(config.withMaximumBytesToDrain(256 * 1024 * 1024).getMaxBytesToDrain(), 256 * 1024 * 1024);
-
-    expectThrows(IllegalArgumentException.class, () -> config.withMaximumBytesToDrain(1023));
-    expectThrows(IllegalArgumentException.class, () -> config.withMaximumBytesToDrain(256 * 1024 * 1024 + 1));
-    assertEquals(config.getMaxBytesToDrain(), 256 * 1024 * 1024);
+    setting.set(config, value);
+    assertEquals(setting.get(config), value);
   }
 
   @Test
-  public void maxPendingSocketConnections_boundaries() {
-    // Use case: The pending-connection backlog accepts its minimum and rejects the value just below it.
-    var config = new HTTPServerConfiguration();
-    assertEquals(config.withMaxPendingSocketConnections(25).getMaxPendingSocketConnections(), 25);
-
-    var e = expectThrows(IllegalArgumentException.class, () -> config.withMaxPendingSocketConnections(24));
-    assertTrue(e.getMessage().contains("pending socket connections"), e.getMessage());
-    assertEquals(config.getMaxPendingSocketConnections(), 25);
-  }
-
-  @Test
-  public void maxRequestBodySize_validation() {
-    // Use case: The request body size map rejects a null map, null keys, null values, zero and negatives other than
-    // the unlimited marker, and accepts the unlimited marker and the smallest positive size.
-    var config = new HTTPServerConfiguration();
-    expectThrows(NullPointerException.class, () -> config.withMaxRequestBodySize(null));
-
-    Map<String, Long> nullKey = new HashMap<>();
-    nullKey.put(null, 1024L);
-    expectThrows(NullPointerException.class, () -> config.withMaxRequestBodySize(nullKey));
-
-    Map<String, Long> nullValue = new HashMap<>();
-    nullValue.put("application/json", null);
-    expectThrows(NullPointerException.class, () -> config.withMaxRequestBodySize(nullValue));
-
-    for (long invalid : new long[]{0, -2}) {
-      var e = expectThrows(IllegalArgumentException.class, () -> config.withMaxRequestBodySize(Map.of("application/json", invalid)));
-      assertTrue(e.getMessage().contains("[application/json]"), e.getMessage());
-    }
-
-    config.withMaxRequestBodySize(Map.of("application/json", -1L, "text/plain", 1L));
-    assertEquals(config.getMaxRequestBodySize().get("application/json"), Long.valueOf(-1));
-    assertEquals(config.getMaxRequestBodySize().get("text/plain"), Long.valueOf(1));
-  }
-
-  @Test
-  public void maxRequestHeaderSize_boundaries() {
-    // Use case: The request header size accepts the unlimited marker and the smallest positive size, and rejects zero
-    // and other negatives.
-    var config = new HTTPServerConfiguration();
-    assertEquals(config.withMaxRequestHeaderSize(-1).getMaxRequestHeaderSize(), -1);
-    assertEquals(config.withMaxRequestHeaderSize(1).getMaxRequestHeaderSize(), 1);
-    expectThrows(IllegalArgumentException.class, () -> config.withMaxRequestHeaderSize(0));
-    expectThrows(IllegalArgumentException.class, () -> config.withMaxRequestHeaderSize(-2));
-  }
-
-  @Test
-  public void minimumThroughput_boundaries() {
-    // Use case: The minimum read and write throughputs accept the floor and the disabled marker, and reject the value
-    // just below the floor.
-    var config = new HTTPServerConfiguration();
-    assertEquals(config.withMinimumReadThroughput(512).getMinimumReadThroughput(), 512);
-    assertEquals(config.withMinimumWriteThroughput(512).getMinimumWriteThroughput(), 512);
-    assertEquals(config.withMinimumReadThroughput(-1).getMinimumReadThroughput(), -1);
-    assertEquals(config.withMinimumWriteThroughput(-1).getMinimumWriteThroughput(), -1);
-
-    var read = expectThrows(IllegalArgumentException.class, () -> config.withMinimumReadThroughput(511));
-    assertTrue(read.getMessage().contains("read throughput"), read.getMessage());
-    var write = expectThrows(IllegalArgumentException.class, () -> config.withMinimumWriteThroughput(511));
-    assertTrue(write.getMessage().contains("write throughput"), write.getMessage());
-  }
-
-  @Test
-  public void nullComponents() {
-    // Use case: The handler, listeners, multipart configuration and other required components reject null, while the
-    // optional instrumenter accepts null to turn instrumentation off.
-    var config = new HTTPServerConfiguration();
-    expectThrows(NullPointerException.class, () -> config.withHandler(null));
-    expectThrows(NullPointerException.class, () -> config.withListener(null));
-    expectThrows(NullPointerException.class, () -> config.withListeners((HTTPListenerConfiguration[]) null));
-    expectThrows(NullPointerException.class, () -> config.withMultipartConfiguration(null));
-    expectThrows(NullPointerException.class, () -> config.withBaseDir(null));
-    expectThrows(NullPointerException.class, () -> config.withUnexpectedExceptionHandler(null));
-    expectThrows(NullPointerException.class, () -> config.withHTTP1(null));
-    expectThrows(NullPointerException.class, () -> config.withHTTP2(null));
-
-    config.withInstrumenter(new ThreadSafeCountingInstrumenter()).withInstrumenter(null);
+  public void instrumenter_accepts_null() {
+    // Use case: Setting the optional instrumenter back to null turns instrumentation off.
+    var config = new HTTPServerConfiguration().withInstrumenter(new ThreadSafeCountingInstrumenter())
+                                              .withInstrumenter(null);
     assertNull(config.getInstrumenter());
   }
 
   @Test
-  public void nullListenerArrayElement() {
+  public void maxConnectionAge_accepts_null() {
+    // Use case: Setting the optional max connection age back to null clears a previously configured limit.
+    var config = new HTTPServerConfiguration().withMaxConnectionAgeDuration(Duration.ofSeconds(1))
+                                              .withMaxConnectionAgeDuration(null);
+    assertNull(config.getMaxConnectionAgeDuration());
+  }
+
+  @Test
+  public void maxRequestBodySize_accepts_unlimited_and_smallest_size() {
+    // Use case: The request body size map accepts the unlimited marker and the smallest positive size per content type.
+    var config = new HTTPServerConfiguration().withMaxRequestBodySize(Map.of("application/json", -1L, "text/plain", 1L));
+    assertEquals(config.getMaxRequestBodySize().get("application/json"), Long.valueOf(-1));
+    assertEquals(config.getMaxRequestBodySize().get("text/plain"), Long.valueOf(1));
+  }
+
+  @DataProvider
+  public Object[][] nullArguments() {
+    Map<String, Long> nullKey = new HashMap<>();
+    nullKey.put(null, 1024L);
+    Map<String, Long> nullValue = new HashMap<>();
+    nullValue.put("application/json", null);
+
+    return new Object[][]{
+        // Setter, the call that passes null, expected message
+        {"withBaseDir", call(c -> c.withBaseDir(null)), "You cannot set the base dir to null"},
+        {"withHTTP1", call(c -> c.withHTTP1(null)), "You cannot pass a null HTTP/1 configuration consumer"},
+        {"withHTTP2", call(c -> c.withHTTP2(null)), "You cannot pass a null HTTP/2 configuration consumer"},
+        {"withHandler", call(c -> c.withHandler(null)), "You cannot set the handler to null"},
+        {"withInitialReadTimeout", call(c -> c.withInitialReadTimeout(null)), "You cannot set the client read timeout duration to null"},
+        {"withKeepAliveTimeoutDuration", call(c -> c.withKeepAliveTimeoutDuration(null)), "You cannot set the keep-alive timeout duration to null"},
+        {"withListener", call(c -> c.withListener(null)), "You cannot add a null HTTPListenerConfiguration"},
+        {"withListeners", call(c -> c.withListeners((HTTPListenerConfiguration[]) null)), "You cannot add a null array of HTTPListenerConfigurations"},
+        {"withMaxRequestBodySize", call(c -> c.withMaxRequestBodySize(null)), "You cannot set the maximum request body size map to null"},
+        {"withMaxRequestBodySize, null content type", call(c -> c.withMaxRequestBodySize(nullKey)), "You cannot specify a null value for content type"},
+        {"withMaxRequestBodySize, null size", call(c -> c.withMaxRequestBodySize(nullValue)), "You may not specify a null value for the maximum request body size"},
+        {"withMultipartConfiguration", call(c -> c.withMultipartConfiguration(null)), "You cannot set the multipart stream configuration to null"},
+        {"withProcessingTimeoutDuration", call(c -> c.withProcessingTimeoutDuration(null)), "You cannot set the processing timeout duration to null"},
+        {"withReadThroughputCalculationDelayDuration", call(c -> c.withReadThroughputCalculationDelayDuration(null)), "You cannot set the read throughput delay duration to null"},
+        {"withShutdownDuration", call(c -> c.withShutdownDuration(null)), "You cannot set the shutdown duration to null"},
+        {"withUnexpectedExceptionHandler", call(c -> c.withUnexpectedExceptionHandler(null)), "You cannot set the unexpected exception handler to null"},
+        {"withWriteThroughputCalculationDelayDuration", call(c -> c.withWriteThroughputCalculationDelayDuration(null)), "You cannot set the write throughput delay duration to null"}
+    };
+  }
+
+  @Test(dataProvider = "nullArguments")
+  public void rejects_null(String setter, Consumer<HTTPServerConfiguration> call, String expectedMessage) {
+    // Use case: A required setting rejects null with a NullPointerException that names the setting.
+    var e = expectThrows(NullPointerException.class, () -> call.accept(new HTTPServerConfiguration()));
+    assertEquals(e.getMessage(), expectedMessage);
+  }
+
+  @Test
+  public void rejects_null_listener_array_element() {
     // Use case: A null element in the listener array is rejected, and the listeners before it have already been
     // added.
     var config = new HTTPServerConfiguration();
     var first = new HTTPListenerConfiguration(4242);
-    expectThrows(NullPointerException.class, () -> config.withListeners(first, null));
+    var e = expectThrows(NullPointerException.class, () -> config.withListeners(first, null));
+    assertEquals(e.getMessage(), "You cannot add a null HTTPListenerConfiguration");
     assertEquals(config.getListeners().size(), 1);
     assertSame(config.getListeners().get(0), first);
   }
 
-  @Test
-  public void requestBufferSize_boundaries() {
-    // Use case: The request buffer size accepts the smallest positive size and rejects zero and negatives, including
-    // the disabled marker the response buffer allows.
-    var config = new HTTPServerConfiguration();
-    assertEquals(config.withRequestBufferSize(1).getRequestBufferSize(), 1);
-    expectThrows(IllegalArgumentException.class, () -> config.withRequestBufferSize(0));
-    expectThrows(IllegalArgumentException.class, () -> config.withRequestBufferSize(-1));
+  @DataProvider
+  public Object[][] rejectedValues() {
+    Duration negative = Duration.ofMillis(-1);
+    String drain = "The maximum bytes to drain must be greater than or equal to 1024 and less than or equal to 268,435,456 (256 Megabytes)";
+    String headerSize = "The maximum request header size must be greater than 0. Set to -1 to disable this limitation.";
+    String bodySize = "The maximum request body size must be greater than 0 for [application/json]. Set to -1 to disable this limitation.";
+    String responseBuffer = "The response buffer size must be greater than 0. Set to -1 to disable buffering completely.";
+    return new Object[][]{
+        // Setting, a value just outside its accepted range, expected message
+        {InitialReadTimeout, Duration.ZERO, "The client timeout duration must be greater than 0"},
+        {InitialReadTimeout, negative, "The client timeout duration must be greater than 0"},
+        {KeepAliveTimeout, Duration.ZERO, "The keep-alive timeout duration must be grater than 0"},
+        {KeepAliveTimeout, negative, "The keep-alive timeout duration must be grater than 0"},
+        {MaxConnectionAge, Duration.ZERO, "The max connection age duration must be greater than 0"},
+        {MaxConnectionAge, negative, "The max connection age duration must be greater than 0"},
+        {ProcessingTimeout, Duration.ZERO, "The processing timeout duration must be grater than 0"},
+        {ProcessingTimeout, negative, "The processing timeout duration must be grater than 0"},
+        {ReadThroughputCalculationDelay, Duration.ZERO, "The read throughput delay duration must be grater than 0"},
+        {ReadThroughputCalculationDelay, negative, "The read throughput delay duration must be grater than 0"},
+        {ShutdownDuration, Duration.ZERO, "The shutdown duration must be grater than 0"},
+        {ShutdownDuration, negative, "The shutdown duration must be grater than 0"},
+        {WriteThroughputCalculationDelay, Duration.ZERO, "The write throughput delay duration must be grater than 0"},
+        {WriteThroughputCalculationDelay, negative, "The write throughput delay duration must be grater than 0"},
+        {MaximumBytesToDrain, 1023, drain},
+        {MaximumBytesToDrain, 256 * 1024 * 1024 + 1, drain},
+        {MaxPendingSocketConnections, 24, "The minimum pending socket connections must be greater than or equal to 25"},
+        {MaxRequestBodySize, Map.of("application/json", 0L), bodySize},
+        {MaxRequestBodySize, Map.of("application/json", -2L), bodySize},
+        {MaxRequestHeaderSize, 0, headerSize},
+        {MaxRequestHeaderSize, -2, headerSize},
+        {MinimumReadThroughput, 511L, "The minimum bytes per second must be greater than 512. Note that the theoretical maximum transmission speed of a 28.8k is 28,800 bits /second, or 3,600 bytes /second. Maybe consider requiring the read throughput to be faster than a 28.8k modem. Set this to -1 to disable this check."},
+        {MinimumWriteThroughput, 511L, "The minimum bytes per second must be greater than 512. Note that the theoretical maximum transmission speed of a 28.8k is 28,800 bits /second, or 3,600 bytes /second. Maybe consider requiring the write throughput to be faster than a 28.8k modem. Set this to -1 to disable this check."},
+        {RequestBufferSize, 0, "The request buffer size must be greater than 0"},
+        {RequestBufferSize, -1, "The request buffer size must be greater than 0"},
+        {ResponseBufferSize, 0, responseBuffer},
+        {ResponseBufferSize, -2, responseBuffer}
+    };
   }
 
-  @Test
-  public void responseBufferSize_boundaries() {
-    // Use case: The response buffer size accepts the disabled marker and the smallest positive size, and rejects zero
-    // and other negatives.
+  @Test(dataProvider = "rejectedValues")
+  public void rejects_value_outside_range(ConfigurationSetting<HTTPServerConfiguration, ?> setting, Object value, String expectedMessage) {
+    // Use case: A value just outside a setting's accepted range is rejected with an IllegalArgumentException that
+    // explains the range, and the setting keeps its previous value.
     var config = new HTTPServerConfiguration();
-    assertEquals(config.withResponseBufferSize(-1).getResponseBufferSize(), -1);
-    assertEquals(config.withResponseBufferSize(1).getResponseBufferSize(), 1);
-    expectThrows(IllegalArgumentException.class, () -> config.withResponseBufferSize(0));
-    expectThrows(IllegalArgumentException.class, () -> config.withResponseBufferSize(-2));
+    Object before = setting.get(config);
+
+    var e = expectThrows(IllegalArgumentException.class, () -> setting.set(config, value));
+    assertEquals(e.getMessage(), expectedMessage);
+    assertEquals(setting.get(config), before);
+  }
+
+  private static Consumer<HTTPServerConfiguration> call(Consumer<HTTPServerConfiguration> call) {
+    return call;
   }
 }

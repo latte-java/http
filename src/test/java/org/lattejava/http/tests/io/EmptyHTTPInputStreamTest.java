@@ -65,7 +65,8 @@ public class EmptyHTTPInputStreamTest extends BaseTest {
     // them.
     expectThrows(IndexOutOfBoundsException.class, () -> stream.read(new byte[4], 3, 2));
     expectThrows(IndexOutOfBoundsException.class, () -> stream.readNBytes(new byte[4], -1, 1));
-    expectThrows(IllegalArgumentException.class, () -> stream.readNBytes(-1));
+    var e = expectThrows(IllegalArgumentException.class, () -> stream.readNBytes(-1));
+    assertEquals(e.getMessage(), "len < 0");
   }
 
   @Test

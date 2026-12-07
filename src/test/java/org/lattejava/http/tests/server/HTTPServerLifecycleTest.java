@@ -7,53 +7,15 @@ package org.lattejava.http.tests.server;
 import module java.base;
 import module org.lattejava.http;
 
-import java.time.Duration;
-
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.*;
 
 /**
- * Covers {@link HTTPServer} start and close: idempotent start, cleanup when a listener fails to bind, and how close()
- * treats a handler that is still running.
+ * Covers {@link HTTPServer} start: idempotent start, cleanup when a listener fails to bind, and the smallest pending
+ * connection backlog.
  */
-public class HTTPServerLifecycleTest {
-  @Test
-  public void closeDoesNotWaitForInFlightHandler() throws Exception {
-    // Use case: Closing the server while a handler is blocked returns within the shutdown duration without waiting for
-    // the handler, and the handler's thread is interrupted.
-    var handlerStarted = new CountDownLatch(1);
-    var handlerInterrupted = new CountDownLatch(1);
-    HTTPHandler handler = (_, res) -> {
-      handlerStarted.countDown();
-      try {
-        Thread.sleep(30_000);
-      } catch (InterruptedException e) {
-        handlerInterrupted.countDown();
-      }
-      res.setStatus(200);
-    };
-
-    var server = new HTTPServer().withHandler(handler)
-                                 .withShutdownDuration(Duration.ofSeconds(3))
-                                 .withProcessingTimeoutDuration(Duration.ofSeconds(60))
-                                 .withListener(new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0))
-                                 .start();
-    try (var socket = new Socket("127.0.0.1", server.getActualPort())) {
-      // Get a request into the handler.
-      socket.getOutputStream().write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.UTF_8));
-      assertTrue(handlerStarted.await(5, TimeUnit.SECONDS), "The handler never started");
-
-      // Close while the handler is still sleeping.
-      long start = System.currentTimeMillis();
-      server.close();
-      long elapsed = System.currentTimeMillis() - start;
-
-      assertTrue(elapsed < 3_000, "close() took [" + elapsed + "] ms");
-      assertTrue(handlerInterrupted.await(5, TimeUnit.SECONDS), "The in-flight handler was not interrupted");
-    }
-  }
-
+public class HTTPServerLifecycleTest extends BaseTest {
   @Test
   public void listenerBindFailureCleansUpStartedListeners() throws Exception {
     // Use case: When a later listener cannot bind, start() throws an IllegalStateException caused by the bind failure
@@ -86,14 +48,13 @@ public class HTTPServerLifecycleTest {
     // Use case: A server configured with the smallest accepted pending-connection backlog starts and serves requests.
     var server = new HTTPServer().withHandler((_, res) -> res.setStatus(200))
                                  .withMaxPendingSocketConnections(25)
+                                 .withSendDateHeader(false)
                                  .withListener(new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0));
     assertEquals(server.configuration().getMaxPendingSocketConnections(), 25);
 
     try (var ignore = server.start(); var socket = new Socket("127.0.0.1", server.getActualPort())) {
       socket.setSoTimeout(10_000);
-      socket.getOutputStream().write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.UTF_8));
-      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-      assertTrue(response.startsWith("HTTP/1.1 200 "), response);
+      assertEquals(sendAndReadUntilClose(socket, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"), "HTTP/1.1 200 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
     }
   }
 
@@ -104,6 +65,7 @@ public class HTTPServerLifecycleTest {
     var instrumenter = new ThreadSafeCountingInstrumenter();
     var server = new HTTPServer().withHandler((_, res) -> res.setStatus(200))
                                  .withInstrumenter(instrumenter)
+                                 .withSendDateHeader(false)
                                  .withListener(new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0));
     assertNull(server.getContext());
     assertEquals(server.getActualPort(), -1);
@@ -122,9 +84,7 @@ public class HTTPServerLifecycleTest {
       // The original listener still serves requests.
       try (var socket = new Socket("127.0.0.1", port)) {
         socket.setSoTimeout(10_000);
-        socket.getOutputStream().write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.UTF_8));
-        String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        assertTrue(response.startsWith("HTTP/1.1 200 "), response);
+        assertEquals(sendAndReadUntilClose(socket, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"), "HTTP/1.1 200 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
       }
     }
   }

@@ -1208,6 +1208,7 @@ public class CoreTest extends BaseTest {
     try (var ignore = makeServer("http", handler, instrumenter)
         .withProcessingTimeoutDuration(Duration.ofSeconds(20))
         .withWriteThroughputCalculationDelayDuration(Duration.ofSeconds(1))
+        .withSendDateHeader(false)
         .start()) {
       // The first response is cut off after the committed byte when the reaper evicts the stalled writer.
       try (var socket = makeClientSocket("http")) {
@@ -1215,8 +1216,7 @@ public class CoreTest extends BaseTest {
         socket.getOutputStream().write(keepAliveGet());
         String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         clientSawEOF.countDown();
-        assertTrue(response.startsWith("HTTP/1.1 200 \r\n"), response);
-        assertTrue(response.endsWith("\r\n\r\n4"), response);
+        assertEquals(response, "HTTP/1.1 200 \r\nconnection: keep-alive\r\ncontent-length: 2\r\n\r\n4");
       } finally {
         clientSawEOF.countDown();
       }
@@ -1224,15 +1224,8 @@ public class CoreTest extends BaseTest {
       // A new connection gets the complete response.
       try (var socket = makeClientSocket("http")) {
         socket.setSoTimeout(15_000);
-        socket.getOutputStream().write("""
-            GET / HTTP/1.1\r
-            Host: localhost\r
-            Connection: close\r
-            \r
-            """.getBytes(StandardCharsets.UTF_8));
-        String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        assertTrue(response.startsWith("HTTP/1.1 200 \r\n"), response);
-        assertTrue(response.endsWith("\r\n\r\n42"), response);
+        String response = sendAndReadUntilClose(socket, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assertEquals(response, "HTTP/1.1 200 \r\nconnection: close\r\ncontent-length: 2\r\n\r\n42");
       }
 
       // Only the eviction counts as a closed connection; the stalled handler's late write does not count again.

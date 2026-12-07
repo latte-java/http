@@ -87,19 +87,22 @@ public class SecurityToolsTest extends BaseTest {
     assertEquals(e.getMessage(), "Missing issuer cert for " + ((X509Certificate) certificate).getIssuerX500Principal());
   }
 
-  @Test
-  public void parseDERFromPEMMissingDelimiters() throws Exception {
-    // Use case: PEM text missing either its BEGIN or its END delimiter is rejected as an invalid PEM format.
-    String pem = toPEM(keyPair.getPrivate());
-    String noBegin = pem.replace(SecurityTools.P8_KEY_START, "");
-    String noEnd = pem.replace(SecurityTools.P8_KEY_END, "");
+  @DataProvider
+  public Object[][] pemDelimiters() {
+    return new Object[][]{
+        {SecurityTools.P8_KEY_START},
+        {SecurityTools.P8_KEY_END}
+    };
+  }
 
-    var begin = expectThrows(IllegalArgumentException.class,
-        () -> SecurityTools.parseDERFromPEM(noBegin, SecurityTools.P8_KEY_START, SecurityTools.P8_KEY_END));
-    assertEquals(begin.getMessage(), "Invalid PEM format");
-    var end = expectThrows(IllegalArgumentException.class,
-        () -> SecurityTools.parseDERFromPEM(noEnd, SecurityTools.P8_KEY_START, SecurityTools.P8_KEY_END));
-    assertEquals(end.getMessage(), "Invalid PEM format");
+  @Test(dataProvider = "pemDelimiters")
+  public void parseDERFromPEMMissingDelimiter(String missingDelimiter) {
+    // Use case: PEM text missing its BEGIN or its END delimiter is rejected as an invalid PEM format.
+    String pem = toPEM(keyPair.getPrivate()).replace(missingDelimiter, "");
+
+    var e = expectThrows(IllegalArgumentException.class,
+        () -> SecurityTools.parseDERFromPEM(pem, SecurityTools.P8_KEY_START, SecurityTools.P8_KEY_END));
+    assertEquals(e.getMessage(), "Invalid PEM format");
   }
 
   @Test

@@ -18,15 +18,6 @@ import static org.testng.Assert.*;
  * because the handler thread has not finished its post-response bookkeeping.
  */
 public class HTTP2ConcurrencyCapReleaseTest extends BaseHTTP2RawTest {
-  private static final byte[] MINIMAL_HPACK_GET = {
-      (byte) 0x82,                          // :method: GET
-      (byte) 0x84,                          // :path: /
-      (byte) 0x86,                          // :scheme: http
-      // :authority: localhost (literal with indexing, name from static table index 1)
-      (byte) 0x41, 0x09,
-      'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'
-  };
-
   /**
    * The handler completes its response (END_STREAM on the wire) and then stays busy. A new stream opened by the
    * client after receiving the full response must be accepted, not RST_STREAM(REFUSED_STREAM) — the completed

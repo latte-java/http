@@ -26,17 +26,6 @@ import static org.testng.Assert.*;
  * @author Daniel DeGroff
  */
 public class HTTP2H2SpecBatch3Test extends BaseHTTP2RawTest {
-  /**
-   * Minimal HPACK block for a GET / request (static-table indexed only).
-   */
-  private static final byte[] MINIMAL_HPACK_GET = {
-      (byte) 0x82,                          // :method: GET
-      (byte) 0x84,                          // :path: /
-      (byte) 0x86,                          // :scheme: https
-      (byte) 0x41, 0x09,
-      'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'
-  };
-
   // ─────────────────────────────────────────────────────────────────────────────────────────────
   // §8.1 — second HEADERS on the same stream (HALF_CLOSED_REMOTE)
   // ─────────────────────────────────────────────────────────────────────────────────────────────

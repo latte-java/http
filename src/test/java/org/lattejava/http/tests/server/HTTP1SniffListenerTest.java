@@ -33,7 +33,7 @@ public class HTTP1SniffListenerTest extends BaseTest {
       // Serve one valid keep-alive request.
       out.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
       out.flush();
-      assertEquals(readHead(in), "HTTP/1.1 200 \r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n");
+      assertEquals(readResponseHead(in), "HTTP/1.1 200 \r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n");
 
       // Send an unparseable request on the same connection.
       out.write(Garbage.getBytes(StandardCharsets.US_ASCII));
@@ -67,20 +67,5 @@ public class HTTP1SniffListenerTest extends BaseTest {
       assertEquals(instrumenter.getBadRequests(), 0);
       assertEquals(instrumenter.getClosedConnections(), 1);
     }
-  }
-
-  private static String readHead(InputStream in) throws IOException {
-    var head = new ByteArrayOutputStream();
-    int matched = 0;
-    byte[] terminator = {'\r', '\n', '\r', '\n'};
-    while (matched < terminator.length) {
-      int b = in.read();
-      if (b == -1) {
-        break;
-      }
-      head.write(b);
-      matched = b == terminator[matched] ? matched + 1 : (b == '\r' ? 1 : 0);
-    }
-    return head.toString(StandardCharsets.US_ASCII);
   }
 }

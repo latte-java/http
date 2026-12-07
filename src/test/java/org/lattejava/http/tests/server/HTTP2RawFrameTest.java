@@ -24,27 +24,6 @@ import static org.testng.Assert.*;
  */
 public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
   /**
-   * Minimal HPACK block representing a valid GET / request over HTTP/2. Uses only indexed header field representations
-   * from the static table (RFC 7541 §6.1):
-   * <ul>
-   *   <li>{@code 0x82} — index 2: {@code :method: GET}</li>
-   *   <li>{@code 0x84} — index 4: {@code :path: /}</li>
-   *   <li>{@code 0x86} — index 6: {@code :scheme: http}</li>
-   *   <li>{@code 0x41, 0x0f, ...} — literal {@code :authority: localhost}</li>
-   * </ul>
-   * Passing this as the HEADERS payload gives the server a decodable header block, which is required for tests
-   * that need to exercise post-HEADERS logic (e.g. stream-id ordering).
-   */
-  private static final byte[] MINIMAL_HPACK_GET = {
-      (byte) 0x82,                          // :method: GET
-      (byte) 0x84,                          // :path: /
-      (byte) 0x86,                          // :scheme: http
-      // :authority: localhost (literal with indexing, name from static table index 1)
-      (byte) 0x41, 0x09,
-      'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'
-  };
-
-  /**
    * Design §2.2 — the default 1 MB connection window is advertised in the server's FIRST flight, coalesced with the
    * server preface SETTINGS and ahead of the SETTINGS ACK (RFC 9113 §6.9.2: a stream-0 WINDOW_UPDATE is the only
    * mechanism; the grant is causally independent of the peer's SETTINGS, so it need not wait — Go/nginx/browser
@@ -1631,7 +1610,7 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
   /**
    * RFC 9113 §6.9 — WINDOW_UPDATE with increment 0 on a stream must trigger RST_STREAM(PROTOCOL_ERROR).
    */
-  @Test(invocationCount = 5)
+  @Test
   public void window_update_zero_increment_on_stream_triggers_rst_stream() throws Exception {
     // Use case: A zero-increment WINDOW_UPDATE on an open stream resets only that stream with a protocol error.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
@@ -1689,18 +1668,6 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
   }
 
   @Test
-  public void frame_over_max_frame_size_triggers_frame_size_error() throws Exception {
-    // Use case: A frame one byte longer than the advertised MAX_FRAME_SIZE is a connection FRAME_SIZE_ERROR.
-    int code = goawayCodeAfter(out -> {
-      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 /* END_HEADERS */, 1);
-      out.write(MINIMAL_HPACK_GET);
-      writeFrameHeader(out, 16_385, 0x0 /* DATA */, 0x1 /* END_STREAM */, 1);
-      out.write(new byte[16_385]);
-    });
-    assertEquals(code, 0x6, "Expected GOAWAY(FRAME_SIZE_ERROR=0x6); got: " + code);
-  }
-
-  @Test
   public void frame_over_configured_max_frame_size_triggers_frame_size_error() throws Exception {
     // Use case: The frame-size limit follows the configured MAX_FRAME_SIZE: at the limit is accepted, one byte over is
     // a connection FRAME_SIZE_ERROR.
@@ -1743,17 +1710,6 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
   }
 
   @Test
-  public void headers_with_priority_flag_and_short_payload_triggers_frame_size_error() throws Exception {
-    // Use case: A HEADERS frame with the PRIORITY flag but fewer bytes than the priority prefix is a connection
-    // FRAME_SIZE_ERROR.
-    int code = goawayCodeAfter(out -> {
-      writeFrameHeader(out, 4, 0x1, 0x4 | 0x1 | 0x20 /* END_HEADERS|END_STREAM|PRIORITY */, 1);
-      out.write(new byte[]{0, 0, 0, 0});
-    });
-    assertEquals(code, 0x6, "Expected GOAWAY(FRAME_SIZE_ERROR=0x6); got: " + code);
-  }
-
-  @Test
   public void headers_with_pad_length_consuming_whole_payload_is_parsed() throws Exception {
     // Use case: The largest legal HEADERS pad length (leaving an empty header block) parses, so the empty request is
     // rejected as a stream error rather than a connection error.
@@ -1773,116 +1729,61 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     }
   }
 
-  @Test
-  public void headers_with_pad_length_exceeding_payload_triggers_protocol_error() throws Exception {
-    // Use case: A HEADERS pad length larger than the remaining payload is a connection PROTOCOL_ERROR.
-    int code = goawayCodeAfter(out -> {
-      writeFrameHeader(out, 5, 0x1, 0x4 | 0x1 | 0x8 /* END_HEADERS|END_STREAM|PADDED */, 1);
-      out.write(new byte[]{5, 0, 0, 0, 0});
-    });
-    assertEquals(code, 0x1, "Expected GOAWAY(PROTOCOL_ERROR=0x1); got: " + code);
-  }
-
   @DataProvider
-  public Object[][] wrongPingLengths() {
-    return new Object[][]{{7}, {9}};
+  public Object[][] connectionErrors() {
+    int frameSize = HTTP2ErrorCode.FRAME_SIZE_ERROR.value;
+    int protocol = HTTP2ErrorCode.PROTOCOL_ERROR.value;
+    return new Object[][]{
+        // The rule the frames break, the frames, expected GOAWAY error code
+        {"DATA one byte over MAX_FRAME_SIZE", frames(out -> {
+          writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 /* END_HEADERS */, 1);
+          out.write(MINIMAL_HPACK_GET);
+          writeFrameHeader(out, 16_385, 0x0 /* DATA */, 0x1 /* END_STREAM */, 1);
+          out.write(new byte[16_385]);
+        }), frameSize},
+        {"HEADERS with the PRIORITY flag and a payload shorter than the priority prefix", frames(out -> {
+          writeFrameHeader(out, 4, 0x1, 0x4 | 0x1 | 0x20 /* END_HEADERS|END_STREAM|PRIORITY */, 1);
+          out.write(new byte[4]);
+        }), frameSize},
+        {"HEADERS pad length larger than the remaining payload", frames(out -> {
+          writeFrameHeader(out, 5, 0x1, 0x4 | 0x1 | 0x8 /* END_HEADERS|END_STREAM|PADDED */, 1);
+          out.write(new byte[]{5, 0, 0, 0, 0});
+        }), protocol},
+        {"PING one byte short", frames(out -> writeFrame(out, 0x6 /* PING */, 0, 0, new byte[7])), frameSize},
+        {"PING one byte long", frames(out -> writeFrame(out, 0x6 /* PING */, 0, 0, new byte[9])), frameSize},
+        {"SETTINGS one byte short of an entry", frames(out -> writeFrame(out, 0x4 /* SETTINGS */, 0, 0, new byte[5])), frameSize},
+        {"SETTINGS one byte past an entry", frames(out -> writeFrame(out, 0x4 /* SETTINGS */, 0, 0, new byte[7])), frameSize},
+        {"SETTINGS ACK with a payload", frames(out -> writeFrame(out, 0x4 /* SETTINGS */, 0x1 /* ACK */, 0, new byte[]{0, 0x3, 0, 0, 0, 0x64})), frameSize},
+        {"WINDOW_UPDATE one byte short", frames(out -> writeFrame(out, 0x8 /* WINDOW_UPDATE */, 0, 0, new byte[]{0, 0, 1})), frameSize},
+        {"WINDOW_UPDATE one byte long", frames(out -> writeFrame(out, 0x8 /* WINDOW_UPDATE */, 0, 0, new byte[]{0, 0, 0, 0, 1})), frameSize},
+        {"GOAWAY too short for its last-stream-id and error code", frames(out -> writeFrame(out, 0x7 /* GOAWAY */, 0, 0, new byte[7])), frameSize},
+        {"PRIORITY on the connection stream", frames(out -> writeFrame(out, 0x2 /* PRIORITY */, 0, 0, new byte[]{0, 0, 0, 0, 15})), protocol},
+        {"RST_STREAM on the connection stream", frames(out -> writeFrame(out, 0x3 /* RST_STREAM */, 0, 0, new byte[]{0, 0, 0, 0x8})), protocol},
+        {"CONTINUATION on the connection stream inside an open header block", frames(out -> {
+          // Open a header block on stream 1 without END_HEADERS, then continue it on stream 0.
+          writeFrameHeader(out, 3, 0x1 /* HEADERS */, 0x1 /* END_STREAM */, 1);
+          out.write(MINIMAL_HPACK_GET, 0, 3);
+          writeFrameHeader(out, MINIMAL_HPACK_GET.length - 3, 0x9 /* CONTINUATION */, 0x4 /* END_HEADERS */, 0);
+          out.write(MINIMAL_HPACK_GET, 3, MINIMAL_HPACK_GET.length - 3);
+        }), protocol}
+    };
   }
 
-  @Test(dataProvider = "wrongPingLengths")
-  public void ping_with_wrong_length_triggers_frame_size_error(int length) throws Exception {
-    // Use case: A PING whose payload is not exactly eight bytes is a connection FRAME_SIZE_ERROR.
-    int code = goawayCodeAfter(out -> {
-      writeFrameHeader(out, length, 0x6 /* PING */, 0, 0);
-      out.write(new byte[length]);
-    });
-    assertEquals(code, 0x6, "Expected GOAWAY(FRAME_SIZE_ERROR=0x6); got: " + code);
-  }
+  @Test(dataProvider = "connectionErrors")
+  public void malformed_frame_triggers_connection_error(String violation, FrameScript frames, int expectedCode)
+      throws Exception {
+    // Use case: Frames that break a frame-size or stream-id rule are a connection error, and the server answers with a
+    // GOAWAY carrying the error code for that rule.
+    HTTPHandler handler = (req, res) -> res.setStatus(200);
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      frames.write(out);
+      out.flush();
 
-  @DataProvider
-  public Object[][] settingsLengthsNotMultipleOfSix() {
-    return new Object[][]{{5}, {7}};
-  }
-
-  @Test(dataProvider = "settingsLengthsNotMultipleOfSix")
-  public void settings_with_length_not_multiple_of_six_triggers_frame_size_error(int length) throws Exception {
-    // Use case: A mid-connection SETTINGS whose length is not a whole number of entries is a connection
-    // FRAME_SIZE_ERROR.
-    int code = goawayCodeAfter(out -> {
-      writeFrameHeader(out, length, 0x4 /* SETTINGS */, 0, 0);
-      out.write(new byte[length]);
-    });
-    assertEquals(code, 0x6, "Expected GOAWAY(FRAME_SIZE_ERROR=0x6); got: " + code);
-  }
-
-  @Test
-  public void settings_ack_with_payload_triggers_frame_size_error() throws Exception {
-    // Use case: A SETTINGS ACK that carries a payload is a connection FRAME_SIZE_ERROR.
-    int code = goawayCodeAfter(out -> {
-      writeFrameHeader(out, 6, 0x4 /* SETTINGS */, 0x1 /* ACK */, 0);
-      out.write(new byte[]{0, 0x3, 0, 0, 0, 0x64});
-    });
-    assertEquals(code, 0x6, "Expected GOAWAY(FRAME_SIZE_ERROR=0x6); got: " + code);
-  }
-
-  @DataProvider
-  public Object[][] wrongWindowUpdateLengths() {
-    return new Object[][]{{3}, {5}};
-  }
-
-  @Test(dataProvider = "wrongWindowUpdateLengths")
-  public void window_update_with_wrong_length_triggers_frame_size_error(int length) throws Exception {
-    // Use case: A WINDOW_UPDATE whose payload is not exactly four bytes is a connection FRAME_SIZE_ERROR.
-    int code = goawayCodeAfter(out -> {
-      writeFrameHeader(out, length, 0x8 /* WINDOW_UPDATE */, 0, 0);
-      byte[] payload = new byte[length];
-      payload[length - 1] = 1;
-      out.write(payload);
-    });
-    assertEquals(code, 0x6, "Expected GOAWAY(FRAME_SIZE_ERROR=0x6); got: " + code);
-  }
-
-  @Test
-  public void goaway_shorter_than_eight_bytes_triggers_frame_size_error() throws Exception {
-    // Use case: A GOAWAY too short to hold its last-stream-id and error code is a connection FRAME_SIZE_ERROR.
-    int code = goawayCodeAfter(out -> {
-      writeFrameHeader(out, 7, 0x7 /* GOAWAY */, 0, 0);
-      out.write(new byte[7]);
-    });
-    assertEquals(code, 0x6, "Expected GOAWAY(FRAME_SIZE_ERROR=0x6); got: " + code);
-  }
-
-  @Test
-  public void priority_on_stream_zero_triggers_protocol_error() throws Exception {
-    // Use case: A PRIORITY frame on the connection stream is a connection PROTOCOL_ERROR.
-    int code = goawayCodeAfter(out -> {
-      writeFrameHeader(out, 5, 0x2 /* PRIORITY */, 0, 0);
-      out.write(new byte[]{0, 0, 0, 0, 15});
-    });
-    assertEquals(code, 0x1, "Expected GOAWAY(PROTOCOL_ERROR=0x1); got: " + code);
-  }
-
-  @Test
-  public void rst_stream_on_stream_zero_triggers_protocol_error() throws Exception {
-    // Use case: An RST_STREAM on the connection stream is a connection PROTOCOL_ERROR.
-    int code = goawayCodeAfter(out -> {
-      writeFrameHeader(out, 4, 0x3 /* RST_STREAM */, 0, 0);
-      out.write(new byte[]{0, 0, 0, 0x8});
-    });
-    assertEquals(code, 0x1, "Expected GOAWAY(PROTOCOL_ERROR=0x1); got: " + code);
-  }
-
-  @Test
-  public void continuation_on_stream_zero_triggers_protocol_error() throws Exception {
-    // Use case: A CONTINUATION on the connection stream inside an open header block is a connection PROTOCOL_ERROR.
-    int code = goawayCodeAfter(out -> {
-      // Open a header block on stream 1 without END_HEADERS.
-      writeFrameHeader(out, 3, 0x1 /* HEADERS */, 0x1 /* END_STREAM */, 1);
-      out.write(MINIMAL_HPACK_GET, 0, 3);
-      // Continue it on stream 0.
-      writeFrameHeader(out, MINIMAL_HPACK_GET.length - 3, 0x9 /* CONTINUATION */, 0x4 /* END_HEADERS */, 0);
-      out.write(MINIMAL_HPACK_GET, 3, MINIMAL_HPACK_GET.length - 3);
-    });
-    assertEquals(code, 0x1, "Expected GOAWAY(PROTOCOL_ERROR=0x1); got: " + code);
+      sock.setSoTimeout(5000);
+      assertEquals(readGoaway(sock.getInputStream())[1], expectedCode, violation);
+    }
   }
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -2125,28 +2026,19 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     }
   }
 
-  /**
-   * Opens an h2c connection to a fresh server, runs {@code script} against it, and returns the GOAWAY error code the
-   * server answers with.
-   */
-  private int goawayCodeAfter(FrameScript script) throws Exception {
-    HTTPHandler handler = (req, res) -> res.setStatus(200);
-    try (var server = makeServer("http", handler, sniffListener()).start();
-         var sock = openH2CConnection(server.getActualPort())) {
-      var out = sock.getOutputStream();
-      script.write(out);
-      out.flush();
-      sock.setSoTimeout(5000);
-      return readGoaway(sock.getInputStream())[1];
-    }
+  /** Names a lambda as a {@link FrameScript} so it can sit in a data provider row. */
+  private static FrameScript frames(FrameScript script) {
+    return script;
   }
 
   private static byte[] increment(int value) {
     return new byte[]{(byte) (value >> 24), (byte) (value >> 16), (byte) (value >> 8), (byte) value};
   }
 
-  private static HTTPListenerConfiguration sniffListener() {
-    return new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+  /** Writes one whole frame: its header and payload. */
+  private void writeFrame(OutputStream out, int type, int flags, int streamId, byte[] payload) throws Exception {
+    writeFrameHeader(out, payload.length, type, flags, streamId);
+    out.write(payload);
   }
 
   @FunctionalInterface

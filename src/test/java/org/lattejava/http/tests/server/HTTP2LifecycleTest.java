@@ -21,20 +21,6 @@ import static org.testng.Assert.*;
  */
 public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
   /**
-   * Minimal HPACK block representing a valid GET / over HTTP/2: {@code :method GET}, {@code :path /},
-   * {@code :scheme http}, {@code :authority localhost}. Copied from {@code HTTP2RawFrameTest} so post-HEADERS logic
-   * (stream open, response) can be exercised without an HPACK encoder.
-   */
-  private static final byte[] MINIMAL_HPACK_GET = {
-      (byte) 0x82,                          // :method: GET
-      (byte) 0x84,                          // :path: /
-      (byte) 0x86,                          // :scheme: http
-      // :authority: localhost (literal with indexing, name from static table index 1)
-      (byte) 0x41, 0x09,
-      'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'
-  };
-
-  /**
    * A client that half-closes (sends FIN but keeps reading) makes the server reader see EOF without a GOAWAY. The old
    * code answered with SEVERE + GOAWAY(INTERNAL_ERROR); the fix must close quietly, so {@code readUntilGoaway} returns
    * {@code -1} on the plain EOF rather than a GOAWAY error code.
@@ -123,7 +109,7 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
           if (frame == null) {
             outcome = "EOF";
           } else if (frame.type() == 0x7) {
-            assertEquals(frame.goawayErrorCode(), 0xb, "Slow-reader eviction must be GOAWAY(ENHANCE_YOUR_CALM)");
+            assertEquals(goawayErrorCode(frame.payload()), 0xb, "Slow-reader eviction must be GOAWAY(ENHANCE_YOUR_CALM)");
             outcome = "GOAWAY";
           }
         } catch (SocketTimeoutException ignore) {
@@ -251,7 +237,7 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
             break; // Closed without a GOAWAY; the assertion below reports it.
           }
           if (frame.type() == 0x7) {
-            code = frame.goawayErrorCode();
+            code = goawayErrorCode(frame.payload());
             break;
           }
         } catch (SocketTimeoutException ignore) {
@@ -448,10 +434,6 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
   }
 
   private record Frame(int type, byte[] payload) {
-    int goawayErrorCode() {
-      assertTrue(payload.length >= 8, "GOAWAY payload too short [" + payload.length + "]");
-      return ((payload[4] & 0xFF) << 24) | ((payload[5] & 0xFF) << 16) | ((payload[6] & 0xFF) << 8) | (payload[7] & 0xFF);
-    }
   }
 
   /**

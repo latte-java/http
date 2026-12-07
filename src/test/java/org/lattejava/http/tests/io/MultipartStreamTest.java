@@ -145,8 +145,9 @@ public class MultipartStreamTest {
     // Use case: A file one byte over the maximum file size is rejected with a content too large error.
     var configuration = new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Allow)
                                                     .withMaxFileSize(1023);
-    expectThrows(ContentTooLargeException.class,
+    var e = expectThrows(ContentTooLargeException.class,
         () -> process(fileBody("X".repeat(1024)), configuration, new HashMap<>(), new ArrayList<>()));
+    assertEquals(e.getMessage(), "The maximum size of a single file in a multipart stream has been exceeded. The maximum file size is [1023] bytes.");
   }
 
   @Test
@@ -154,8 +155,9 @@ public class MultipartStreamTest {
     // Use case: The maximum file size still applies when the upload policy ignores files instead of storing them.
     var configuration = new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Ignore)
                                                     .withMaxFileSize(1023);
-    expectThrows(ContentTooLargeException.class,
+    var e = expectThrows(ContentTooLargeException.class,
         () -> process(fileBody("X".repeat(1024)), configuration, new HashMap<>(), new ArrayList<>()));
+    assertEquals(e.getMessage(), "The maximum size of a single file in a multipart stream has been exceeded. The maximum file size is [1023] bytes.");
     assertEquals(fileManager.getTemporaryFiles(), List.of());
   }
 

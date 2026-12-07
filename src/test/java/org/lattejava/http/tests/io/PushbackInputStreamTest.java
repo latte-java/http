@@ -32,7 +32,8 @@ public class PushbackInputStreamTest {
     var stream = new PushbackInputStream(new ByteArrayInputStream(new byte[0]), null);
     stream.push(bytes("abc"), 0, 3);
 
-    expectThrows(IllegalStateException.class, () -> stream.push(bytes("xyz"), 0, 3));
+    var e = expectThrows(IllegalStateException.class, () -> stream.push(bytes("xyz"), 0, 3));
+    assertEquals(e.getMessage(), "You are not allowed to push more bytes back on to the InputStream until you have read the previously pushed bytes.");
     assertEquals(stream.getAvailableBufferedBytesRemaining(), 3);
   }
 
@@ -44,7 +45,8 @@ public class PushbackInputStreamTest {
     stream.push(bytes("abc"), 0, 3);
     assertEquals(stream.read(), 'a');
 
-    expectThrows(IllegalStateException.class, () -> stream.push(bytes("xyz"), 0, 3));
+    var e = expectThrows(IllegalStateException.class, () -> stream.push(bytes("xyz"), 0, 3));
+    assertEquals(e.getMessage(), "You are not allowed to push more bytes back on to the InputStream until you have read the previously pushed bytes.");
     assertEquals(stream.readNBytes(2), bytes("bc"));
   }
 

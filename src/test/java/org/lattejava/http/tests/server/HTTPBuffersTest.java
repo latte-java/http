@@ -28,7 +28,7 @@ public class HTTPBuffersTest {
     assertEquals(buffers.frameReadBuffer().length, MAX_FRAME_SIZE);
 
     var e = expectThrows(IllegalArgumentException.class, () -> buffers.ensureFrameReadCapacity(MAX_FRAME_SIZE + 1));
-    assertTrue(e.getMessage().contains("exceeds RFC 9113 ceiling"), e.getMessage());
+    assertEquals(e.getMessage(), "Frame size [16777216] exceeds RFC 9113 ceiling of [16777215]");
     assertEquals(buffers.frameReadBuffer().length, MAX_FRAME_SIZE);
   }
 
@@ -43,7 +43,7 @@ public class HTTPBuffersTest {
     assertEquals(buffers.frameWriteBuffer().length, 9 + MAX_FRAME_SIZE);
 
     var e = expectThrows(IllegalArgumentException.class, () -> buffers.ensureFrameWriteCapacity(MAX_FRAME_SIZE + 1));
-    assertTrue(e.getMessage().contains("exceeds RFC 9113 ceiling"), e.getMessage());
+    assertEquals(e.getMessage(), "Frame size [16777216] exceeds RFC 9113 ceiling of [16777215]");
   }
 
   @Test

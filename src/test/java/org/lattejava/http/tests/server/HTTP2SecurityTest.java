@@ -30,12 +30,6 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
   /** The small rate-limit threshold the boundary tests configure. */
   private static final int MAX = 5;
 
-  /** Minimal HPACK GET: {@code :method GET}, {@code :path /}, {@code :scheme http}, {@code :authority localhost}. */
-  private static final byte[] MINIMAL_HPACK_GET = {
-      (byte) 0x82, (byte) 0x84, (byte) 0x86,
-      (byte) 0x41, 0x09, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'
-  };
-
   @Test
   public void continuation_flood_triggers_goaway() throws Exception {
     // CVE-2024-27316: many CONTINUATION frames whose cumulative size exceeds MAX_HEADER_LIST_SIZE.
@@ -269,160 +263,72 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
     }
   }
 
-  @Test
-  public void empty_data_flood_triggers_goaway_at_boundary() throws Exception {
-    // Use case: Empty DATA frames on an open stream up to the configured maximum are tolerated; one more within the
-    // window is a connection ENHANCE_YOUR_CALM.
-    try (var server = makeServer("http", bodyWaitingHandler(), sniffListener())
-        .withHTTP2(h2 -> h2.withRateLimits(rl -> rl.withEmptyDataMax(MAX).withEmptyDataWindowMs(60_000))).start();
-         var sock = openH2CConnection(server.getActualPort())) {
-      var out = sock.getOutputStream();
-      sock.setSoTimeout(5000);
-      openStreamWithBodyPending(out, 1);
-      // Exactly the maximum is served.
-      for (int i = 0; i < MAX; i++) {
-        writeFrameHeader(out, 0, 0x0 /* DATA */, 0, 1);
-      }
-      out.flush();
-      assertPingAcked(sock);
-
-      // One more trips the guard.
-      writeFrameHeader(out, 0, 0x0 /* DATA */, 0, 1);
-      out.flush();
-      assertEquals(readGoaway(sock.getInputStream())[1], 0xb, "Expected GOAWAY(ENHANCE_YOUR_CALM=0xb)");
-    }
+  @DataProvider
+  public Object[][] floodGuards() {
+    return new Object[][]{
+        // Guard, its limit, whether the frames need an open stream, the frame type the server acknowledges each one
+        // with (or -1 for none), the frame
+        {"empty DATA", limit(rl -> rl.withEmptyDataMax(MAX).withEmptyDataWindowMs(60_000)), true, -1,
+            frame((out, i) -> writeFrameHeader(out, 0, 0x0 /* DATA */, 0, 1))},
+        {"stream WINDOW_UPDATE", limit(rl -> rl.withWindowUpdateMax(MAX).withWindowUpdateWindowMs(60_000)), true, -1,
+            frame((out, i) -> {
+              writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 1);
+              out.write(new byte[]{0, 0, 0, 0x1});
+            })},
+        {"connection WINDOW_UPDATE", limit(rl -> rl.withWindowUpdateMax(MAX).withWindowUpdateWindowMs(60_000)), false, -1,
+            frame((out, i) -> {
+              writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 0);
+              out.write(new byte[]{0, 0, 0, 0x1});
+            })},
+        {"PING", limit(rl -> rl.withPingMax(MAX).withPingWindowMs(60_000)), false, 0x6,
+            frame((out, i) -> {
+              writeFrameHeader(out, 8, 0x6 /* PING */, 0, 0);
+              out.write(new byte[8]);
+            })},
+        {"SETTINGS", limit(rl -> rl.withSettingsMax(MAX).withSettingsWindowMs(60_000)), false, 0x4,
+            frame((out, i) -> writeFrameHeader(out, 0, 0x4 /* SETTINGS */, 0, 0))},
+        {"RST_STREAM", limit(rl -> rl.withRstStreamMax(MAX).withRstStreamWindowMs(60_000)), false, -1,
+            frame((out, i) -> {
+              // Open a new stream and immediately cancel it.
+              int streamId = 1 + 2 * i;
+              openStreamWithBodyPending(out, streamId);
+              writeFrameHeader(out, 4, 0x3 /* RST_STREAM */, 0, streamId);
+              out.write(new byte[]{0, 0, 0, 0x8});
+            })}
+    };
   }
 
-  @Test
-  public void stream_window_update_flood_triggers_goaway_at_boundary() throws Exception {
-    // Use case: Stream-level WINDOW_UPDATE frames up to the configured maximum are tolerated; one more within the
-    // window is a connection ENHANCE_YOUR_CALM.
-    try (var server = makeServer("http", bodyWaitingHandler(), sniffListener())
-        .withHTTP2(h2 -> h2.withRateLimits(rl -> rl.withWindowUpdateMax(MAX).withWindowUpdateWindowMs(60_000))).start();
-         var sock = openH2CConnection(server.getActualPort())) {
-      var out = sock.getOutputStream();
-      sock.setSoTimeout(5000);
-      openStreamWithBodyPending(out, 1);
-      // Exactly the maximum is served.
-      for (int i = 0; i < MAX; i++) {
-        writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 1);
-        out.write(new byte[]{0, 0, 0, 0x1});
-      }
-      out.flush();
-      assertPingAcked(sock);
-
-      // One more trips the guard.
-      writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 1);
-      out.write(new byte[]{0, 0, 0, 0x1});
-      out.flush();
-      assertEquals(readGoaway(sock.getInputStream())[1], 0xb, "Expected GOAWAY(ENHANCE_YOUR_CALM=0xb)");
-    }
-  }
-
-  @Test
-  public void connection_window_update_flood_triggers_goaway_at_boundary() throws Exception {
-    // Use case: Connection-level WINDOW_UPDATE frames up to the configured maximum are tolerated; one more within the
-    // window is a connection ENHANCE_YOUR_CALM.
-    try (var server = makeServer("http", bodyWaitingHandler(), sniffListener())
-        .withHTTP2(h2 -> h2.withRateLimits(rl -> rl.withWindowUpdateMax(MAX).withWindowUpdateWindowMs(60_000))).start();
-         var sock = openH2CConnection(server.getActualPort())) {
-      var out = sock.getOutputStream();
-      sock.setSoTimeout(5000);
-      // Exactly the maximum is served.
-      for (int i = 0; i < MAX; i++) {
-        writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 0);
-        out.write(new byte[]{0, 0, 0, 0x1});
-      }
-      out.flush();
-      assertPingAcked(sock);
-
-      // One more trips the guard.
-      writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 0);
-      out.write(new byte[]{0, 0, 0, 0x1});
-      out.flush();
-      assertEquals(readGoaway(sock.getInputStream())[1], 0xb, "Expected GOAWAY(ENHANCE_YOUR_CALM=0xb)");
-    }
-  }
-
-  @Test
-  public void ping_flood_triggers_goaway_at_boundary() throws Exception {
-    // Use case: PINGs up to the configured maximum are all acknowledged; one more within the window is a connection
-    // ENHANCE_YOUR_CALM.
-    try (var server = makeServer("http", bodyWaitingHandler(), sniffListener())
-        .withHTTP2(h2 -> h2.withRateLimits(rl -> rl.withPingMax(MAX).withPingWindowMs(60_000))).start();
-         var sock = openH2CConnection(server.getActualPort())) {
-      var out = sock.getOutputStream();
-      var in = sock.getInputStream();
-      sock.setSoTimeout(5000);
-      // Exactly the maximum, each acknowledged.
-      for (int i = 0; i < MAX; i++) {
-        writeFrameHeader(out, 8, 0x6 /* PING */, 0, 0);
-        out.write(new byte[8]);
-      }
-      out.flush();
-      for (int i = 0; i < MAX; i++) {
-        awaitFrame(in, 0x6, 0x1 /* ACK */);
-      }
-
-      // One more trips the guard.
-      writeFrameHeader(out, 8, 0x6 /* PING */, 0, 0);
-      out.write(new byte[8]);
-      out.flush();
-      assertEquals(readGoaway(in)[1], 0xb, "Expected GOAWAY(ENHANCE_YOUR_CALM=0xb)");
-    }
-  }
-
-  @Test
-  public void settings_flood_triggers_goaway_at_boundary() throws Exception {
-    // Use case: Mid-connection SETTINGS up to the configured maximum are all acknowledged; one more within the window
-    // is a connection ENHANCE_YOUR_CALM.
-    try (var server = makeServer("http", bodyWaitingHandler(), sniffListener())
-        .withHTTP2(h2 -> h2.withRateLimits(rl -> rl.withSettingsMax(MAX).withSettingsWindowMs(60_000))).start();
-         var sock = openH2CConnection(server.getActualPort())) {
-      var out = sock.getOutputStream();
-      var in = sock.getInputStream();
-      sock.setSoTimeout(5000);
-      // Exactly the maximum, each acknowledged.
-      for (int i = 0; i < MAX; i++) {
-        writeFrameHeader(out, 0, 0x4 /* SETTINGS */, 0, 0);
-      }
-      out.flush();
-      for (int i = 0; i < MAX; i++) {
-        awaitFrame(in, 0x4, 0x1 /* ACK */);
-      }
-
-      // One more trips the guard.
-      writeFrameHeader(out, 0, 0x4 /* SETTINGS */, 0, 0);
-      out.flush();
-      assertEquals(readGoaway(in)[1], 0xb, "Expected GOAWAY(ENHANCE_YOUR_CALM=0xb)");
-    }
-  }
-
-  @Test
-  public void rapid_reset_triggers_goaway_at_boundary() throws Exception {
-    // Use case: Client stream resets up to the configured maximum are tolerated; one more within the window is a
+  @Test(dataProvider = "floodGuards")
+  public void flood_triggers_goaway_at_boundary(String guard, Consumer<HTTP2RateLimits> limit, boolean openStream,
+                                                int ackType, FloodFrame frame) throws Exception {
+    // Use case: Frames of a rate-limited kind up to the configured maximum are served; one more within the window is a
     // connection ENHANCE_YOUR_CALM.
-    try (var server = makeServer("http", bodyWaitingHandler(), sniffListener())
-        .withHTTP2(h2 -> h2.withRateLimits(rl -> rl.withRstStreamMax(MAX).withRstStreamWindowMs(60_000))).start();
+    try (var server = makeServer("http", bodyWaitingHandler(), sniffListener()).withHTTP2(h2 -> h2.withRateLimits(limit)).start();
          var sock = openH2CConnection(server.getActualPort())) {
       var out = sock.getOutputStream();
+      var in = sock.getInputStream();
       sock.setSoTimeout(5000);
-      // Exactly the maximum: open a stream and immediately reset it.
-      int streamId = 1;
-      for (int i = 0; i < MAX; i++, streamId += 2) {
-        openStreamWithBodyPending(out, streamId);
-        writeFrameHeader(out, 4, 0x3 /* RST_STREAM */, 0, streamId);
-        out.write(new byte[]{0, 0, 0, 0x8}); // CANCEL
+      if (openStream) {
+        openStreamWithBodyPending(out, 1);
+      }
+
+      // Exactly the maximum is served.
+      for (int i = 0; i < MAX; i++) {
+        frame.write(out, i);
       }
       out.flush();
-      assertPingAcked(sock);
+      if (ackType == -1) {
+        assertPingAcked(sock);
+      } else {
+        for (int i = 0; i < MAX; i++) {
+          awaitFrame(in, ackType, 0x1 /* ACK */);
+        }
+      }
 
       // One more trips the guard.
-      openStreamWithBodyPending(out, streamId);
-      writeFrameHeader(out, 4, 0x3 /* RST_STREAM */, 0, streamId);
-      out.write(new byte[]{0, 0, 0, 0x8});
+      frame.write(out, MAX);
       out.flush();
-      assertEquals(readGoaway(sock.getInputStream())[1], 0xb, "Expected GOAWAY(ENHANCE_YOUR_CALM=0xb)");
+      assertEquals(readGoaway(in)[1], HTTP2ErrorCode.ENHANCE_YOUR_CALM.value, guard);
     }
   }
 
@@ -440,7 +346,19 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
     out.write(MINIMAL_HPACK_GET);
   }
 
-  private static HTTPListenerConfiguration sniffListener() {
-    return new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+  /** Names a lambda as a {@link FloodFrame} so it can sit in a data provider row. */
+  private static FloodFrame frame(FloodFrame frame) {
+    return frame;
+  }
+
+  /** Names a lambda as a rate-limit configurer so it can sit in a data provider row. */
+  private static Consumer<HTTP2RateLimits> limit(Consumer<HTTP2RateLimits> limit) {
+    return limit;
+  }
+
+  /** Writes the frame for position {@code index} in a flood. */
+  @FunctionalInterface
+  private interface FloodFrame {
+    void write(OutputStream out, int index) throws Exception;
   }
 }

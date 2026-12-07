@@ -118,18 +118,24 @@ public class HTTPFieldParserTest {
   public void rejectsDeleteByteInValue() {
     // Use case: The DEL control byte is outside field-vchar, so the parser throws a ParseException.
     byte[] bytes = "X-A: a\u007Fb\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
-    assertThrows(ParseException.class, () -> new HTTPFieldParser().feed(bytes, 0, bytes.length, (_, _) -> {
+    var e = expectThrows(ParseException.class, () -> new HTTPFieldParser().feed(bytes, 0, bytes.length, (_, _) -> {
     }));
+    assertEquals(e.getState(), "Value");
   }
 
-  @Test
-  public void acceptsObsTextInValue() {
+  @DataProvider
+  public Object[][] obsTextValues() {
+    return new Object[][]{
+        // Field bytes, the field the parser reports
+        {"X-A: caf\u00e9\r\n\r\n".getBytes(StandardCharsets.UTF_8), "X-A=caf\u00e9"},
+        {new byte[]{'X', '-', 'A', ':', ' ', 'a', (byte) 0x80, '\r', '\n', '\r', '\n'}, "X-A=a\uFFFD"}
+    };
+  }
+
+  @Test(dataProvider = "obsTextValues")
+  public void acceptsObsTextInValue(byte[] bytes, String expectedField) {
     // Use case: Bytes at or above 0x80 are obs-text and are accepted; the value is decoded as UTF-8, so a valid
     // multi-byte sequence round-trips and a lone high byte becomes the replacement character.
-    byte[] valid = "X-A: caf\u00e9\r\n\r\n".getBytes(StandardCharsets.UTF_8);
-    assertEquals(collect(valid, valid.length), List.of("X-A=caf\u00e9"));
-
-    byte[] lone = {'X', '-', 'A', ':', ' ', 'a', (byte) 0x80, '\r', '\n', '\r', '\n'};
-    assertEquals(collect(lone, lone.length), List.of("X-A=a\uFFFD"));
+    assertEquals(collect(bytes, bytes.length), List.of(expectedField));
   }
 }

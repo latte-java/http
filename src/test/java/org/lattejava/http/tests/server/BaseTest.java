@@ -401,6 +401,35 @@ public abstract class BaseTest {
     }
   }
 
+  /**
+   * Reads a response head from the stream, up to and including the blank line that ends it, and leaves any bytes that
+   * follow unread. Returns what was read if the stream ends first.
+   */
+  protected String readResponseHead(InputStream in) throws IOException {
+    var head = new ByteArrayOutputStream();
+    int matched = 0;
+    byte[] terminator = {'\r', '\n', '\r', '\n'};
+    while (matched < terminator.length) {
+      int b = in.read();
+      if (b == -1) {
+        break;
+      }
+      head.write(b);
+      matched = b == terminator[matched] ? matched + 1 : (b == '\r' ? 1 : 0);
+    }
+    return head.toString(StandardCharsets.US_ASCII);
+  }
+
+  /**
+   * Writes the request to the socket and returns everything the server sends until it closes the connection. The
+   * request must make the server close, for example with {@code Connection: close}.
+   */
+  protected String sendAndReadUntilClose(Socket socket, String request) throws IOException {
+    socket.getOutputStream().write(request.getBytes(StandardCharsets.UTF_8));
+    socket.getOutputStream().flush();
+    return new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+  }
+
   protected byte[] chunkEncode(byte[] bytes, int chunkSize, String chunkedExtension) throws IOException {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
     for (var i = 0; i < bytes.length; i += chunkSize) {
