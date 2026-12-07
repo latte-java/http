@@ -112,6 +112,31 @@ public class CompressionTest extends BaseTest {
     }
   }
 
+  @Test
+  public void acceptEncoding_identityNotAcceptable_handlerEncodedBody() throws Exception {
+    // Use case: the client rules out a body with no content coding, and the handler turned compression off because it
+    // writes a body it has already encoded. The body and its Content-Encoding reach the client as the handler wrote them.
+    byte[] encoded = "pretend this is brotli".getBytes(StandardCharsets.UTF_8);
+    HTTPHandler handler = (_, res) -> {
+      res.setCompress(false);
+      res.setHeader(HTTPValues.Headers.ContentEncoding, "br");
+      res.setHeader(HTTPValues.Headers.ContentType, "text/plain");
+      res.setStatus(200);
+      res.getOutputStream().write(encoded);
+    };
+
+    try (var client = makeClient("http", null); var ignore = makeServer("http", handler).start()) {
+      var response = client.send(
+          HttpRequest.newBuilder().uri(makeURI("http", "")).header(HTTPValues.Headers.AcceptEncoding, "br, gzip, identity;q=0").GET().build(),
+          HttpResponse.BodyHandlers.ofByteArray()
+      );
+
+      assertEquals(response.statusCode(), 200);
+      assertEquals(response.headers().allValues(HTTPValues.Headers.ContentEncoding), List.of("br"));
+      assertEquals(response.body(), encoded);
+    }
+  }
+
   @DataProvider(name = "acceptEncodings")
   public Object[][] acceptEncodings() {
     return new Object[][]{

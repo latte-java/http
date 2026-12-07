@@ -123,7 +123,8 @@ public class HTTPOutputStream extends OutputStream {
    * is written: once bytes have been written the body pipeline is fixed and this throws, because the gzip/deflate
    * streams write header bytes during construction and cannot be installed retroactively. A request that rules out a
    * body with no content coding, see {@link HTTPRequest#isIdentityEncodingAcceptable()}, is compressed even when this is
-   * {@code false}.
+   * {@code false}, unless the response already has a {@code Content-Encoding} header because the handler encoded the
+   * body itself.
    *
    * @param compress {@code true} to write the body compressed when the client accepts a supported encoding.
    * @throws IllegalStateException if called after the response has been committed.
@@ -179,11 +180,10 @@ public class HTTPOutputStream extends OutputStream {
    * server supports (gzip or deflate), and for a client that won't accept the body without a content coding.
    *
    * @return {@code true} if a supported content encoding was offered by the client, and either compression has been
-   *     requested or the client won't accept the body without one.
+   *     requested or the client won't accept the body without one and the handler hasn't given it one.
    */
   public boolean willCompress() {
-    // A client that won't accept the body without a content coding gets one even when compression is off
-    if (compress || !request.isIdentityEncodingAcceptable()) {
+    if (compress || compressionForced()) {
       for (String encoding : request.getAcceptEncodings()) {
         if (encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Gzip) || encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Deflate)) {
           return true;
@@ -252,8 +252,7 @@ public class HTTPOutputStream extends OutputStream {
 
     boolean gzip = false;
     boolean deflate = false;
-    // A client that won't accept the body without a content coding gets one even when compression is off
-    if (framingBody && (compress || !request.isIdentityEncodingAcceptable())) {
+    if (framingBody && (compress || compressionForced())) {
       for (String encoding : request.getAcceptEncodings()) {
         if (encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Gzip)) {
           response.setHeader(HTTPValues.Headers.ContentEncoding, HTTPValues.ContentEncodings.Gzip);
@@ -289,5 +288,14 @@ public class HTTPOutputStream extends OutputStream {
     } else {
       delegate = sink;
     }
+  }
+
+  /**
+   * A client that won't accept the body without a content coding gets one even when compression is off. A response that
+   * already has a Content-Encoding header is left alone: the handler wrote the body encoded, and compressing it again
+   * would replace that header and leave the client unable to decode the body.
+   */
+  private boolean compressionForced() {
+    return !request.isIdentityEncodingAcceptable() && !response.containsHeader(HTTPValues.Headers.ContentEncoding);
   }
 }
