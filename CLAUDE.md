@@ -73,7 +73,7 @@ Tests live in `src/test/java/org/lattejava/http/tests/`. `BaseTest` provides:
 
 HTTPS tests require a `/etc/hosts` entry: `127.0.0.1 local.lattejava.org`
 
-How to write a test and when a feature counts as fully tested are in `.claude/rules/testing.md`. Topic-specific rules in `.claude/rules/` are auto-loaded.
+How to write a test and when a feature counts as fully tested are in `.claude/rules/java-testing.md`. Topic-specific rules in `.claude/rules/` are auto-loaded.
 
 ## Java Module System
 
