@@ -62,4 +62,29 @@ public class RequestTrailersTest extends BaseSocketTest {
             \r
             """);
   }
+
+  @Test
+  public void chunked_request_extensions_over_header_limit_rejected() throws Exception {
+    // Use case: A chunked request whose chunk extensions are larger than the request header limit is rejected with 413,
+    // since extensions are part of the body, and the connection is closed.
+    String extension = ";name=" + "a".repeat(2048);
+    withRequest("""
+        POST /trailers HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Transfer-Encoding: chunked\r
+        \r
+        5""" + extension + """
+        \r
+        hello\r
+        0\r
+        \r
+        """)
+        .withMaxRequestHeaderSize(1024)
+        .expectResponse("""
+            HTTP/1.1 413 \r
+            connection: close\r
+            content-length: 0\r
+            \r
+            """);
+  }
 }

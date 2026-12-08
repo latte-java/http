@@ -85,7 +85,10 @@ public class ChunkedInputStream extends InputStream {
    * @param maxChunkSize    The maximum size of a single chunk.
    * @param maxMetadataSize The maximum number of bytes of chunk extensions and trailer section combined, across the
    *                        whole body, or -1 for no limit. Neither counts toward the body size, so this keeps them from
-   *                        growing without bound. Exceeding it throws a {@link RequestHeadersTooLargeException}.
+   *                        growing without bound. Exceeding it in a chunk extension throws a
+   *                        {@link ContentTooLargeException}, since extensions are part of the body, and exceeding it in
+   *                        the trailer section throws a {@link RequestHeadersTooLargeException}, since trailers are
+   *                        fields.
    */
   public ChunkedInputStream(PushbackInputStream delegate, int bufferSize, int maxChunkSize, int maxMetadataSize) {
     this.delegate = delegate;
@@ -193,7 +196,7 @@ public class ChunkedInputStream extends InputStream {
           // Nothing to do, continue to the next state. Chunk extensions are parsed and discarded, but they still count
           // toward the metadata limit so an endless extension can't hold the request open.
           if (ChunkExtensionStates.contains(nextState)) {
-            countMetadataBytes(1);
+            countMetadataBytes(1, false);
           }
 
           state = nextState;
@@ -257,17 +260,21 @@ public class ChunkedInputStream extends InputStream {
 
       int consumed = parser.feed(buffer, bufferIndex, bufferLength - bufferIndex, consumer);
       bufferIndex += consumed;
-      countMetadataBytes(consumed);
+      countMetadataBytes(consumed, true);
     }
 
     // Anything past the trailer section's terminating CRLF belongs to the next message; push it back to the delegate.
     pushBackOverReadBytes();
   }
 
-  private void countMetadataBytes(int count) {
+  private void countMetadataBytes(int count, boolean trailers) {
     metadataBytes += count;
     if (maxMetadataSize != -1 && metadataBytes > maxMetadataSize) {
-      throw new RequestHeadersTooLargeException(maxMetadataSize, "The maximum size of the chunk extensions and trailers in a chunked request body has been exceeded. The maximum size is [" + maxMetadataSize + "] bytes.");
+      String detailedMessage = "The maximum size of the chunk extensions and trailers in a chunked request body has been exceeded. The maximum size is [" + maxMetadataSize + "] bytes.";
+      if (trailers) {
+        throw new RequestHeadersTooLargeException(maxMetadataSize, detailedMessage);
+      }
+      throw new ContentTooLargeException(maxMetadataSize, detailedMessage);
     }
   }
 

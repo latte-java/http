@@ -102,8 +102,9 @@ public class ChunkedInputStreamTrailersTest {
 
   @Test
   public void chunk_extensions_count_toward_metadata_size() throws Exception {
-    // Use case: Chunk extension bytes across all chunks count toward the same limit as trailers, so a body is accepted
-    // at the limit and rejected one byte past it.
+    // Use case: Chunk extension bytes across all chunks count toward the same limit as trailers. A body at the limit is
+    // accepted, one that goes over it in an extension is content too large, and one whose extensions leave too little
+    // room for the trailer section is a request-headers-too-large error.
     String extension = ";name=value";
     String wire = "5" + extension + "\r\nhello\r\n5" + extension + "\r\nworld\r\n0\r\n\r\n";
     // Both extensions plus the trailer section's terminating CRLF.
@@ -111,8 +112,15 @@ public class ChunkedInputStreamTrailersTest {
 
     assertEquals(new String(chunked(wire, limit).readAllBytes()), "helloworld");
 
-    var e = expectThrows(RequestHeadersTooLargeException.class, () -> chunked(wire, limit - 1).readAllBytes());
-    assertEquals(e.getStatus(), 431);
+    // The second extension goes one byte over.
+    int extensionsOnly = extension.length() * 2;
+    var tooLarge = expectThrows(ContentTooLargeException.class, () -> chunked(wire, extensionsOnly - 1).readAllBytes());
+    assertEquals(tooLarge.getStatus(), 413);
+    assertEquals(tooLarge.maximumRequestSize, extensionsOnly - 1);
+
+    // The extensions fit exactly, and the trailer section goes over.
+    var headersTooLarge = expectThrows(RequestHeadersTooLargeException.class, () -> chunked(wire, extensionsOnly).readAllBytes());
+    assertEquals(headersTooLarge.getStatus(), 431);
   }
 
   @Test
@@ -125,7 +133,10 @@ public class ChunkedInputStreamTrailersTest {
     int limit = extension.length() + 2 + 2;
 
     assertEquals(new String(chunked(wire, limit).readAllBytes()), "hello");
+    // The extensions use the whole budget except one byte, so the trailer section's terminating CRLF goes over.
     expectThrows(RequestHeadersTooLargeException.class, () -> chunked(wire, limit - 1).readAllBytes());
+    // One byte less, and the last extension byte goes over.
+    expectThrows(ContentTooLargeException.class, () -> chunked(wire, limit - 3).readAllBytes());
   }
 
   @Test
