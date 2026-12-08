@@ -141,9 +141,14 @@ public class ChunkedTest extends BaseTest {
         assertEquals(response.body(), ExpectedResponse);
       }
 
-      // Expect that we counted the correct number of chunked requests.
-      long chunkedRequests = instrumenter.getChunkedRequests();
-      assertEquals(chunkedRequests, iterations);
+      // Expect that we counted the correct number of chunked requests. The handler never reads the body, so the server
+      // counts each request when it drains the body, which is after the response has been written. The client can have
+      // the last response before the server has counted that request, so wait for the count.
+      long deadline = System.currentTimeMillis() + 10_000;
+      while (instrumenter.getChunkedRequests() < iterations && System.currentTimeMillis() < deadline) {
+        Thread.sleep(10);
+      }
+      assertEquals(instrumenter.getChunkedRequests(), iterations);
     }
   }
 
