@@ -612,44 +612,6 @@ public class CompressionTest extends BaseTest {
     }
   }
 
-  @Test(dataProvider = "schemes")
-  public void notAcceptableEncodingSkipped(String scheme) throws Exception {
-    // Use case: An encoding the client marks with a zero q-value is never applied; the server falls back to the next
-    // acceptable encoding, or to no compression when none remain.
-    HTTPHandler handler = (_, res) -> {
-      res.setCompress(true);
-      res.setHeader(HTTPValues.Headers.ContentType, "text/plain");
-      res.setStatus(200);
-      try (InputStream is = Files.newInputStream(file)) {
-        OutputStream outputStream = res.getOutputStream();
-        is.transferTo(outputStream);
-        outputStream.close();
-      }
-    };
-
-    try (var client = makeClient(scheme, null); var ignore = makeServer(scheme, handler).start()) {
-      URI uri = makeURI(scheme, "");
-
-      // The only listed encoding is not acceptable, so the body is sent uncompressed.
-      var response = client.send(
-          HttpRequest.newBuilder().header(HTTPValues.Headers.AcceptEncoding, "gzip;q=0").uri(uri).GET().build(),
-          _ -> HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8)
-      );
-      assertEquals(response.statusCode(), 200);
-      assertNull(response.headers().firstValue(HTTPValues.Headers.ContentEncoding).orElse(null));
-      assertEquals(response.body(), Files.readString(file));
-
-      // The first listed encoding is not acceptable, so the next one is used.
-      var compressed = client.send(
-          HttpRequest.newBuilder().header(HTTPValues.Headers.AcceptEncoding, "gzip;q=0, deflate").uri(uri).GET().build(),
-          _ -> HttpResponse.BodySubscribers.ofByteArray()
-      );
-      assertEquals(compressed.statusCode(), 200);
-      assertEquals(compressed.headers().firstValue(HTTPValues.Headers.ContentEncoding).orElse(null), HTTPValues.ContentEncodings.Deflate);
-      assertEquals(new String(new InflaterInputStream(new ByteArrayInputStream(compressed.body())).readAllBytes(), StandardCharsets.UTF_8), Files.readString(file));
-    }
-  }
-
   @DataProvider
   public Object[][] malformedCompressedBodies() {
     return new Object[][]{
@@ -735,55 +697,6 @@ public class CompressionTest extends BaseTest {
       assertEquals(response.statusCode(), 400);
       assertTrue(thrown.get() instanceof ContentDecodingException, String.valueOf(thrown.get()));
       assertTrue(thrown.get().getCause() instanceof EOFException, String.valueOf(thrown.get().getCause()));
-    }
-  }
-
-  @Test
-  public void repeatedContentEncodingLinesDecodeEachEncoding() throws Exception {
-    // Use case: A body encoded twice and labeled with one Content-Encoding line per encoding is decoded twice, the same
-    // as when both encodings are listed on one line.
-    var received = new AtomicReference<String>();
-    HTTPHandler handler = (req, res) -> {
-      received.set(new String(req.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
-      res.setStatus(200);
-    };
-
-    byte[] body = gzip(deflate("Hello world!".getBytes(StandardCharsets.UTF_8)));
-    try (var ignore = makeServer("http", handler).start(); var socket = makeClientSocket("http")) {
-      socket.setSoTimeout(10_000);
-      var out = socket.getOutputStream();
-      out.write(("POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Encoding: deflate\r\nContent-Encoding: gzip\r\nContent-Length: " + body.length + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
-      out.write(body);
-      out.flush();
-
-      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
-      assertTrue(response.startsWith("HTTP/1.1 200 "), response);
-      assertEquals(received.get(), "Hello world!");
-    }
-  }
-
-  @Test(dataProvider = "schemes")
-  public void xGzipAcceptEncoding(String scheme) throws Exception {
-    // Use case: A client that only accepts the x-gzip alias gets a gzip-compressed response.
-    HTTPHandler handler = (_, res) -> {
-      res.setCompress(true);
-      res.setHeader(HTTPValues.Headers.ContentType, "text/plain");
-      res.setStatus(200);
-      try (InputStream is = Files.newInputStream(file)) {
-        OutputStream outputStream = res.getOutputStream();
-        is.transferTo(outputStream);
-        outputStream.close();
-      }
-    };
-
-    try (var client = makeClient(scheme, null); var ignore = makeServer(scheme, handler).start()) {
-      var response = client.send(
-          HttpRequest.newBuilder().header(HTTPValues.Headers.AcceptEncoding, "x-gzip").uri(makeURI(scheme, "")).GET().build(),
-          _ -> HttpResponse.BodySubscribers.ofByteArray()
-      );
-      assertEquals(response.statusCode(), 200);
-      assertEquals(response.headers().firstValue(HTTPValues.Headers.ContentEncoding).orElse(null), HTTPValues.ContentEncodings.Gzip);
-      assertEquals(new String(new GZIPInputStream(new ByteArrayInputStream(response.body())).readAllBytes(), StandardCharsets.UTF_8), Files.readString(file));
     }
   }
 

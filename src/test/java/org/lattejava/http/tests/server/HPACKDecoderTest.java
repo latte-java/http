@@ -163,8 +163,10 @@ public class HPACKDecoderTest {
 
   @Test
   public void decoded_header_list_over_limit_throws() {
-    // Use case: Indexed references that expand past the advertised limit fail with a header list size error.
-    var decoder = new HPACKDecoder(new HPACKDynamicTable(4096), 83);
+    // Use case: Indexed references that expand one byte past the advertised limit fail with a header list size error.
+    // The same block as the at-limit test, with a limit one byte smaller.
+    int limit = 2 * (":method".length() + "GET".length() + 32) - 1;
+    var decoder = new HPACKDecoder(new HPACKDynamicTable(4096), limit);
     assertThrows(HTTP2FrameReader.HeaderListSizeException.class, () -> decoder.decode(new byte[]{(byte) 0x82, (byte) 0x82}));
   }
 

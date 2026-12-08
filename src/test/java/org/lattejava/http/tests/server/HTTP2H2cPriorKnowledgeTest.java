@@ -79,8 +79,8 @@ public class HTTP2H2cPriorKnowledgeTest extends BaseTest {
 
   @Test
   public void h2c_prior_knowledge_refused_when_http2_disabled() throws Exception {
-    // Use case: A sniffing cleartext listener with HTTP/2 disabled hands an HTTP/2 preface to the HTTP/1.1 worker, which
-    // closes the connection instead of answering with HTTP/2 SETTINGS.
+    // Use case: A sniffing cleartext listener with HTTP/2 disabled closes a connection that opens with the HTTP/2
+    // preface instead of answering with HTTP/2 SETTINGS.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0)
         .withSniffProtocolVersion(true)
         .withHTTP2Enabled(false);

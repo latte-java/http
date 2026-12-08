@@ -9,8 +9,9 @@ import module java.base;
 import static org.lattejava.http.server.internal.h2.HTTP2Frame.*;
 
 /**
- * Writes HTTP/2 frames to an OutputStream. Owns the frame-write buffer (passed in by the caller, sized to 9 +
- * MAX_FRAME_SIZE). Single-threaded — instance must not be shared across threads.
+ * Writes HTTP/2 frames to an OutputStream. Owns the frame-write buffer, which the caller sizes when the connection
+ * starts. A frame larger than the buffer, sent after the peer raised its MAX_FRAME_SIZE, is written straight from its
+ * source. Single-threaded — instance must not be shared across threads.
  *
  * @author Daniel DeGroff
  */
@@ -105,7 +106,7 @@ public class HTTP2FrameWriter {
     buffer[4] = (byte) flags;
     writeInt32(buffer, 5, streamId & 0x7FFFFFFF);
     if (9 + len > buffer.length) {
-      // The buffer was sized during the handshake. A peer that raises SETTINGS_MAX_FRAME_SIZE afterwards receives DATA
+      // The buffer was sized during the handshake. A peer that raises SETTINGS_MAX_FRAME_SIZE afterwards can receive
       // frames larger than the buffer, so write the payload straight from the source instead of copying it in.
       out.write(buffer, 0, 9);
       out.write(src, srcOff, len);

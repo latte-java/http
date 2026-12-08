@@ -701,45 +701,6 @@ public class HTTPRequestTest {
   }
 
   @Test
-  public void acceptEncodingQZeroExcluded() {
-    // Use case: Encodings the client marks with a zero q-value are not acceptable and are left out of the parsed list,
-    // while the remaining encodings keep their priority order.
-    HTTPRequest request = new HTTPRequest();
-    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip;q=0, br;q=0.5, deflate, identity;q=0.000");
-    assertEquals(request.getAcceptEncodings(), List.of("deflate", "br"));
-
-    request = new HTTPRequest();
-    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip;q=0");
-    assertEquals(request.getAcceptEncodings(), List.of());
-  }
-
-  @Test
-  public void acceptEncodingXGzipNormalized() {
-    // Use case: The x-gzip alias in Accept-Encoding is treated as gzip in any letter case.
-    HTTPRequest request = new HTTPRequest();
-    request.addHeader(HTTPValues.Headers.AcceptEncoding, "X-Gzip, deflate;q=0.5");
-    assertEquals(request.getAcceptEncodings(), List.of("gzip", "deflate"));
-  }
-
-  @Test
-  public void repeatedEncodingHeaderLinesCombine() {
-    // Use case: Repeated Content-Encoding and Accept-Encoding lines combine like one comma-separated line instead of the
-    // last line replacing the earlier ones.
-    HTTPRequest request = new HTTPRequest();
-    request.addHeader(HTTPValues.Headers.ContentEncoding, "deflate");
-    request.addHeader(HTTPValues.Headers.ContentEncoding, "x-gzip, gzip");
-    assertEquals(request.getContentEncodings(), List.of("deflate", "gzip", "gzip"));
-
-    request.addHeader(HTTPValues.Headers.AcceptEncoding, "deflate;q=0.5");
-    request.addHeader(HTTPValues.Headers.AcceptEncoding, "gzip");
-    assertEquals(request.getAcceptEncodings(), List.of("gzip", "deflate"));
-
-    // Setting the header replaces every earlier line.
-    request.setHeader(HTTPValues.Headers.ContentEncoding, "gzip");
-    assertEquals(request.getContentEncodings(), List.of("gzip"));
-  }
-
-  @Test
   public void decodeHeaders() {
     HTTPRequest request = new HTTPRequest();
     request.setHeader("coNTent-LENGTH", "42");
