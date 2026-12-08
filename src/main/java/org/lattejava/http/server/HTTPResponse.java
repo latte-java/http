@@ -736,6 +736,10 @@ public class HTTPResponse {
     // Trailers bypass HTTPTools.validateResponse, so apply the same response-splitting checks here. getTrailers() only
     // exposes an unmodifiable view, so validating on the way in covers both the HTTP/1.1 and HTTP/2 output paths.
     HTTPTools.validateResponseHeaderName(name);
+    // Trailers are written after the body, so a null value has to be rejected here, before anything is sent.
+    if (value == null) {
+      throw new IllegalArgumentException("The value of response trailer [" + name + "] must not be null");
+    }
     HTTPTools.validateResponseFieldValue(value, "value of response trailer [" + name + "]");
   }
 }
