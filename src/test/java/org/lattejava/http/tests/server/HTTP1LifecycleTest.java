@@ -482,6 +482,40 @@ public class HTTP1LifecycleTest extends BaseTest {
     }
   }
 
+  @Test(groups = "timeouts")
+  public void stalledRequestBodyIsClosedByTheProcessingTimeout() throws Exception {
+    // Use case: A client that sends part of its body quickly and then goes silent is not evicted for slow reading,
+    // since only completed reads are measured. The processing timeout closes it and the handler never answers.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var received = new AtomicInteger(-1);
+    Duration processingTimeout = Duration.ofSeconds(3);
+    try (var server = bodyServer(instrumenter, received).withProcessingTimeoutDuration(processingTimeout).start();
+         var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      socket.setSoTimeout(15_000);
+      var out = socket.getOutputStream();
+
+      // Send the headers, then the start of the body in two quick pieces so a healthy rate is measured.
+      byte[] piece = new byte[4096];
+      out.write(("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + (piece.length * 4) + "\r\n\r\n").getBytes());
+      out.flush();
+      for (int i = 0; i < 2; i++) {
+        Thread.sleep(50);
+        out.write(piece);
+        out.flush();
+      }
+
+      // Send nothing more. The close comes from the processing timeout, so it can't land before that has passed.
+      long start = System.currentTimeMillis();
+      assertServerClosed(socket.getInputStream());
+      long elapsed = System.currentTimeMillis() - start;
+
+      assertTrue(elapsed >= processingTimeout.toMillis() - 500 && elapsed < 10_000, "Stalled-body close landed at [" + elapsed + "] ms");
+      assertEquals(received.get(), -1);
+      assertEquals(instrumenter.getAcceptedRequests(), 1);
+      assertEquals(instrumenter.getClosedConnections(), 1);
+    }
+  }
+
   private void assertServerClosed(InputStream in) throws IOException {
     // The server's close shows up as EOF, or as a reset when it closed with our unread bytes still queued.
     try {
