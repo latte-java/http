@@ -78,12 +78,6 @@ public class HTTP2OutputProtocol implements HTTPOutputProtocol {
       respFields.add(new HPACKDynamicTable.HeaderField("set-cookie", cookie.toResponseHeader()));
     }
 
-    // HPACKEncoder mutates a shared dynamic table and is not thread-safe across handler threads.
-    byte[] headerBlock;
-    synchronized (encoder) {
-      headerBlock = encoder.encode(respFields);
-    }
-
     // RFC 9113 §5.1 — take the stream monitor across the state check, transition, AND enqueue so a concurrent
     // RECV_RST_STREAM cannot interleave.
     synchronized (stream) {
@@ -97,7 +91,7 @@ public class HTTP2OutputProtocol implements HTTPOutputProtocol {
         streamReset = true;
         return OutputStream.nullOutputStream();
       }
-      if (!writer.enqueueOrCloseWriter(new HTTP2Frame.HeadersFrame(stream.streamId(), HTTP2Frame.FLAG_END_HEADERS, headerBlock))) {
+      if (!encodeAndEnqueue(respFields, HTTP2Frame.FLAG_END_HEADERS)) {
         streamReset = true;
         return OutputStream.nullOutputStream();
       }
@@ -120,13 +114,32 @@ public class HTTP2OutputProtocol implements HTTPOutputProtocol {
         trailerFields.add(new HPACKDynamicTable.HeaderField(entry.getKey(), v));
       }
     }
-    byte[] trailerBlock;
-    synchronized (encoder) {
-      trailerBlock = encoder.encode(trailerFields);
+    // Same order as commitHeaders: a stream reset before the trailers are sent gets no trailers, and nothing is encoded.
+    synchronized (stream) {
+      try {
+        stream.applyEvent(HTTP2Stream.Event.SEND_HEADERS_END_STREAM);
+      } catch (IllegalStateException ignored) {
+        streamReset = true;
+        return;
+      }
+      encodeAndEnqueue(trailerFields, HTTP2Frame.FLAG_END_HEADERS | HTTP2Frame.FLAG_END_STREAM);
+      if (stream.state() == HTTP2Stream.State.CLOSED) {
+        stream.close();
+      }
     }
-    stream.applySendEndStream(HTTP2Stream.Event.SEND_HEADERS_END_STREAM);
-    writer.enqueueOrCloseWriter(new HTTP2Frame.HeadersFrame(stream.streamId(),
-        HTTP2Frame.FLAG_END_HEADERS | HTTP2Frame.FLAG_END_STREAM, trailerBlock));
+  }
+
+  /**
+   * Encodes a header block and enqueues it as one HEADERS frame. Call this only once the block is certain to be sent:
+   * the encoder adds fields to the connection's shared dynamic table, so a block that is encoded and then dropped leaves
+   * the client's table out of sync for every later response (RFC 7541 §2.3.2). Encoding and enqueueing happen under the
+   * encoder's monitor so blocks reach the wire in the order they were encoded.
+   */
+  private boolean encodeAndEnqueue(List<HPACKDynamicTable.HeaderField> fields, int flags) {
+    synchronized (encoder) {
+      byte[] block = encoder.encode(fields);
+      return writer.enqueueOrCloseWriter(new HTTP2Frame.HeadersFrame(stream.streamId(), flags, block));
+    }
   }
 
   @Override

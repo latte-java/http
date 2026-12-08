@@ -442,6 +442,62 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
   }
 
   @Test
+  public void response_trailers_not_sent_after_client_reset() throws Exception {
+    // Use case: A response whose stream the client reset after the body started sends no trailers, since no frame may
+    // follow the reset on that stream, and the connection keeps serving other streams.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var resetSeen = new CountDownLatch(1);
+    var firstClosed = new CountDownLatch(1);
+    var requests = new AtomicInteger();
+    HTTPHandler handler = (req, res) -> {
+      res.setStatus(200);
+      if (requests.incrementAndGet() == 1) {
+        res.setTrailer("x-checksum", "abc");
+        var os = res.getOutputStream();
+        os.write('a');
+        os.flush();
+        resetSeen.await();
+        try {
+          os.close();
+        } finally {
+          firstClosed.countDown();
+        }
+      } else {
+        // Respond only after the reset stream's response is closed, so any trailers it sent come first.
+        assertTrue(firstClosed.await(5, TimeUnit.SECONDS));
+      }
+    };
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // The response starts, then the client resets the stream. The PING ACK proves the server read the reset.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, MINIMAL_HPACK_GET);
+      out.flush();
+      awaitFrame(in, 0x0 /* DATA */, 0);
+      writeFrame(out, 0x3 /* RST_STREAM */, 0, 1, new byte[]{0, 0, 0, 0x8 /* CANCEL */});
+      out.flush();
+      assertPingAcked(sock);
+      resetSeen.countDown();
+
+      // Another stream is served, and nothing arrives on the reset stream before that stream's response.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3, MINIMAL_HPACK_GET);
+      out.flush();
+      while (true) {
+        int[] header = readFrameHeader(in);
+        byte[] payload = in.readNBytes(header[3]);
+        assertEquals(payload.length, header[3], "EOF while reading a frame payload");
+        assertNotEquals(header[2], 1, "Frame type [" + header[0] + "] sent on the stream the client reset");
+        if (header[0] == 0x1 && header[2] == 3) {
+          break;
+        }
+      }
+    }
+  }
+
+  @Test
   public void second_header_block_after_server_reset_triggers_protocol_error() throws Exception {
     // Use case: Only one late header block is ignored on a stream the server reset. Another HEADERS frame on the same
     // stream is a reused stream ID and fails the connection with GOAWAY(PROTOCOL_ERROR).
