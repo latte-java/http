@@ -61,6 +61,8 @@ public class HTTPInputStream extends InputStream {
 
   private boolean drained;
 
+  private InputStream framedDelegate;
+
   private boolean initialized;
 
   private boolean trailersCopied;
@@ -124,10 +126,20 @@ public class HTTPInputStream extends InputStream {
       return 0;
     }
 
+    // Drain the framed body, never the decompressed one. The framing (Content-Length or chunked) is what decides where
+    // this request ends on the connection. A decompressor reports the end of the body as soon as the compressed data
+    // ends, which may be before the end of the framed body. Any bytes left behind would be parsed as the next request.
+    initializeFramedDelegate();
+
+    // Read from the framed body from here on. A read after the drain then reports the end of the body, where a
+    // decompressor would fail because its input is gone.
+    delegate = framedDelegate;
+    initialized = true;
+
     int total = 0;
     byte[] skipBuffer = new byte[2048];
     while (true) {
-      int skipped = read(skipBuffer);
+      int skipped = framedDelegate.read(skipBuffer);
       if (skipped < 0) {
         break;
       }
@@ -139,6 +151,7 @@ public class HTTPInputStream extends InputStream {
       }
     }
 
+    copyTrailers();
     return total;
   }
 
@@ -184,16 +197,24 @@ public class HTTPInputStream extends InputStream {
       throw new ContentTooLargeException(maximumContentLength, detailedMessage);
     }
 
-    if (read == -1 && !trailersCopied && chunkedDelegate != null) {
-      trailersCopied = true;
-      for (var entry : chunkedDelegate.getTrailers().entrySet()) {
-        for (String value : entry.getValue()) {
-          request.addTrailer(entry.getKey(), value);
-        }
-      }
+    if (read == -1) {
+      copyTrailers();
     }
 
     return read;
+  }
+
+  private void copyTrailers() {
+    if (trailersCopied || chunkedDelegate == null) {
+      return;
+    }
+
+    trailersCopied = true;
+    for (var entry : chunkedDelegate.getTrailers().entrySet()) {
+      for (String value : entry.getValue()) {
+        request.addTrailer(entry.getKey(), value);
+      }
+    }
   }
 
   private void initialize() throws IOException {
@@ -203,26 +224,8 @@ public class HTTPInputStream extends InputStream {
     boolean hasBody = request.hasBody();
     if (hasBody) {
       Long contentLength = request.getContentLength();
-      // Transfer-Encoding always takes precedence over Content-Length. In practice if they were to both be present on
-      // the request we would have removed Content-Length during validation to remove ambiguity. See HTTP1Connection.validatePreamble.
-      if (request.isChunked()) {
-        logger.log(Level.TRACE, "Client indicated it was sending an entity-body in the request. Handling body using chunked encoding.");
-        ChunkedInputStream chunked = new ChunkedInputStream(pushbackInputStream, chunkedBufferSize, maxRequestChunkSize);
-        chunkedDelegate = chunked;
-        delegate = chunked;
-        if (instrumenter != null) {
-          instrumenter.chunkedRequest();
-        }
-      } else if (request.isHTTP2()) {
-        // HTTP/2 request: the frame layer (HTTP2Connection.handleData) enforces content-length against DATA frame
-        // payload totals, and HTTP2InputStream signals EOF only when END_STREAM arrives (on DATA or on trailers HEADERS).
-        // Wrapping in FixedLengthInputStream here would EOF at content-length bytes — before request trailers can be
-        // delivered, breaking RFC 9113 §8.1 trailer semantics.
-        delegate = pushbackInputStream;
-      } else {
-        logger.log(Level.TRACE, "Client indicated it was sending an entity-body in the request. Handling body using Content-Length header [{0}].", contentLength);
-        delegate = new FixedLengthInputStream(pushbackInputStream, contentLength);
-      }
+      initializeFramedDelegate();
+      delegate = framedDelegate;
 
       // Now that we have the InputStream set up to read the body, handle decompression.
       // The request may contain more than one value, apply in reverse order.
@@ -257,6 +260,38 @@ public class HTTPInputStream extends InputStream {
         logger.log(Level.TRACE, "Client indicated it was NOT sending an entity-body in the request");
         delegate = InputStream.nullInputStream();
       }
+    }
+  }
+
+  /**
+   * Sets up the stream that reads the body as it is framed on the connection, before any decompression. Only call this
+   * when the request has a body.
+   */
+  private void initializeFramedDelegate() {
+    if (framedDelegate != null) {
+      return;
+    }
+
+    // Transfer-Encoding always takes precedence over Content-Length. In practice if they were to both be present on
+    // the request we would have removed Content-Length during validation to remove ambiguity. See HTTP1Connection.validatePreamble.
+    if (request.isChunked()) {
+      logger.log(Level.TRACE, "Client indicated it was sending an entity-body in the request. Handling body using chunked encoding.");
+      ChunkedInputStream chunked = new ChunkedInputStream(pushbackInputStream, chunkedBufferSize, maxRequestChunkSize);
+      chunkedDelegate = chunked;
+      framedDelegate = chunked;
+      if (instrumenter != null) {
+        instrumenter.chunkedRequest();
+      }
+    } else if (request.isHTTP2()) {
+      // HTTP/2 request: the frame layer (HTTP2Connection.handleData) enforces content-length against DATA frame
+      // payload totals, and HTTP2InputStream signals EOF only when END_STREAM arrives (on DATA or on trailers HEADERS).
+      // Wrapping in FixedLengthInputStream here would EOF at content-length bytes — before request trailers can be
+      // delivered, breaking RFC 9113 §8.1 trailer semantics.
+      framedDelegate = pushbackInputStream;
+    } else {
+      Long contentLength = request.getContentLength();
+      logger.log(Level.TRACE, "Client indicated it was sending an entity-body in the request. Handling body using Content-Length header [{0}].", contentLength);
+      framedDelegate = new FixedLengthInputStream(pushbackInputStream, contentLength);
     }
   }
 }

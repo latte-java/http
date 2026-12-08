@@ -46,7 +46,7 @@ public class FixedLengthInputStream extends InputStream {
       int extraBytes = (int) (read - bytesRemaining);
       if (extraBytes > 0) {
         reportBytesRead -= extraBytes;
-        delegate.push(b, (int) bytesRemaining, extraBytes);
+        delegate.push(b, off + (int) bytesRemaining, extraBytes);
       }
 
       bytesRemaining -= reportBytesRead;
