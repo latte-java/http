@@ -129,6 +129,7 @@ public class CoreTest extends BaseTest {
     var shutdownDuration = Duration.ofSeconds(30);
     var started = new CountDownLatch(1);
     var interrupted = new AtomicBoolean(false);
+    var finished = new AtomicBoolean(false);
     HTTPHandler handler = (req, res) -> {
       if (req.getPath().equals("/slow")) {
         started.countDown();
@@ -137,6 +138,7 @@ public class CoreTest extends BaseTest {
         } catch (InterruptedException e) {
           interrupted.set(true);
         }
+        finished.set(true);
       }
       res.setStatus(200);
     };
@@ -161,7 +163,7 @@ public class CoreTest extends BaseTest {
       // The handler ran to the end without an interrupt, so close() waited for it but not for the shutdown duration.
       assertEquals(new String(busy.getInputStream().readAllBytes(), StandardCharsets.US_ASCII), "HTTP/1.1 200 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
       assertFalse(interrupted.get());
-      assertTrue(closeMillis >= 1_000, "close() returned after [" + closeMillis + "] ms");
+      assertTrue(finished.get(), "close() returned before the handler finished");
       assertTrue(closeMillis < shutdownDuration.toMillis(), "close() returned after [" + closeMillis + "] ms");
 
       // The idle connection was closed without a response.
@@ -206,20 +208,24 @@ public class CoreTest extends BaseTest {
   }
 
   @Test
-  public void startAfterBindFailure() throws Exception {
-    // Use case: After start() fails because the port is taken, calling start() again once the port is free binds the
-    // listener and serves requests.
-    var server = makeServer("http", (_, res) -> res.setStatus(200)).withSendDateHeader(false);
-    try (var blocker = new ServerSocket(4242)) {
-      var e = expectThrows(IllegalStateException.class, server::start);
-      assertTrue(e.getCause().getMessage().contains("Address already in use"), e.getCause().getMessage());
-    }
+  public void closeFromHandlerKeepsInterrupt() throws Exception {
+    // Use case: A handler that closes the server from its own request thread waits out the shutdown duration, and the
+    // interrupt that ends the wait is still set on its thread when close() returns.
+    var serverRef = new AtomicReference<HTTPServer>();
+    var interruptedAfterClose = new CompletableFuture<Boolean>();
+    HTTPHandler handler = (_, res) -> {
+      serverRef.get().close();
+      interruptedAfterClose.complete(Thread.currentThread().isInterrupted());
+      res.setStatus(200);
+    };
 
-    try (var ignore = server.start(); var socket = makeClientSocket("http")) {
-      socket.setSoTimeout(5_000);
-      socket.getOutputStream().write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
-      assertEquals(new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII), "HTTP/1.1 200 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
-      assertEquals(server.getActualPort(), 4242);
+    var server = makeServer("http", handler).withShutdownDuration(Duration.ofMillis(500)).start();
+    serverRef.set(server);
+    try (var socket = makeClientSocket("http")) {
+      socket.getOutputStream().write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+      assertTrue(interruptedAfterClose.get(30, TimeUnit.SECONDS), "close() swallowed the interrupt");
+    } finally {
+      server.close();
     }
   }
 

@@ -62,6 +62,7 @@ public class HTTPServer implements Closeable, Configurable<HTTPServer> {
     // Next, try joining on them. Each listener waits up to the shutdown duration for its in-flight requests and then
     // interrupts the rest, so allow a short grace past the deadline for that to finish.
     long deadline = start + shutdownDuration + 1_000;
+    boolean interrupted = false;
     for (Thread thread : servers) {
       long remaining = deadline - System.currentTimeMillis();
       if (remaining <= 0) {
@@ -71,8 +72,14 @@ public class HTTPServer implements Closeable, Configurable<HTTPServer> {
       try {
         thread.join(remaining);
       } catch (InterruptedException e) {
-        // Ignore so we join on all the threads
+        // Keep joining on the rest, and restore the interrupt below. A handler that calls close() is interrupted here
+        // when the shutdown duration runs out, and it must still see that interrupt once close() returns.
+        interrupted = true;
       }
+    }
+
+    if (interrupted) {
+      Thread.currentThread().interrupt();
     }
 
     // Reset so a later start() builds fresh listeners rather than returning early
