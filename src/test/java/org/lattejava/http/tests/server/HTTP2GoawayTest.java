@@ -365,6 +365,93 @@ public class HTTP2GoawayTest extends BaseHTTP2RawTest {
     }
   }
 
+  @Test
+  public void close_after_max_requests_goaway_never_raises_last_stream_id() throws Exception {
+    // Use case: Closing the server after the connection already sent a GOAWAY for its request limit sends no GOAWAY
+    // with a higher last-stream-id, and the stream in flight still gets its response.
+    int maxRequests = 10;
+    var started = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var handled = new AtomicInteger();
+    HTTPHandler handler = (req, res) -> {
+      if (handled.incrementAndGet() == maxRequests) {
+        started.countDown();
+        release.await();
+      }
+      res.setStatus(200);
+    };
+    var server = makeServer("http", handler, sniffListener()).withMaxRequestsPerConnection(maxRequests)
+                                                             .withShutdownDuration(Duration.ofSeconds(10))
+                                                             .start();
+    int port = server.getActualPort();
+    Thread closer = null;
+    try (var sock = openH2CConnection(port)) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Complete every request but the last one the limit allows.
+      int lastStreamId = maxRequests * 2 - 1;
+      for (int streamId = 1; streamId < lastStreamId; streamId += 2) {
+        writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, streamId);
+        out.write(MINIMAL_HPACK_GET);
+        out.flush();
+        assertEquals(readUntilResponseHeaders(in), streamId);
+      }
+
+      // The last request the limit allows blocks in its handler, and the connection names it as its last stream.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, lastStreamId);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+      assertTrue(started.await(5, TimeUnit.SECONDS));
+      int[] goaway = readGoaway(in);
+      assertEquals(goaway[0], lastStreamId);
+      assertEquals(goaway[1], 0x0);
+
+      // Close the server and wait until the listener stops accepting, which is just before connections are shut down.
+      closer = Thread.ofVirtual().start(server::close);
+      long deadline = System.currentTimeMillis() + 5_000;
+      while (true) {
+        try (var probe = new Socket(InetAddress.getLoopbackAddress(), port)) {
+          assertTrue(System.currentTimeMillis() < deadline, "The listener kept accepting after close()");
+          Thread.sleep(10);
+        } catch (ConnectException expected) {
+          break;
+        }
+      }
+
+      // The shutdown must not announce another GOAWAY. A slow machine can only make this pass without checking.
+      sock.setSoTimeout(500);
+      try {
+        int[] header = readFrameHeader(in);
+        fail("Expected no frame after the request-limit GOAWAY, but got frame type [" + header[0] + "]");
+      } catch (SocketTimeoutException expected) {
+      }
+
+      // The stream in flight finishes, and every GOAWAY until the connection closes still names it.
+      sock.setSoTimeout(5000);
+      release.countDown();
+      assertEquals(readUntilResponseHeaders(in), lastStreamId);
+      while (true) {
+        byte[] h = in.readNBytes(9);
+        if (h.length < 9) {
+          break;
+        }
+        int length = ((h[0] & 0xFF) << 16) | ((h[1] & 0xFF) << 8) | (h[2] & 0xFF);
+        byte[] payload = in.readNBytes(length);
+        if ((h[3] & 0xFF) == 0x7) {
+          assertEquals(ByteBuffer.wrap(payload).getInt() & 0x7FFFFFFF, lastStreamId);
+        }
+      }
+    } finally {
+      release.countDown();
+      if (closer != null) {
+        closer.join(Duration.ofSeconds(15));
+      }
+      server.close();
+    }
+  }
+
   /**
    * Sends a POST with a body on {@code streamId}, optionally ended by trailers, then a PING. Asserts the stream is
    * refused, the body's connection flow-control credit is returned, and the PING is answered, which proves the frames

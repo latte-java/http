@@ -70,7 +70,11 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
 
   private volatile boolean evicting;
 
-  private final AtomicBoolean goawaySent = new AtomicBoolean();
+  // Guards goawaySent together with the enqueue of each GOAWAY, so the shutdown announcement can't be queued after a
+  // GOAWAY with a lower last-stream-id (RFC 9113 §6.8: the last-stream-id MUST NOT increase).
+  private final Object goawayLock = new Object();
+
+  private boolean goawaySent;
 
   // Set by shutdown(): the server is closing, so the connection ends with the final shutdown GOAWAY.
   private volatile boolean shuttingDown;
@@ -397,7 +401,12 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
 
     draining = true;
     shuttingDown = true;
-    w.enqueueOrCloseWriter(new HTTP2Frame.GoawayFrame(Integer.MAX_VALUE, HTTP2ErrorCode.NO_ERROR.value, new byte[0]));
+    synchronized (goawayLock) {
+      // A connection that already sent its GOAWAY has named its last stream, and announcing 2^31-1 would raise it.
+      if (!goawaySent) {
+        w.enqueueOrCloseWriter(new HTTP2Frame.GoawayFrame(Integer.MAX_VALUE, HTTP2ErrorCode.NO_ERROR.value, new byte[0]));
+      }
+    }
     Thread.ofVirtual().name("h2-drain").start(() -> drainAndClose(w));
   }
 
@@ -441,12 +450,15 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   // The final GOAWAY of a server shutdown, carrying the highest stream-id the server opened. Skipped if another GOAWAY
   // already went out, since a later GOAWAY must not raise the last-stream-id.
   private void sendFinalShutdownGoaway(HTTP2WriterThread w) {
-    if (!goawaySent.compareAndSet(false, true)) {
-      return;
+    synchronized (goawayLock) {
+      if (goawaySent) {
+        return;
+      }
+      goawaySent = true;
+      HTTP2StreamRegistry r = registry;
+      int lastStreamId = r != null ? r.highestOpenedStreamId() : 0;
+      w.enqueueOrCloseWriter(new HTTP2Frame.GoawayFrame(lastStreamId, HTTP2ErrorCode.NO_ERROR.value, new byte[0]));
     }
-    HTTP2StreamRegistry r = registry;
-    int lastStreamId = r != null ? r.highestOpenedStreamId() : 0;
-    w.enqueueOrCloseWriter(new HTTP2Frame.GoawayFrame(lastStreamId, HTTP2ErrorCode.NO_ERROR.value, new byte[0]));
   }
 
   @Override
@@ -476,14 +488,17 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   }
 
   private void goAway(HTTP2ErrorCode code) {
-    if (!goawaySent.compareAndSet(false, true)) {
-      return; // Idempotent — only one GOAWAY per connection, apart from the shutdown announcement.
+    synchronized (goawayLock) {
+      if (goawaySent) {
+        return; // Idempotent — only one GOAWAY per connection, apart from the shutdown announcement.
+      }
+      goawaySent = true;
+      // Use the highest opened client stream-id. A stream refused while draining is not counted.
+      // lastStreamId == -1 is reserved as the writer-shutdown sentinel and must never be used for a real GOAWAY.
+      HTTP2StreamRegistry r = registry;
+      int lastStreamId = r != null ? r.highestOpenedStreamId() : 0;
+      writer.enqueueOrCloseWriter(new HTTP2Frame.GoawayFrame(lastStreamId, code.value, new byte[0]));
     }
-    // Use the highest opened client stream-id. A stream refused while draining is not counted.
-    // lastStreamId == -1 is reserved as the writer-shutdown sentinel and must never be used for a real GOAWAY.
-    HTTP2StreamRegistry r = registry;
-    int lastStreamId = r != null ? r.highestOpenedStreamId() : 0;
-    writer.enqueueOrCloseWriter(new HTTP2Frame.GoawayFrame(lastStreamId, code.value, new byte[0]));
   }
 
   private void idleExpire() {
@@ -496,13 +511,14 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
    * 9113 §5.4.2), not connection errors.
    */
   private void rstStream(int streamId, HTTP2ErrorCode code) {
-    writer.enqueueOrCloseWriter(new HTTP2Frame.RSTStreamFrame(streamId, code.value));
     // Sending RST_STREAM closes the stream. A stream still in the roster has a handler that may be blocked reading the
-    // body; release it and the concurrency slot.
+    // body; release it and the concurrency slot. Close it before the RST_STREAM is queued: a handler queues its HEADERS
+    // under the stream's monitor after checking that the stream is open, so no HEADERS can follow the RST_STREAM.
     HTTP2Stream stream = registry.live(streamId);
     if (stream != null) {
       stream.reset();
     }
+    writer.enqueueOrCloseWriter(new HTTP2Frame.RSTStreamFrame(streamId, code.value));
   }
 
   /**
