@@ -531,9 +531,8 @@ public class HTTP11SocketTest extends BaseSocketTest {
   }
 
   /**
-   * Defensive override: when the handler sets both Content-Length and Transfer-Encoding but writes no bytes, TE-wins
-   * strips the CL first, then the GET defensive path strips the unused TE and forces Content-Length: 0 so the client
-   * does not wait for either framing.
+   * RFC 6265 section 4.1.1 allows an empty cookie-value, and a user agent sends back the empty value it stored as
+   * {@code name=} (section 5.4).
    */
   @Test
   public void empty_cookie_value_reaches_handler() throws Exception {
@@ -571,6 +570,11 @@ public class HTTP11SocketTest extends BaseSocketTest {
     assertEquals(names.get(), List.of("session", "theme", "csrf"));
   }
 
+  /**
+   * Defensive override: when the handler sets both Content-Length and Transfer-Encoding but writes no bytes, TE-wins
+   * strips the CL first, then the GET defensive path strips the unused TE and forces Content-Length: 0 so the client
+   * does not wait for either framing.
+   */
   @Test
   public void get_handlerSetsBothContentLengthAndTransferEncoding_noWrite_defensiveContentLengthZero() throws Exception {
     HTTPHandler handler = (_, res) -> {

@@ -106,6 +106,10 @@ public class CookieTest extends BaseTest {
     assertEquals(cookies.size(), 0);
   }
 
+  /**
+   * RFC 6265 section 4.1.1: cookie-name is a token, which is at least one character, so a pair with an empty name is
+   * outside the grammar.
+   */
   @Test
   public void fromRequestHeader_emptyName() {
     // Use case: A pair with an empty name is skipped whether or not it has a value, and the cookies around it are kept.
@@ -116,6 +120,10 @@ public class CookieTest extends BaseTest {
     assertEquals(Cookie.fromRequestHeader("a=b; ="), List.of(new Cookie("a", "b")));
   }
 
+  /**
+   * RFC 6265 section 4.1.1: cookie-value is {@code *cookie-octet}, zero or more octets, so {@code name=} is a valid
+   * cookie-pair. A user agent sends a stored empty value back as {@code name=} (section 5.4).
+   */
   @Test
   public void fromRequestHeader_emptyValue() {
     // Use case: A cookie sent with an empty value is kept with an empty-string value, never a null one, wherever it
@@ -131,6 +139,10 @@ public class CookieTest extends BaseTest {
     assertEquals(Cookie.fromRequestHeader("session=;a=b"), List.of(new Cookie("session", ""), new Cookie("a", "b")));
   }
 
+  /**
+   * RFC 6265 section 5.4: a user agent can send several cookies with the same name, ordered by path length and then
+   * creation time, and any of them may have an empty value.
+   */
   @Test
   public void fromRequestHeader_emptyValueDuplicateName() {
     // Use case: Cookies that share a name are all kept in the order sent when one of them has an empty value.
@@ -140,6 +152,10 @@ public class CookieTest extends BaseTest {
         List.of(new Cookie("session", "other"), new Cookie("session", "")));
   }
 
+  /**
+   * RFC 6265 section 4.2.1: cookie-string is {@code cookie-pair *( ";" SP cookie-pair )}, so the last pair has no
+   * terminating semicolon and its empty value runs to the end of the header.
+   */
   @Test
   public void fromRequestHeader_emptyValueLastPair() {
     // Use case: An empty-valued cookie at the end of the header is kept with an empty-string value, with or without a
@@ -158,6 +174,10 @@ public class CookieTest extends BaseTest {
         List.of(new Cookie("session", "x"), new Cookie("theme", "dark")));
   }
 
+  /**
+   * RFC 6265 section 4.1.1: a cookie-pair requires {@code =}, so a pair without one is outside the grammar.
+   * RFC 6265bis has user agents send a cookie with an empty name as its bare value; this parser skips it.
+   */
   @Test
   public void fromRequestHeader_pairWithoutEquals() {
     // Use case: A pair with no equals sign is skipped rather than becoming a cookie with an empty value, and the
@@ -169,6 +189,10 @@ public class CookieTest extends BaseTest {
         List.of(new Cookie("session", ""), new Cookie("a", "b")));
   }
 
+  /**
+   * RFC 6265 section 4.1.1: cookie-value may be {@code DQUOTE *cookie-octet DQUOTE}, so {@code name=""} is a valid
+   * cookie-pair whose value is empty between the quotes.
+   */
   @Test
   public void fromRequestHeader_quotedEmptyValue() {
     // Use case: A quoted empty value parses without error and, like every quoted request value, keeps its quotes.
@@ -183,6 +207,10 @@ public class CookieTest extends BaseTest {
         List.of(new Cookie("session", "\""), new Cookie("a", "b")));
   }
 
+  /**
+   * RFC 6265 section 4.1.1: whitespace is not a cookie-octet, so a value with whitespace is outside the grammar. The
+   * parser does not repair it and returns the value as sent.
+   */
   @Test
   public void fromRequestHeader_whitespaceOnlyValue() {
     // Use case: Whitespace inside a value is kept as sent, so a whitespace-only value is kept as that whitespace, the

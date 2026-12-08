@@ -520,6 +520,10 @@ public class HTTPRequestTest {
     assertEquals(request.getCookies(), List.of(new Cookie("session", "first"), new Cookie("theme", "dark")));
   }
 
+  /**
+   * RFC 6265 section 4.1.1 allows an empty cookie-value, so a cookie sent as {@code name=} was sent and is not the
+   * same as a missing cookie.
+   */
   @Test
   public void cookies_emptyValue() {
     // Use case: A cookie sent with an empty value is returned with an empty-string value, so the handler can tell it
