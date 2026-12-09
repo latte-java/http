@@ -11,9 +11,7 @@ import java.lang.System.Logger.Level;
 import java.text.MessageFormat;
 
 import org.lattejava.http.io.MultipartConfiguration;
-import org.lattejava.http.io.PushbackInputStream;
 import org.lattejava.http.server.HTTPContext;
-import org.lattejava.http.server.Instrumenter;
 import org.lattejava.http.util.HTTPTools;
 
 /**
@@ -39,8 +37,6 @@ public class HTTP2HeaderFrameHandler {
 
   private final Set<Thread> handlerThreads;
 
-  private final Instrumenter instrumenter;
-
   private final HTTPListenerConfiguration listener;
 
   private final HTTP2Settings peerSettings;
@@ -51,7 +47,7 @@ public class HTTP2HeaderFrameHandler {
 
   public HTTP2HeaderFrameHandler(HTTPServerConfiguration configuration, HTTP2Window connectionSendWindow,
                                  HTTPContext context, HPACKDecoder decoder, HPACKEncoder encoder,
-                                 AtomicLong handledRequests, Set<Thread> handlerThreads, Instrumenter instrumenter,
+                                 AtomicLong handledRequests, Set<Thread> handlerThreads,
                                  HTTPListenerConfiguration listener, HTTP2Settings peerSettings,
                                  Socket socket, HTTP2WriterThread writer, BooleanSupplier draining) {
     this.configuration = configuration;
@@ -62,7 +58,6 @@ public class HTTP2HeaderFrameHandler {
     this.encoder = encoder;
     this.handledRequests = handledRequests;
     this.handlerThreads = handlerThreads;
-    this.instrumenter = instrumenter;
     this.listener = listener;
     this.peerSettings = peerSettings;
     this.socket = socket;
@@ -156,7 +151,7 @@ public class HTTP2HeaderFrameHandler {
     request.getMultiPartStreamProcessor().setMultipartConfiguration(new MultipartConfiguration(configuration.getMultipartConfiguration()));
 
     if ((f.flags() & HTTP2Frame.FLAG_END_STREAM) != 0) {
-      // No body will follow. Skip the per-stream pipe, HTTP2InputStream, PushbackInputStream, and HTTPInputStream
+      // No body will follow. Skip the per-stream pipe, HTTP2InputStream, and HTTPInputStream
       // allocations entirely — the handler sees a zero-allocation empty stream. Any DATA frame that arrives after
       // END_STREAM-on-HEADERS is a client protocol violation; the data handler handles a missing pipe by ignoring per §6.1.
       request.setInputStream(EmptyHTTPInputStream.INSTANCE);
@@ -165,8 +160,8 @@ public class HTTP2HeaderFrameHandler {
       stream.setPipe(pipe);
       HTTP2InputStream inputStream = new HTTP2InputStream(pipe);
       long maximumContentLength = HTTPTools.getMaxRequestBodySize(request.getContentType(), configuration.getMaxRequestBodySize());
-      request.setInputStream(new HTTPInputStream(configuration, request,
-          new PushbackInputStream(inputStream, instrumenter), maximumContentLength));
+      // The stream carries only this body and its bytes were counted when the connection read the frames.
+      request.setInputStream(new HTTPInputStream(configuration, request, inputStream, maximumContentLength));
     }
 
     HTTPResponse response = new HTTPResponse();
