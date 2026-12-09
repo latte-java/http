@@ -259,6 +259,58 @@ public class CoreTest extends BaseTest {
     }
   }
 
+  @Test
+  public void closeNeverHandlesRequestItCannotAnswer() throws Exception {
+    // Use case: A request the server has read but not yet handed to the handler when close() runs is dropped with its
+    // connection. The handler never runs for a request whose response could not be sent.
+    var parsed = new CountDownLatch(1);
+    var proceed = new CountDownLatch(1);
+    var handled = new AtomicBoolean(false);
+    HTTPHandler handler = (_, res) -> {
+      handled.set(true);
+      res.setStatus(200);
+    };
+
+    // Hold the connection between parsing the request and calling the handler.
+    var instrumenter = new ThreadSafeCountingInstrumenter() {
+      @Override
+      public void acceptedRequest() {
+        super.acceptedRequest();
+        parsed.countDown();
+        try {
+          proceed.await(30, TimeUnit.SECONDS);
+        } catch (InterruptedException ignore) {
+        }
+      }
+    };
+
+    var shutdownDuration = Duration.ofSeconds(30);
+    var server = makeServer("http", handler, instrumenter).withShutdownDuration(shutdownDuration).start();
+    try (var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(30_000);
+      socket.getOutputStream().write("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+      assertTrue(parsed.await(30, TimeUnit.SECONDS));
+
+      // Close the server. The connection is closed without a response, because its request hasn't started.
+      var closed = new CompletableFuture<Long>();
+      Thread.ofVirtual().start(() -> {
+        long start = System.nanoTime();
+        server.close();
+        closed.complete(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+      });
+      assertEquals(socket.getInputStream().readAllBytes().length, 0);
+
+      // Let the connection go on. It ends without calling the handler, and close() doesn't wait out the duration.
+      proceed.countDown();
+      long closeMillis = closed.get(shutdownDuration.toMillis() * 2, TimeUnit.MILLISECONDS);
+      assertTrue(closeMillis < shutdownDuration.toMillis(), "close() returned after [" + closeMillis + "] ms");
+      assertFalse(handled.get(), "The handler ran for a request whose connection was already closed");
+    } finally {
+      proceed.countDown();
+      server.close();
+    }
+  }
+
   @Test(enabled = false)
   public void certificateChain() throws Exception {
     HTTPHandler handler = (_, res) -> {

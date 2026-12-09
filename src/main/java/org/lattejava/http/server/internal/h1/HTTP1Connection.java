@@ -195,6 +195,16 @@ public class HTTP1Connection extends BaseHTTPConnection {
 
         // Transition to processing
         state = State.Process;
+
+        // shutdown() sets the flag and then reads the state, and this reads the flag after setting the state, so one of
+        // the two always sees the other. A shutdown that found this connection still reading has closed the socket, and
+        // the request must not be handled when its response can't be sent. Closing here leaves the request unprocessed,
+        // which is the same to the client as losing a race with an idle close.
+        if (shuttingDown) {
+          closeSocketOnly(CloseSocketReason.Expected);
+          return;
+        }
+
         logger.log(Level.TRACE, "[{0}] Set state [{1}]. Call the request handler.", Thread.currentThread().threadId(), state);
         try {
           configuration.getHandler().handle(request, response);
@@ -324,9 +334,9 @@ public class HTTP1Connection extends BaseHTTPConnection {
   }
 
   /**
-   * HTTP/1.1 has no in-band shutdown signal. A connection that is idle between requests, or still waiting for a
-   * request's preamble, is closed now. A request that is being processed finishes, its response carries
-   * {@code Connection: close}, and the connection closes after it. {@link HTTPServerAcceptorThread} waits for that up to
+   * HTTP/1.1 has no in-band shutdown signal. A connection that is idle between requests, or whose request has not
+   * reached the handler yet, is closed now and that request is never handled. A request that is being processed
+   * finishes, its response carries {@code Connection: close}, and the connection closes after it. {@link HTTPServerAcceptorThread} waits for that up to
    * the configured shutdown duration before interrupting the thread.
    */
   @Override
