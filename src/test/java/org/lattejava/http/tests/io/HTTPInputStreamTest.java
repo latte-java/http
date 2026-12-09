@@ -44,6 +44,56 @@ public class HTTPInputStreamTest extends BaseTest {
   }
 
   @Test
+  public void drain_chunked_marksBodyFinished() throws Exception {
+    // Use case: Draining a chunked body the handler never read reaches the end of the body, so the stream reports
+    // finished.
+    //
+    // Why: See drain_marksBodyFinished. The drain reads the framed body directly for chunked bodies as well.
+    HTTPRequest request = new HTTPRequest();
+    request.setHeader(HTTPValues.Headers.TransferEncoding, HTTPValues.TransferEncodings.Chunked);
+    byte[] body = "5\r\nHello\r\n0\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+    var pushback = new PushbackInputStream(new ByteArrayInputStream(body), null);
+    var stream = new HTTPInputStream(new HTTPServerConfiguration(), request, pushback, -1);
+
+    assertFalse(stream.isFinished());
+    stream.drain();
+    assertTrue(stream.isFinished());
+    assertFalse(stream.isTruncated());
+  }
+
+  @Test
+  public void drain_marksBodyFinished() throws Exception {
+    // Use case: Draining a body the handler never read reaches the end of the body, so the stream reports finished.
+    //
+    // Why: The drain reads the framed body directly and does not go through read(), which is where this state is
+    // otherwise recorded. It can't go through read(), because read() enforces the maximum request size and an ignored
+    // body over that size must still be drained. See drain_socket_overMaximumRequestSize. Without this, a body the
+    // handler never read is never reported finished.
+    var stream = unreadBody(1024, 1024);
+    assertFalse(stream.isFinished());
+    stream.drain();
+    assertTrue(stream.isFinished());
+    assertFalse(stream.isTruncated());
+  }
+
+  @Test
+  public void drain_marksTruncatedBody() throws Exception {
+    // Use case: Draining an unread fixed length body that ends early fails with an EOFException and the stream reports
+    // truncated, not finished.
+    //
+    // Why: See drain_marksBodyFinished for why the drain records this itself. The connection uses isTruncated() to tell
+    // a client that stopped sending its body from a server error. See drain_socket_truncatedByClient_closesWithoutResponse.
+    HTTPRequest request = new HTTPRequest();
+    request.setHeader(HTTPValues.Headers.ContentLength, "100");
+    var pushback = new PushbackInputStream(new ByteArrayInputStream(new byte[50]), null);
+    var stream = new HTTPInputStream(new HTTPServerConfiguration(), request, pushback, -1);
+
+    expectThrows(EOFException.class, stream::drain);
+    assertTrue(stream.isTruncated());
+    assertFalse(stream.isFinished());
+  }
+
+  @Test
   public void drain_overMaximum() throws Exception {
     // Use case: An unread body one byte over the drain limit stops the drain with a too many bytes to drain error.
     var stream = unreadBody(1025, 1024);
@@ -135,6 +185,30 @@ public class HTTPInputStreamTest extends BaseTest {
       byte[] get = "GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n".getBytes(StandardCharsets.UTF_8);
       socket.getOutputStream().write(get);
       assertHTTPResponseEquals(socket, KeepAliveOK);
+    }
+  }
+
+  @Test
+  public void drain_socket_truncatedByClient_closesWithoutResponse() throws Exception {
+    // Use case: When a handler closes the request body without reading it and the client stopped sending the body part
+    // way through, the server closes the connection without writing a response.
+    //
+    // Why: Closing the body drains it, and the drain fails because the body ended early. The connection only treats
+    // that failure as a client disconnect when the stream reports truncated. If the drain stops recording it, this
+    // becomes a 500. This is the drain counterpart of read_fixedLength_truncatedByClient_closesWithoutResponse.
+    HTTPHandler handler = (req, res) -> {
+      req.getInputStream().close();
+      res.setStatus(200);
+    };
+
+    try (var server = makeServer("http", handler).start(); var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      // Send half of the declared body, then close the write side.
+      socket.setSoTimeout(5_000);
+      socket.getOutputStream().write(("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n" + "x".repeat(50)).getBytes(StandardCharsets.US_ASCII));
+      socket.getOutputStream().flush();
+      socket.shutdownOutput();
+
+      assertEquals(socket.getInputStream().readAllBytes().length, 0);
     }
   }
 

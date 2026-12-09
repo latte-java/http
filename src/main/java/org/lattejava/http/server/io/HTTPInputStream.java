@@ -165,10 +165,23 @@ public class HTTPInputStream extends InputStream {
     delegate = framedDelegate;
     initialized = true;
 
+    // This loop reads the framed body directly, so read() never sees these bytes and can't record how the body ended.
+    // The truncated and finished state is recorded here as well, the same way read() records it. Don't replace this
+    // loop with calls to read(). That would enforce the maximum request size on a body the handler ignored, and the
+    // connection would be closed where it should be reused.
     int total = 0;
     byte[] skipBuffer = new byte[2048];
     while (true) {
-      int skipped = framedDelegate.read(skipBuffer);
+      int skipped;
+      try {
+        skipped = framedDelegate.read(skipBuffer);
+      } catch (EOFException e) {
+        // The body stopped before all of it arrived. The connection reads this to close without a response and not
+        // report a server error.
+        truncated = true;
+        throw e;
+      }
+
       if (skipped < 0) {
         break;
       }
@@ -180,6 +193,7 @@ public class HTTPInputStream extends InputStream {
       }
     }
 
+    finished = true;
     copyTrailers();
     return total;
   }
