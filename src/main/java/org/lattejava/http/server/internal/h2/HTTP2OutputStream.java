@@ -164,8 +164,10 @@ public class HTTP2OutputStream extends OutputStream {
       enqueue(new HTTP2Frame.DataFrame(stream.streamId(), last ? HTTP2Frame.FLAG_END_STREAM : 0, piece));
     }
 
-    // If endStream and the buffer was empty, still emit a zero-length DATA frame with END_STREAM.
-    if (endStream && all.length == 0) {
+    // If endStream and the buffer was empty, still emit a zero-length DATA frame with END_STREAM. A stream that either
+    // side reset is already closed and gets nothing more (RFC 9113 §6.4); an empty frame needs no send credit, so the
+    // closed send window that stops every other write doesn't stop this one.
+    if (endStream && all.length == 0 && stream.state() != HTTP2Stream.State.CLOSED) {
       stream.applySendEndStream(HTTP2Stream.Event.SEND_DATA_END_STREAM);
       enqueue(new HTTP2Frame.DataFrame(stream.streamId(), HTTP2Frame.FLAG_END_STREAM, new byte[0]));
     }

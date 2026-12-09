@@ -443,10 +443,12 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     }
   }
 
-  @Test
-  public void response_trailers_not_sent_after_client_reset() throws Exception {
-    // Use case: A response whose stream the client reset after the body started sends no trailers, since no frame may
-    // follow the reset on that stream, and the connection keeps serving other streams.
+  @Test(dataProvider = "trailersOrNot")
+  public void response_end_not_sent_after_client_reset(boolean trailers) throws Exception {
+    // Use case: A response whose stream the client reset after the body started sends nothing more on that stream when
+    // the handler finishes, neither trailers nor an empty final DATA frame, and the connection keeps serving other
+    // streams.
+    // Spec: RFC 9113 §6.4.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     var resetSeen = new CountDownLatch(1);
     var firstClosed = new CountDownLatch(1);
@@ -454,7 +456,9 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     HTTPHandler handler = (req, res) -> {
       res.setStatus(200);
       if (requests.incrementAndGet() == 1) {
-        res.setTrailer("x-checksum", "abc");
+        if (trailers) {
+          res.setTrailer("x-checksum", "abc");
+        }
         var os = res.getOutputStream();
         os.write('a');
         os.flush();
@@ -539,7 +543,8 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
       readBodyUntilReset(req);
       res.setStatus(200);
     };
-    try (var server = makeServer("http", handler, listener).start();
+    // The resets this test provokes are more than the default reset limit allows, so raise it out of the way.
+    try (var server = makeServer("http", handler, listener).withHTTP2(h2 -> h2.withRateLimits(rl -> rl.withRstStreamMax(1_000))).start();
          var sock = openH2CConnection(server.getActualPort())) {
       sock.setSoTimeout(5000);
       var out = sock.getOutputStream();
@@ -560,6 +565,14 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
       out.flush();
       assertEquals(readGoaway(in)[1], 0x1 /* PROTOCOL_ERROR */);
     }
+  }
+
+  @DataProvider
+  public Object[][] trailersOrNot() {
+    return new Object[][]{
+        {true},
+        {false}
+    };
   }
 
   @DataProvider
