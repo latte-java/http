@@ -71,6 +71,23 @@ public class HTTPInputStreamTest extends BaseTest {
   }
 
   @Test
+  public void drain_socket_chunked_withLargeNextRequest() throws Exception {
+    // Use case: When a handler ignores a chunked body and a next request larger than the chunked buffer arrived with
+    // it, the server drains the body and the keep-alive connection serves the next request.
+    try (var ignore = makeDrainServer().start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(5_000);
+
+      // Send a chunked request and the next request in one write.
+      socket.getOutputStream().write(chunkedPostWithLargeNextRequest());
+
+      // Both requests are answered.
+      String expected = KeepAliveOK + KeepAliveOK;
+      byte[] actual = socket.getInputStream().readNBytes(expected.getBytes(StandardCharsets.UTF_8).length);
+      assertEquals(new String(actual, StandardCharsets.UTF_8), expected);
+    }
+  }
+
+  @Test
   public void drain_socket_compressed_atMaximum() throws Exception {
     // Use case: When a handler ignores a compressed body that is at the drain limit on the wire but inflates past it, the
     // server drains it and the keep-alive connection serves the next request.
@@ -165,6 +182,33 @@ public class HTTPInputStreamTest extends BaseTest {
         {8589934592L},           // 2^33
         {9223372036854775807L}   // Long.MAX_VALUE
     };
+  }
+
+  @Test
+  public void read_socket_chunked_withLargeNextRequest() throws Exception {
+    // Use case: When a handler reads a chunked body and a next request larger than the chunked buffer arrived with it,
+    // the handler sees only the body and the keep-alive connection serves the next request with its headers intact.
+    List<String> received = Collections.synchronizedList(new ArrayList<>());
+    HTTPHandler handler = (req, res) -> {
+      String body = new String(req.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+      received.add(body + "|" + req.getHeader("X-Padding"));
+      res.setStatus(200);
+    };
+
+    try (var ignore = makeServer("http", handler).withSendDateHeader(false).start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(5_000);
+
+      // Send a chunked request and the next request in one write.
+      socket.getOutputStream().write(chunkedPostWithLargeNextRequest());
+
+      // Both requests are answered.
+      String expected = KeepAliveOK + KeepAliveOK;
+      byte[] actual = socket.getInputStream().readNBytes(expected.getBytes(StandardCharsets.UTF_8).length);
+      assertEquals(new String(actual, StandardCharsets.UTF_8), expected);
+
+      // The handler saw only the body of the first request, and the whole padding header of the next.
+      assertEquals(new ArrayList<>(received), List.of("hello|null", "|" + "a".repeat(6000)));
+    }
   }
 
   @Test
@@ -309,6 +353,32 @@ public class HTTPInputStreamTest extends BaseTest {
     byte[] leftOver = new byte[100];
     int leftOverRead = pushbackInputStream.read(leftOver);
     assertEquals(new String(leftOver, 0, leftOverRead, StandardCharsets.UTF_8), nextRequest);
+  }
+
+  private byte[] chunkedPostWithLargeNextRequest() {
+    // The next request is larger than the chunked buffer and the two together fit in the request buffer, so one read
+    // by the preamble parser can take all of it.
+    String requests = """
+        POST / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Type: text/plain\r
+        Transfer-Encoding: chunked\r
+        \r
+        5\r
+        hello\r
+        0\r
+        \r
+        GET / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        X-Padding: {padding}\r
+        \r
+        """.replace("{padding}", "a".repeat(6000));
+
+    byte[] bytes = requests.getBytes(StandardCharsets.UTF_8);
+    var configuration = new HTTPServerConfiguration();
+    assertTrue(bytes.length > configuration.getHTTP1Configuration().getChunkedBufferSize());
+    assertTrue(bytes.length < configuration.getRequestBufferSize());
+    return bytes;
   }
 
   private HTTPInputStream compressedBody(byte[] compressed, long maximumContentLength) {
