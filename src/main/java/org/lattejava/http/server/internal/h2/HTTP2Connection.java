@@ -291,7 +291,13 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
           switch (result) {
             case HTTP2Result.Ok ignored -> {
             }
-            case HTTP2Result.StreamError(int id, HTTP2ErrorCode code) -> rstStream(id, code);
+            case HTTP2Result.StreamError(int id, HTTP2ErrorCode code) -> {
+              if (!rstStream(id, code)) {
+                logger.log(Level.DEBUG, "Closing HTTP/2 connection: too many stream errors on streams being handled");
+                goAway(HTTP2ErrorCode.ENHANCE_YOUR_CALM);
+                break frames;
+              }
+            }
             case HTTP2Result.ConnectionError(HTTP2ErrorCode code) -> {
               goAway(code);
               break frames;
@@ -510,8 +516,11 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   /**
    * Sends a stream-level error by enqueueing an RST_STREAM frame for {@code streamId}. Use this for stream errors (RFC
    * 9113 §5.4.2), not connection errors.
+   *
+   * @return False when the peer has provoked too many resets of streams that were being handled, and the connection
+   *     must be closed.
    */
-  private void rstStream(int streamId, HTTP2ErrorCode code) {
+  private boolean rstStream(int streamId, HTTP2ErrorCode code) {
     // Sending RST_STREAM closes the stream. A stream still in the roster has a handler that may be blocked reading the
     // body; release it and the concurrency slot. Close it before the RST_STREAM is queued: a handler queues its HEADERS
     // under the stream's monitor after checking that the stream is open, so no HEADERS can follow the RST_STREAM.
@@ -520,6 +529,11 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
       stream.reset();
     }
     writer.enqueueOrCloseWriter(new HTTP2Frame.RSTStreamFrame(streamId, code.value));
+
+    // The reset freed a concurrency slot, but the handler keeps running until it next touches the request or response.
+    // A peer that provokes these resets could otherwise run handlers without limit (CVE-2025-8671), so they count
+    // against the same limit as the resets the peer sends itself (CVE-2023-44487).
+    return stream == null || !rateLimits.recordRstStream();
   }
 
   /**
