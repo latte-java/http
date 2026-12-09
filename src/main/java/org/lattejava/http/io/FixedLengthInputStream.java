@@ -40,19 +40,13 @@ public class FixedLengthInputStream extends InputStream {
       return -1;
     }
 
-    int read = delegate.read(b, off, len);
-    int reportBytesRead = read;
+    // Never read past the end of the body. Bytes that follow it belong to the next request and stay in the delegate.
+    int read = delegate.read(b, off, (int) Math.min(len, bytesRemaining));
     if (read > 0) {
-      int extraBytes = (int) (read - bytesRemaining);
-      if (extraBytes > 0) {
-        reportBytesRead -= extraBytes;
-        delegate.push(b, off + (int) bytesRemaining, extraBytes);
-      }
-
-      bytesRemaining -= reportBytesRead;
+      bytesRemaining -= read;
     }
 
-    return reportBytesRead;
+    return read;
   }
 
   @Override
