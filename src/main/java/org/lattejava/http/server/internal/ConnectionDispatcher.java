@@ -105,8 +105,19 @@ public class ConnectionDispatcher implements HTTPConnection {
 
   @Override
   public void shutdown() {
-    if (delegate != null) {
-      delegate.shutdown();
+    HTTPConnection current = delegate;
+    if (current != null) {
+      current.shutdown();
+      return;
+    }
+
+    // Protocol selection is still blocked in the TLS handshake or the preface sniff, so no request has started.
+    // Closing the socket ends that read at once; left alone, it would hold the shutdown until the initial-read
+    // timeout. If selection finishes just before the close, the delegate runs on a closed socket and exits on its
+    // first read or write.
+    try {
+      socket.close();
+    } catch (IOException ignore) {
     }
   }
 }

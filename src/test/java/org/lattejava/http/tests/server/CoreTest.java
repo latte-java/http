@@ -207,6 +207,36 @@ public class CoreTest extends BaseTest {
     }
   }
 
+  @Test(dataProvider = "schemes")
+  public void closeDoesNotWaitForSilentConnection(String scheme) throws Exception {
+    // Use case: A client that has connected but sent nothing, like a browser's pre-connect socket, has no request in
+    // flight. close() ends that connection at once instead of waiting out the initial read timeout or the shutdown
+    // duration.
+    var shutdownDuration = Duration.ofSeconds(30);
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    HTTPHandler handler = (_, res) -> res.setStatus(200);
+
+    var server = makeServer(scheme, handler, instrumenter).withShutdownDuration(shutdownDuration).start();
+    try (var silent = makeClientSocket(scheme)) {
+      silent.setSoTimeout(30_000);
+
+      // Wait until the server has accepted the connection, so the shutdown has to deal with it.
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      while (instrumenter.getAcceptedConnections() < 1) {
+        assertTrue(System.nanoTime() < deadline, "The server never accepted the connection");
+        Thread.sleep(10);
+      }
+
+      long start = System.nanoTime();
+      server.close();
+      long closeMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+      assertTrue(closeMillis < 5_000, "close() returned after [" + closeMillis + "] ms");
+    } finally {
+      server.close();
+    }
+  }
+
   @Test
   public void closeFromHandlerKeepsInterrupt() throws Exception {
     // Use case: A handler that closes the server from its own request thread waits out the shutdown duration, and the
