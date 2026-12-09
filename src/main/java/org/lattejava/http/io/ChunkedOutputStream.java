@@ -75,6 +75,12 @@ public class ChunkedOutputStream extends OutputStream {
 
   @Override
   public void write(byte[] b, int offset, int length) throws IOException {
+    // The last chunk has been sent, so nothing written from here on can reach the client. Discard it, as a response
+    // with a Content-Length does. flush() stops emptying the buffer once closed, so buffering would never end.
+    if (closed) {
+      return;
+    }
+
     int index = offset;
     int end = offset + length;
     while (index < end) {
@@ -91,6 +97,10 @@ public class ChunkedOutputStream extends OutputStream {
 
   @Override
   public void write(int b) throws IOException {
+    if (closed) {
+      return;
+    }
+
     buffer[bufferIndex++] = (byte) b;
     if (bufferIndex >= buffer.length) {
       flush();

@@ -235,6 +235,53 @@ public class ChunkedTest extends BaseTest {
     }
   }
 
+  @Test(dataProvider = "writesAfterClose")
+  public void chunkedResponseWriteAfterClose(String kind, BodyWrite<OutputStream> writeAfterClose) throws Exception {
+    // Use case: Bytes a handler writes after closing a chunked response are discarded. The handler returns, the client
+    // gets only what was written before the close, and the connection serves the next request.
+    int chunkSize = new HTTP1Configuration().getMaxResponseChunkSize();
+    var handlerOutcome = new ArrayBlockingQueue<String>(2);
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(200);
+      OutputStream outputStream = res.getOutputStream();
+      outputStream.write("before".getBytes(StandardCharsets.UTF_8));
+      outputStream.close();
+      try {
+        writeAfterClose.accept(outputStream, chunkSize);
+        handlerOutcome.add("returned");
+      } catch (Throwable t) {
+        handlerOutcome.add(t.toString());
+      }
+    };
+
+    try (var ignore = makeServer("http", handler).withSendDateHeader(false).start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+      byte[] request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+      String expected = "HTTP/1.1 200 \r\nconnection: keep-alive\r\ntransfer-encoding: chunked\r\n\r\n6\r\nbefore\r\n0\r\n\r\n";
+
+      // Twice on one connection: nothing written after the close reaches the wire or the next response.
+      for (int i = 0; i < 2; i++) {
+        socket.getOutputStream().write(request);
+        assertEquals(new String(socket.getInputStream().readNBytes(expected.length()), StandardCharsets.US_ASCII), expected, kind);
+        assertEquals(handlerOutcome.poll(10, TimeUnit.SECONDS), "returned", kind);
+      }
+    }
+  }
+
+  @DataProvider
+  public Object[][] writesAfterClose() {
+    // Each writes more than the chunk buffer holds, since the buffer is where a write after the close used to go.
+    return new Object[][]{
+        {"single bytes", (BodyWrite<OutputStream>) (out, chunkSize) -> {
+          for (int i = 0; i < chunkSize * 2; i++) {
+            out.write('x');
+          }
+        }},
+        {"array", (BodyWrite<OutputStream>) (out, chunkSize) -> out.write(new byte[chunkSize * 2])},
+        {"array with offset", (BodyWrite<OutputStream>) (out, chunkSize) -> out.write(new byte[chunkSize * 3], chunkSize / 2, chunkSize * 2)}
+    };
+  }
+
   @Test(dataProvider = "schemes")
   public void chunkedResponseRestify(String scheme) {
     String html = """
@@ -463,5 +510,11 @@ public class ChunkedTest extends BaseTest {
       assertEquals(response.body(), ExpectedResponse);
       assertEquals(instrumenter.getChunkedRequests(), 1);
     }
+  }
+
+  /** A write to an output stream, given the response chunk size. */
+  @FunctionalInterface
+  public interface BodyWrite<T> {
+    void accept(T target, int chunkSize) throws Exception;
   }
 }
