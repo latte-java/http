@@ -207,6 +207,20 @@ public class HTTP2StreamRegistry {
   }
 
   /**
+   * Remembers {@code streamId} as recently reset without touching the roster, so that {@link #consumeReset} can excuse
+   * a header block the peer already had in flight. For a stream that was reset before it was ever registered: one
+   * refused at the MAX_CONCURRENT_STREAMS cap.
+   */
+  public void rememberReset(int streamId) {
+    synchronized (recentlyReset) {
+      recentlyReset.addLast(streamId);
+      if (recentlyReset.size() > MAX_RECENTLY_RESET) {
+        recentlyReset.removeFirst();
+      }
+    }
+  }
+
+  /**
    * Removes {@code streamId} without closed-stream memory — the handler-thread completion path.
    */
   public void remove(int streamId) {
@@ -229,12 +243,7 @@ public class HTTP2StreamRegistry {
     if (openStreams.isEmpty()) {
       emptySince = System.currentTimeMillis();
     }
-    synchronized (recentlyReset) {
-      recentlyReset.addLast(streamId);
-      if (recentlyReset.size() > MAX_RECENTLY_RESET) {
-        recentlyReset.removeFirst();
-      }
-    }
+    rememberReset(streamId);
   }
 
   private HTTP2Stream materialize(int streamId, HTTP2Stream.State state, boolean remembered) {

@@ -90,6 +90,7 @@ public class HTTP2GoawayTest extends BaseHTTP2RawTest {
     // Use case: Closing the server while a handler is mid-response announces the shutdown with a GOAWAY(NO_ERROR) for
     // the highest possible stream, lets the handler finish so the client receives the whole body, and ends with a
     // GOAWAY(NO_ERROR) naming that stream before close() returns, well inside the shutdown duration.
+    // Spec: RFC 9113 §6.8.
     var shutdownDuration = Duration.ofSeconds(30);
     int size = 20_000;
     var started = new CountDownLatch(1);
@@ -217,6 +218,7 @@ public class HTTP2GoawayTest extends BaseHTTP2RawTest {
     // Use case: A request with a body opened after the shutdown began is refused and the rest of its frames are ignored
     // with their flow-control credit returned. The in-flight stream still gets its response, and the final GOAWAY
     // names it as the last stream.
+    // Spec: RFC 9113 §6.8.
     var started = new CountDownLatch(1);
     var release = new CountDownLatch(1);
     var handled = new AtomicInteger();
@@ -315,6 +317,7 @@ public class HTTP2GoawayTest extends BaseHTTP2RawTest {
   public void max_requests_drain_ignores_rest_of_refused_stream(boolean trailers) throws Exception {
     // Use case: A request with a body opened after the connection reached its request limit is refused and the rest of
     // its frames are ignored, and the last accepted stream still gets its response.
+    // Spec: RFC 9113 §6.8.
     int maxRequests = 10;
     var started = new CountDownLatch(1);
     var release = new CountDownLatch(1);
@@ -369,6 +372,7 @@ public class HTTP2GoawayTest extends BaseHTTP2RawTest {
   public void close_after_max_requests_goaway_never_raises_last_stream_id() throws Exception {
     // Use case: Closing the server after the connection already sent a GOAWAY for its request limit sends no GOAWAY
     // with a higher last-stream-id, and the stream in flight still gets its response.
+    // Spec: RFC 9113 §6.8.
     int maxRequests = 10;
     var started = new CountDownLatch(1);
     var release = new CountDownLatch(1);
@@ -448,6 +452,48 @@ public class HTTP2GoawayTest extends BaseHTTP2RawTest {
       if (closer != null) {
         closer.join(Duration.ofSeconds(15));
       }
+      server.close();
+    }
+  }
+
+  @Test(dataProvider = "refusedStreamEndings")
+  public void max_concurrent_streams_ignores_rest_of_refused_stream(boolean trailers) throws Exception {
+    // Use case: A request with a body opened past the MAX_CONCURRENT_STREAMS cap is refused, and the frames the client
+    // already sent on it are ignored with their flow-control credit returned. The in-flight stream is
+    // unaffected and still gets its response.
+    // Spec: RFC 9113 §5.1.
+    var started = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var handled = new AtomicInteger();
+    HTTPHandler handler = (_, res) -> {
+      handled.incrementAndGet();
+      started.countDown();
+      release.await();
+      res.setStatus(200);
+    };
+    var server = makeServer("http", handler, sniffListener()).withHTTP2(h2 -> h2.withConnectionWindowSize(65_535)
+                                                                                 .withMaxConcurrentStreams(1))
+                                                             .start();
+    try (var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Fill the only stream slot and wait for its handler.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+      assertTrue(started.await(5, TimeUnit.SECONDS));
+
+      // Open a second stream past the cap.
+      assertRefusedStreamIsIgnored(sock, 3, trailers);
+
+      // The in-flight stream finishes normally and the refused request never reached the handler.
+      release.countDown();
+      assertEquals(readUntilResponseHeaders(in), 1);
+      assertEquals(handled.get(), 1);
+    } finally {
+      release.countDown();
       server.close();
     }
   }

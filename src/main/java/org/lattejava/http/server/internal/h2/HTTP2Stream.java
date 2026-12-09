@@ -209,6 +209,14 @@ public class HTTP2Stream implements HTTP2FrameHandler {
   }
 
   /**
+   * Remembers this stream as reset when it was refused before it was ever registered, so that the trailers the peer
+   * already sent on it are ignored.
+   */
+  public void rememberReset() {
+    registry.rememberReset(streamId);
+  }
+
+  /**
    * Registers this stream with the roster; false means the MAX_CONCURRENT_STREAMS cap refused it.
    */
   public boolean open() {
