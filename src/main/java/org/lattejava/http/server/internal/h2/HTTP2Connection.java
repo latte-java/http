@@ -53,8 +53,6 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   // HTTP/2 connection preface, which ProtocolSelector read and validated before constructing this connection.
   private final InputStream inputStream;
 
-  private final Instrumenter instrumenter;
-
   private final HTTPListenerConfiguration listener;
 
   private final HTTP2Settings localSettings;
@@ -90,11 +88,10 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   // the SETTINGS exchange in run(); volatile because shutdown() reads it from the acceptor thread.
   private volatile HTTP2WriterThread writer;
 
-  public HTTP2Connection(Socket socket, HTTPServerConfiguration configuration, HTTPContext context, Instrumenter instrumenter,
+  public HTTP2Connection(Socket socket, HTTPServerConfiguration configuration, HTTPContext context,
                          HTTPListenerConfiguration listener, Throughput throughput, InputStream inputStream) throws IOException {
     super(configuration, socket, throughput);
     this.context = context;
-    this.instrumenter = instrumenter;
     this.listener = listener;
     this.inputStream = inputStream;
     this.buffers = new HTTPBuffers(configuration);
