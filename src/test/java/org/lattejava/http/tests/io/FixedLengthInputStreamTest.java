@@ -113,6 +113,31 @@ public class FixedLengthInputStreamTest {
   }
 
   @Test
+  public void read_pushedBackBytesLargerThanTheRead() throws IOException {
+    // Use case: When the bytes pushed back ahead of a fixed length body hold the whole body and more of the next
+    // request than one read asks for, the read returns only the body and the next request is still read intact.
+    byte[] body = bytes("These pretzels are making me thirsty.");
+    byte[] nextRequest = bytes("GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nX-Padding: " + "a".repeat(200) + "\r\n\r\n");
+
+    // The preamble parser pushes back everything it read past the headers.
+    byte[] leftOver = concat(body, nextRequest);
+    var pushback = new PushbackInputStream(new ByteArrayInputStream(new byte[0]), null);
+    pushback.push(leftOver, 0, leftOver.length);
+    var stream = new FixedLengthInputStream(pushback, body.length);
+
+    // Ask for more than the body but less than what was pushed back.
+    byte[] buffer = new byte[body.length + 10];
+    int read = stream.read(buffer, 0, buffer.length);
+    assertEquals(read, body.length);
+    assertEquals(Arrays.copyOf(buffer, read), body);
+    assertEquals(stream.read(buffer, 0, buffer.length), -1);
+
+    // Every byte of the next request is still there.
+    assertEquals(pushback.getAvailableBufferedBytesRemaining(), nextRequest.length);
+    assertEquals(pushback.readNBytes(nextRequest.length), nextRequest);
+  }
+
+  @Test
   public void read_singleByte() throws IOException {
     // Use case: Single byte reads return each byte of the body as an unsigned value and then the end of the stream,
     // without consuming the byte that follows the body.

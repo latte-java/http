@@ -18,18 +18,19 @@ package org.lattejava.http.io;
 import module java.base;
 
 /**
- * A filter InputStream that reads a fixed length body.
+ * A filter InputStream that reads a fixed length body. It never reads past the end of the body, so it works with any
+ * delegate and leaves the bytes that follow the body unread.
  *
  * @author Daniel DeGroff
  */
 public class FixedLengthInputStream extends InputStream {
   private final byte[] b1 = new byte[1];
 
-  private final PushbackInputStream delegate;
+  private final InputStream delegate;
 
   private long bytesRemaining;
 
-  public FixedLengthInputStream(PushbackInputStream delegate, long contentLength) {
+  public FixedLengthInputStream(InputStream delegate, long contentLength) {
     this.delegate = delegate;
     this.bytesRemaining = contentLength;
   }
