@@ -198,6 +198,25 @@ public class HTTPInputStreamTest extends BaseTest {
   }
 
   @Test
+  public void isFinished_tracksEndOfBody() throws Exception {
+    // Use case: The stream reports finished only after a read reaches the end of the body, and a truncated body never
+    // reports finished. The request body throughput check in #53 reads this from the connection reaper thread.
+    var complete = unreadBody(1024, 1024);
+    assertFalse(complete.isFinished());
+    assertEquals(complete.readAllBytes().length, 1024);
+    assertTrue(complete.isFinished());
+
+    // A body that ends early fails the read and is truncated, not finished.
+    HTTPRequest request = new HTTPRequest();
+    request.setHeader(HTTPValues.Headers.ContentLength, "100");
+    var pushback = new PushbackInputStream(new ByteArrayInputStream(new byte[50]), null);
+    var truncated = new HTTPInputStream(new HTTPServerConfiguration(), request, pushback, -1);
+    expectThrows(EOFException.class, truncated::readAllBytes);
+    assertFalse(truncated.isFinished());
+    assertTrue(truncated.isTruncated());
+  }
+
+  @Test
   public void read_fixedLength_truncated() throws Exception {
     // Use case: A fixed length body that ends before Content-Length bytes arrive is reported as an EOFException, not
     // as a complete shorter body.
@@ -214,6 +233,7 @@ public class HTTPInputStreamTest extends BaseTest {
   public void read_fixedLength_truncatedByClient() throws Exception {
     // Use case: A client that closes its side of the connection partway through a fixed length body causes the
     // handler's read to fail with an EOFException.
+    // Spec: RFC 9112 §8.
     var observed = new CompletableFuture<Object>();
     HTTPHandler handler = (req, res) -> {
       try {
@@ -238,6 +258,7 @@ public class HTTPInputStreamTest extends BaseTest {
   public void read_fixedLength_truncatedByClient_closesWithoutResponse() throws Exception {
     // Use case: When the handler lets the failure from a truncated fixed length body propagate, the server closes the
     // connection without writing a response.
+    // Spec: RFC 9112 §8.
     HTTPHandler handler = (req, res) -> {
       req.getInputStream().readAllBytes();
       res.setStatus(200);

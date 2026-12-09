@@ -615,6 +615,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
   public void content_length_with_sign_triggers_rst_stream() throws Exception {
     // Use case: A content-length with a sign character isn't all digits, so the stream is reset with PROTOCOL_ERROR
     // and the handler never runs.
+    // Spec: RFC 9110 §8.6 and RFC 9113 §8.1.1.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     var handlerCalled = new AtomicBoolean(false);
     HTTPHandler handler = (_, res) -> {

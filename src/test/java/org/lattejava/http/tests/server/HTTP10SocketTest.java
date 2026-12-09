@@ -111,6 +111,7 @@ public class HTTP10SocketTest extends BaseSocketTest {
   public void streamed_response_is_close_delimited() throws Exception {
     // Use case: A response to an HTTP/1.0 client with no Content-Length isn't chunked; the body is sent as-is and the
     // server closes the connection to mark its end, even when the client asked for keep-alive.
+    // Spec: RFC 9112 §6.1 and §6.3.
     byte[] body = "These pretzels are making me thirsty. ".repeat(1000).getBytes(StandardCharsets.UTF_8);
     HTTPHandler handler = (_, res) -> {
       res.setStatus(200);

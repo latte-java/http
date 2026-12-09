@@ -381,7 +381,8 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
    * already open keep running until their responses finish; then a final {@code GOAWAY(NO_ERROR)} carrying the highest
    * stream-id the server processed is sent, the writer flushes, and the connection closes. The maximum-id announcement
    * comes first because a HEADERS frame may be in the reader between its draining check and opening the stream; the
-   * final GOAWAY covers it.
+   * final GOAWAY normally covers it. If the drain sees an empty roster in the instant before that stream opens, the
+   * final GOAWAY names a lower stream and the connection closes under it, so the client retries the request.
    * <p>
    * {@link HTTPServerAcceptorThread} waits for the connection's thread until the shutdown duration runs out and then
    * interrupts it, which is the hard stop for a stream that never finishes.

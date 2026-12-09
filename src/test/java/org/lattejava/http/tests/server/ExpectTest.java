@@ -159,6 +159,7 @@ public class ExpectTest extends BaseTest {
   public void expect_continue_on_http_10_ignored() throws Exception {
     // Use case: The continue expectation on an HTTP/1.0 request is ignored, so no interim response is sent and the
     // handler reads the body and answers normally.
+    // Spec: RFC 9110 §10.1.1.
     var body = new AtomicReference<String>();
     HTTPHandler handler = (req, res) -> {
       body.set(new String(req.getInputStream().readAllBytes(), StandardCharsets.US_ASCII));

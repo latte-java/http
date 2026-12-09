@@ -156,15 +156,35 @@ public class HPACKDecoderTest {
   public void decoded_header_list_at_limit_succeeds() throws Exception {
     // Use case: A decoded header list exactly at the advertised limit, counting the per-field overhead, decodes.
     // The same static table field twice, each counted as its name plus its value plus the RFC 7541 entry overhead.
+    // Spec: RFC 9113 §6.5.2.
     int limit = 2 * (":method".length() + "GET".length() + 32);
     var decoder = new HPACKDecoder(new HPACKDynamicTable(4096), limit);
     assertEquals(decoder.decode(new byte[]{(byte) 0x82, (byte) 0x82}).size(), 2);
   }
 
   @Test
+  public void decoded_header_list_counts_characters_not_octets() throws Exception {
+    // Use case: The decoded list size counts decoded characters, so a multi-byte value larger in octets than the
+    // limit still decodes. RFC 9113 §6.5.2 counts octets; this pins the lenient count, which could be made exact.
+    // Spec: RFC 9113 §6.5.2.
+    byte[] value = "é".repeat(20).getBytes(StandardCharsets.UTF_8);
+    var block = new ByteArrayOutputStream();
+    // Literal without indexing, new name, raw value.
+    block.write(new byte[]{0x00, 0x01, 'x', (byte) value.length});
+    block.write(value);
+
+    // The limit fits the value's characters but not its octets.
+    int limit = 1 + value.length / 2 + 32;
+    assertTrue(1 + value.length + 32 > limit);
+    var decoder = new HPACKDecoder(new HPACKDynamicTable(4096), limit);
+    assertEquals(decoder.decode(block.toByteArray()).size(), 1);
+  }
+
+  @Test
   public void decoded_header_list_over_limit_throws() {
     // Use case: Indexed references that expand one byte past the advertised limit fail with a header list size error.
     // The same block as the at-limit test, with a limit one byte smaller.
+    // Spec: RFC 9113 §6.5.2.
     int limit = 2 * (":method".length() + "GET".length() + 32) - 1;
     var decoder = new HPACKDecoder(new HPACKDynamicTable(4096), limit);
     assertThrows(HTTP2FrameReader.HeaderListSizeException.class, () -> decoder.decode(new byte[]{(byte) 0x82, (byte) 0x82}));

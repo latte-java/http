@@ -55,6 +55,7 @@ public class RequestPreambleConformanceTest extends BaseSocketTest {
   public void method_is_case_sensitive() throws Exception {
     // Use case: The method token reaches the handler exactly as sent, so a lowercase method isn't treated as the
     // standard uppercase method.
+    // Spec: RFC 9110 §9.1.
     var method = new AtomicReference<HTTPMethod>();
     withRequest("""
         get / HTTP/1.1\r

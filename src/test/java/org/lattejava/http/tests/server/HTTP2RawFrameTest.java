@@ -331,6 +331,7 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
   public void data_after_server_reset_is_ignored_once_handler_completes() throws Exception {
     // Use case: DATA the client already had in flight when the server reset the stream is ignored even after the
     // stream's handler has completed. The connection stays open and serves the next request.
+    // Spec: RFC 9113 §5.1.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     var handlerThread = new AtomicReference<Thread>();
     var started = new CountDownLatch(1);
@@ -386,6 +387,7 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
   public void trailers_after_server_reset_are_decoded_and_ignored() throws Exception {
     // Use case: Trailers the client already had in flight when the server reset the stream are ignored but still HPACK
     // decoded. The connection stays open, a stream in flight completes, and a new stream can use the table entry.
+    // Spec: RFC 9113 §5.1 and §4.3.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     var started = new CountDownLatch(1);
     var release = new CountDownLatch(1);
@@ -501,6 +503,7 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
   public void second_header_block_after_server_reset_triggers_protocol_error() throws Exception {
     // Use case: Only one late header block is ignored on a stream the server reset. Another HEADERS frame on the same
     // stream is a reused stream ID and fails the connection with GOAWAY(PROTOCOL_ERROR).
+    // Spec: RFC 9113 §5.1 and §5.1.1.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> {
       readBodyUntilReset(req);
@@ -530,6 +533,7 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     // Use case: The server remembers a bounded number of the streams it reset. Late trailers on the oldest one it still
     // remembers are ignored, and a HEADERS frame on one it has forgotten fails the connection with
     // GOAWAY(PROTOCOL_ERROR).
+    // Spec: RFC 9113 §5.1.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> {
       readBodyUntilReset(req);
@@ -904,6 +908,7 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
   public void decoded_header_list_exceeding_max_header_list_size_triggers_enhance_your_calm() throws Exception {
     // Use case: A small header block that expands past the advertised header list limit through repeated dynamic table
     // references fails the connection with GOAWAY(ENHANCE_YOUR_CALM) and never reaches the handler.
+    // Spec: RFC 9113 §10.5.1.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     var handlerCalled = new AtomicBoolean(false);
     HTTPHandler handler = (req, res) -> {
@@ -934,6 +939,7 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
   public void decoded_trailer_list_exceeding_max_header_list_size_triggers_enhance_your_calm() throws Exception {
     // Use case: Request trailers that expand past the advertised header list limit through repeated dynamic table
     // references fail the connection with GOAWAY(ENHANCE_YOUR_CALM).
+    // Spec: RFC 9113 §10.5.1.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> {
       req.getInputStream().readAllBytes();
@@ -1210,6 +1216,7 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
   @Test(dataProvider = "malformedHPACKBlocks")
   public void malformed_hpack_block_triggers_compression_error(byte[] block) throws Exception {
     // Use case: A HEADERS frame carrying a malformed HPACK block fails the connection with GOAWAY(COMPRESSION_ERROR).
+    // Spec: RFC 9113 §4.3.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     try (var server = makeServer("http", (_, res) -> res.setStatus(200), listener).start();
          var sock = openH2CConnection(server.getActualPort())) {
@@ -1716,6 +1723,7 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
   public void response_header_frames_respect_peer_max_frame_size() throws Exception {
     // Use case: When the server's own max frame size is larger than the peer's, response HEADERS and CONTINUATION frames
     // still fit the peer's limit.
+    // Spec: RFC 9113 §4.2.
     var random = new Random(42);
     var value = new StringBuilder();
     for (int i = 0; i < 30_000; i++) {

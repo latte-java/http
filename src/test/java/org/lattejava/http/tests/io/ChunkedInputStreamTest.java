@@ -151,6 +151,7 @@ public class ChunkedInputStreamTest {
   public void chunkExtensionsQuotedStringAndWhitespace() throws Exception {
     // Use case: Quoted-string extension values, including escaped characters, and whitespace around the separators are
     // accepted and discarded so the body is read intact.
+    // Spec: RFC 9112 §7.1.1.
     withBody(
         """
             3;foo="bar baz"\r

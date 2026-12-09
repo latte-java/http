@@ -429,6 +429,8 @@ public class HTTP11SocketTest extends BaseSocketTest {
   @Test
   public void content_type_with_unknown_charset() throws Exception {
     // Use case: A Content-Type with an unknown charset gets a 400 and the connection is closed.
+    // Other servers such as Jetty and Tomcat are more lenient: they accept the request and only fail or fall back when
+    // the body is decoded. No spec requires the 400, so this could be relaxed.
     withRequest("""
         POST / HTTP/1.1\r
         Host: cyberdyne-systems.com\r
@@ -553,6 +555,7 @@ public class HTTP11SocketTest extends BaseSocketTest {
   public void signed_content_length() throws Exception {
     // Use case: A Content-Length with a sign character isn't all digits, so the request is rejected with 400 and the
     // connection is closed.
+    // Spec: RFC 9110 §8.6.
     withRequest("""
         GET / HTTP/1.1\r
         Host: cyberdyne-systems.com\r
