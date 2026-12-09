@@ -39,8 +39,6 @@ public class HTTPInputStream extends InputStream {
 
   private final int chunkedBufferSize;
 
-  private final InputStream inputStream;
-
   private final Instrumenter instrumenter;
 
   private final int maxRequestChunkSize;
@@ -69,41 +67,11 @@ public class HTTPInputStream extends InputStream {
 
   private boolean trailersCopied;
 
-  /**
-   * Constructs a stream for a body read from a connection that carries one message after another, as HTTP/1.1 does.
-   * Framing that has to read ahead to find the end of the body pushes the bytes that follow it back to this stream for
-   * the next message.
-   *
-   * @param configuration        The server configuration.
-   * @param request              The request the body belongs to.
-   * @param pushbackInputStream  The connection's stream.
-   * @param maximumContentLength The maximum number of body bytes to accept, or -1 for no limit.
-   */
   public HTTPInputStream(HTTPServerConfiguration configuration, HTTPRequest request, PushbackInputStream pushbackInputStream,
                          long maximumContentLength) {
-    this(configuration, request, pushbackInputStream, pushbackInputStream, maximumContentLength);
-  }
-
-  /**
-   * Constructs a stream for a body read from a stream that carries only that body, as an HTTP/2 stream does. Nothing
-   * follows the body, so nothing is pushed back.
-   *
-   * @param configuration        The server configuration.
-   * @param request              The request the body belongs to.
-   * @param inputStream          The stream that carries the body.
-   * @param maximumContentLength The maximum number of body bytes to accept, or -1 for no limit.
-   */
-  public HTTPInputStream(HTTPServerConfiguration configuration, HTTPRequest request, InputStream inputStream,
-                         long maximumContentLength) {
-    this(configuration, request, inputStream, null, maximumContentLength);
-  }
-
-  private HTTPInputStream(HTTPServerConfiguration configuration, HTTPRequest request, InputStream inputStream,
-                          PushbackInputStream pushbackInputStream, long maximumContentLength) {
     this.instrumenter = configuration.getInstrumenter();
     this.request = request;
-    this.delegate = inputStream;
-    this.inputStream = inputStream;
+    this.delegate = pushbackInputStream;
     this.pushbackInputStream = pushbackInputStream;
     this.chunkedBufferSize = configuration.getHTTP1Configuration().getChunkedBufferSize();
     this.maxRequestChunkSize = configuration.getHTTP1Configuration().getMaxRequestChunkSize();
@@ -120,7 +88,6 @@ public class HTTPInputStream extends InputStream {
     this.instrumenter = null;
     this.request = null;
     this.delegate = null;
-    this.inputStream = null;
     this.pushbackInputStream = null;
     this.chunkedBufferSize = 0;
     this.maxRequestChunkSize = 0;
@@ -286,9 +253,9 @@ public class HTTPInputStream extends InputStream {
       //   how to delimit the request we cannot use a persistent connection.
       // - We aren't doing any of that - if the client wants to send bytes, it needs to send a Content-Length header, or specify Transfer-Encoding: chunked.
       // - HTTP/2 streams may omit Content-Length and Transfer-Encoding (gRPC for example), so hasBody() returns false. The underlying
-      //   HTTP2InputStream signals EOF at END_STREAM, so delegate through to inputStream rather than nullInputStream().
+      //   HTTP2InputStream signals EOF at END_STREAM, so delegate through to pushbackInputStream rather than nullInputStream().
       if (request.isHTTP2()) {
-        delegate = inputStream;
+        delegate = pushbackInputStream;
       } else {
         logger.log(Level.TRACE, "Client indicated it was NOT sending an entity-body in the request");
         delegate = InputStream.nullInputStream();
@@ -309,10 +276,7 @@ public class HTTPInputStream extends InputStream {
     // the request we would have removed Content-Length during validation to remove ambiguity. See HTTP1Connection.validatePreamble.
     if (request.isChunked()) {
       logger.log(Level.TRACE, "Client indicated it was sending an entity-body in the request. Handling body using chunked encoding.");
-      // A stream that carries only this body has no next message to push bytes back for, so the chunked parser gets a
-      // pushback stream of its own. It is not instrumented because the bytes were counted when the connection read them.
-      PushbackInputStream pushback = pushbackInputStream != null ? pushbackInputStream : new PushbackInputStream(inputStream, null);
-      ChunkedInputStream chunked = new ChunkedInputStream(pushback, chunkedBufferSize, maxRequestChunkSize);
+      ChunkedInputStream chunked = new ChunkedInputStream(pushbackInputStream, chunkedBufferSize, maxRequestChunkSize);
       chunkedDelegate = chunked;
       framedDelegate = chunked;
       if (instrumenter != null) {
@@ -323,11 +287,11 @@ public class HTTPInputStream extends InputStream {
       // payload totals, and HTTP2InputStream signals EOF only when END_STREAM arrives (on DATA or on trailers HEADERS).
       // Wrapping in FixedLengthInputStream here would EOF at content-length bytes — before request trailers can be
       // delivered, breaking RFC 9113 §8.1 trailer semantics.
-      framedDelegate = inputStream;
+      framedDelegate = pushbackInputStream;
     } else {
       Long contentLength = request.getContentLength();
       logger.log(Level.TRACE, "Client indicated it was sending an entity-body in the request. Handling body using Content-Length header [{0}].", contentLength);
-      framedDelegate = new FixedLengthInputStream(inputStream, contentLength);
+      framedDelegate = new FixedLengthInputStream(pushbackInputStream, contentLength);
     }
   }
 }

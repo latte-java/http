@@ -11,6 +11,7 @@ import java.lang.System.Logger.Level;
 import java.text.MessageFormat;
 
 import org.lattejava.http.io.MultipartConfiguration;
+import org.lattejava.http.io.PushbackInputStream;
 import org.lattejava.http.server.HTTPContext;
 import org.lattejava.http.util.HTTPTools;
 
@@ -151,7 +152,7 @@ public class HTTP2HeaderFrameHandler {
     request.getMultiPartStreamProcessor().setMultipartConfiguration(new MultipartConfiguration(configuration.getMultipartConfiguration()));
 
     if ((f.flags() & HTTP2Frame.FLAG_END_STREAM) != 0) {
-      // No body will follow. Skip the per-stream pipe, HTTP2InputStream, and HTTPInputStream
+      // No body will follow. Skip the per-stream pipe, HTTP2InputStream, PushbackInputStream, and HTTPInputStream
       // allocations entirely — the handler sees a zero-allocation empty stream. Any DATA frame that arrives after
       // END_STREAM-on-HEADERS is a client protocol violation; the data handler handles a missing pipe by ignoring per §6.1.
       request.setInputStream(EmptyHTTPInputStream.INSTANCE);
@@ -160,8 +161,10 @@ public class HTTP2HeaderFrameHandler {
       stream.setPipe(pipe);
       HTTP2InputStream inputStream = new HTTP2InputStream(pipe);
       long maximumContentLength = HTTPTools.getMaxRequestBodySize(request.getContentType(), configuration.getMaxRequestBodySize());
-      // The stream carries only this body and its bytes were counted when the connection read the frames.
-      request.setInputStream(new HTTPInputStream(configuration, request, inputStream, maximumContentLength));
+      // Nothing is pushed back on an HTTP/2 stream. The wrapper only satisfies the HTTPInputStream constructor, and it
+      // has no instrumenter because the connection counted these bytes when it read the frames.
+      request.setInputStream(new HTTPInputStream(configuration, request,
+          new PushbackInputStream(inputStream, null), maximumContentLength));
     }
 
     HTTPResponse response = new HTTPResponse();
