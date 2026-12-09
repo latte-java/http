@@ -168,7 +168,15 @@ public class HTTPInputStream extends InputStream {
     int total = 0;
     byte[] skipBuffer = new byte[2048];
     while (true) {
-      int skipped = framedDelegate.read(skipBuffer);
+      int skipped;
+      try {
+        skipped = framedDelegate.read(skipBuffer);
+      } catch (EOFException e) {
+        // The body stopped before all of it arrived.
+        truncated = true;
+        throw e;
+      }
+
       if (skipped < 0) {
         break;
       }
@@ -180,6 +188,7 @@ public class HTTPInputStream extends InputStream {
       }
     }
 
+    finished = true;
     copyTrailers();
     return total;
   }

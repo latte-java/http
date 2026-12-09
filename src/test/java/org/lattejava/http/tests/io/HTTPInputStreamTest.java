@@ -44,6 +44,30 @@ public class HTTPInputStreamTest extends BaseTest {
   }
 
   @Test
+  public void drain_marksBodyFinished() throws Exception {
+    // Use case: Draining a body the handler never read reaches the end of the body, so the stream reports finished.
+    var stream = unreadBody(1024, 1024);
+    assertFalse(stream.isFinished());
+    stream.drain();
+    assertTrue(stream.isFinished());
+    assertFalse(stream.isTruncated());
+  }
+
+  @Test
+  public void drain_marksTruncatedBody() throws Exception {
+    // Use case: Draining an unread fixed length body that ends early fails with an EOFException and the stream reports
+    // truncated, not finished.
+    HTTPRequest request = new HTTPRequest();
+    request.setHeader(HTTPValues.Headers.ContentLength, "100");
+    var pushback = new PushbackInputStream(new ByteArrayInputStream(new byte[50]), null);
+    var stream = new HTTPInputStream(new HTTPServerConfiguration(), request, pushback, -1);
+
+    expectThrows(EOFException.class, stream::drain);
+    assertTrue(stream.isTruncated());
+    assertFalse(stream.isFinished());
+  }
+
+  @Test
   public void drain_overMaximum() throws Exception {
     // Use case: An unread body one byte over the drain limit stops the drain with a too many bytes to drain error.
     var stream = unreadBody(1025, 1024);
