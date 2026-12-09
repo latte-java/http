@@ -42,6 +42,9 @@ public class HTTP2StreamRegistry {
   // trailers left to send), so any further HEADERS on the ID is the reused stream ID it is for any other closed stream.
   private final Deque<Integer> recentlyReset = new ArrayDeque<>(MAX_RECENTLY_RESET + 1);
 
+  // Set by sealIfEmpty() and read by open(), both under this registry's monitor.
+  private boolean sealed;
+
   // The instant the roster last became empty (or the registry's construction), or 0 while streams are live. Volatile,
   // updated on open/close/remove and read by the idle-budget loop and the reaper. A benign race with a concurrent
   // close is acceptable — both readers are advisory.
@@ -182,10 +185,18 @@ public class HTTP2StreamRegistry {
    * Registers an opening stream. Bumps the highest seen ID even when refusing at the MAX_CONCURRENT_STREAMS cap — the
    * ID is consumed either way, so a retry on the same ID is a monotonicity PROTOCOL_ERROR (RFC 9113 permits retrying a
    * refused request only on a new stream).
+   * <p>
+   * Once {@link #sealIfEmpty()} has sealed the roster, every stream is refused and its ID stays out of
+   * {@link #highestOpenedStreamId()}, like a stream refused while the connection drains. Synchronized with the seal so
+   * that a stream can't open after the roster was found empty.
    */
-  public boolean open(HTTP2Stream stream) {
+  public synchronized boolean open(HTTP2Stream stream) {
     int streamId = stream.streamId();
     highestSeenStreamId.getAndUpdate(cur -> Math.max(cur, streamId));
+    if (sealed) {
+      return false;
+    }
+
     highestOpenedStreamId.getAndUpdate(cur -> Math.max(cur, streamId));
 
     if (openStreams.size() >= localSettings.maxConcurrentStreams()) {
@@ -244,6 +255,20 @@ public class HTTP2StreamRegistry {
       emptySince = System.currentTimeMillis();
     }
     rememberReset(streamId);
+  }
+
+  /**
+   * Seals the roster if no stream is live, so that no stream can open from here on. A server shutdown calls this before
+   * its final GOAWAY: the last-stream-id it then reports is final, and a request that arrives a moment later is refused
+   * instead of being handled after the peer was told it would not be (RFC 9113 §6.8).
+   *
+   * @return True when the roster is sealed.
+   */
+  public synchronized boolean sealIfEmpty() {
+    if (openStreams.isEmpty()) {
+      sealed = true;
+    }
+    return sealed;
   }
 
   private HTTP2Stream materialize(int streamId, HTTP2Stream.State state, boolean remembered) {

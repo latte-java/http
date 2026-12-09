@@ -387,8 +387,8 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
    * already open keep running until their responses finish; then a final {@code GOAWAY(NO_ERROR)} carrying the highest
    * stream-id the server processed is sent, the writer flushes, and the connection closes. The maximum-id announcement
    * comes first because a HEADERS frame may be in the reader between its draining check and opening the stream; the
-   * final GOAWAY normally covers it. If the drain sees an empty roster in the instant before that stream opens, the
-   * final GOAWAY names a lower stream and the connection closes under it, so the client retries the request.
+   * final GOAWAY covers it. Once the drain finds the roster empty it seals it, so a stream that tries to open after
+   * that is refused and never handled, and the final GOAWAY is right to leave it out.
    * <p>
    * {@link HTTPServerAcceptorThread} waits for the connection's thread until the shutdown duration runs out and then
    * interrupts it, which is the hard stop for a stream that never finishes.
@@ -423,8 +423,10 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
    */
   private void drainAndClose(HTTP2WriterThread w) {
     while (!w.isClosed() && !socket.isClosed()) {
+      // Sealing makes the empty roster final: a HEADERS frame the reader is about to open a stream for is refused
+      // instead, so the final GOAWAY can't leave out a stream that goes on to be handled.
       HTTP2StreamRegistry r = registry;
-      if (r != null && r.liveStreams().isEmpty()) {
+      if (r != null && r.sealIfEmpty()) {
         break;
       }
       try {

@@ -100,9 +100,10 @@ public class HTTP2HeaderFrameHandler {
     }
 
     if (!opened) {
-      // MAX_CONCURRENT_STREAMS refusal. The block was still HPACK-decoded above — RFC 9113 §4.3 requires processing
-      // every header block to keep the shared dynamic table synchronized — but the fields are discarded.
-      logger.log(Level.DEBUG, "Refusing stream [{0}] — MAX_CONCURRENT_STREAMS cap reached", stream.streamId());
+      // Refused at the MAX_CONCURRENT_STREAMS cap, or because a server shutdown sealed the roster. The block was still
+      // HPACK-decoded above — RFC 9113 §4.3 requires processing every header block to keep the shared dynamic table
+      // synchronized — but the fields are discarded.
+      logger.log(Level.DEBUG, "Refusing stream [{0}] — MAX_CONCURRENT_STREAMS cap reached or the connection is closing", stream.streamId());
       // A request that hasn't ended may already have its trailers in flight, and RFC 9113 §5.1 has those ignored. One
       // that ended with this frame owes nothing more, so another HEADERS on its ID stays a reused stream ID.
       if ((f.flags() & HTTP2Frame.FLAG_END_STREAM) == 0) {
