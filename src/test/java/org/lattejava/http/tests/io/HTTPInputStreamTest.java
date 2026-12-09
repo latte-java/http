@@ -71,6 +71,40 @@ public class HTTPInputStreamTest extends BaseTest {
   }
 
   @Test
+  public void drain_socket_compressed_atMaximum() throws Exception {
+    // Use case: When a handler ignores a compressed body that is at the drain limit on the wire but inflates past it, the
+    // server drains it and the keep-alive connection serves the next request.
+    try (var ignore = makeDrainServer().start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+
+      // Send a compressed body the handler never reads.
+      socket.getOutputStream().write(postWithCompressedBody(1024));
+      assertHTTPResponseEquals(socket, KeepAliveOK);
+
+      // The same connection still handles a request.
+      byte[] get = "GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n".getBytes(StandardCharsets.UTF_8);
+      socket.getOutputStream().write(get);
+      assertHTTPResponseEquals(socket, KeepAliveOK);
+    }
+  }
+
+  @Test
+  public void drain_socket_compressed_overMaximum() throws Exception {
+    // Use case: When a handler ignores a compressed body that is over the drain limit on the wire, the response is still
+    // sent and then the server closes the connection.
+    try (var ignore = makeDrainServer().start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+
+      // Send a compressed body the handler never reads.
+      socket.getOutputStream().write(postWithCompressedBody(1025));
+      assertHTTPResponseEquals(socket, KeepAliveOK);
+
+      // The server closed the connection instead of reusing it.
+      assertEquals(socket.getInputStream().read(), -1);
+    }
+  }
+
+  @Test
   public void drain_socket_overMaximum() throws Exception {
     // Use case: When a handler ignores a body larger than the drain limit, the response is still sent and then the
     // server closes the connection.
@@ -83,6 +117,55 @@ public class HTTPInputStreamTest extends BaseTest {
 
       // The server closed the connection instead of reusing it.
       assertEquals(socket.getInputStream().read(), -1);
+    }
+  }
+
+  @Test
+  public void drain_socket_overMaximumRequestSize() throws Exception {
+    // Use case: When a handler ignores a body larger than the maximum request size but within the drain limit, the
+    // server drains it and the keep-alive connection serves the next request.
+    try (var ignore = makeDrainServer().withMaxRequestBodySize(Map.of("*", 512L)).start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+
+      // Send a body the handler never reads.
+      socket.getOutputStream().write(postWithBody(1024));
+      assertHTTPResponseEquals(socket, KeepAliveOK);
+
+      // The same connection still handles a request.
+      byte[] get = "GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n".getBytes(StandardCharsets.UTF_8);
+      socket.getOutputStream().write(get);
+      assertHTTPResponseEquals(socket, KeepAliveOK);
+    }
+  }
+
+  @Test
+  public void read_socket_fixedLength_withOffset() throws Exception {
+    // Use case: When a handler reads a fixed length body into a non-zero offset and the next request arrived with it,
+    // the handler sees only the body and the keep-alive connection serves the next request.
+    List<String> received = Collections.synchronizedList(new ArrayList<>());
+    HTTPHandler handler = (req, res) -> {
+      byte[] buffer = new byte[4096];
+      int read = req.getInputStream().readNBytes(buffer, 7, buffer.length - 7);
+      received.add(new String(buffer, 7, read, StandardCharsets.UTF_8));
+      res.setStatus(200);
+    };
+
+    try (var ignore = makeServer("http", handler).withSendDateHeader(false).start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(5_000);
+
+      // Send a request with a body and the next request in one write.
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      out.write(postWithBody(64));
+      out.write("GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+      socket.getOutputStream().write(out.toByteArray());
+
+      // Both requests are answered.
+      String expected = KeepAliveOK + KeepAliveOK;
+      byte[] actual = socket.getInputStream().readNBytes(expected.getBytes(StandardCharsets.UTF_8).length);
+      assertEquals(new String(actual, StandardCharsets.UTF_8), expected);
+
+      // The handler saw only the body of the first request and no body on the next.
+      assertEquals(new ArrayList<>(received), List.of("X".repeat(64), ""));
     }
   }
 
@@ -356,6 +439,27 @@ public class HTTPInputStreamTest extends BaseTest {
         \r
         """.replace("{length}", length + "");
     return (request + "X".repeat(length)).getBytes(StandardCharsets.UTF_8);
+  }
+
+  private byte[] postWithCompressedBody(int length) throws Exception {
+    // The compressed data inflates far past the drain limit. Filler after it brings the body to the requested length.
+    byte[] compressed = gzip(new byte[64 * 1024]);
+    assertTrue(compressed.length < length);
+
+    String request = """
+        POST / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Type: text/plain\r
+        Content-Encoding: gzip\r
+        Content-Length: {length}\r
+        \r
+        """.replace("{length}", length + "");
+
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    out.write(request.getBytes(StandardCharsets.UTF_8));
+    out.write(compressed);
+    out.write("X".repeat(length - compressed.length).getBytes(StandardCharsets.UTF_8));
+    return out.toByteArray();
   }
 
   private HTTPInputStream unreadBody(int length, int maximumBytesToDrain) {

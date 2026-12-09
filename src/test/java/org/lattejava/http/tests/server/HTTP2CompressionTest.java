@@ -164,6 +164,33 @@ public class HTTP2CompressionTest extends BaseTest {
   }
 
   @Test
+  public void gzip_request_body_read_after_close_h2() throws Exception {
+    // Use case: A handler that closes a compressed HTTP/2 request body without reading it and then reads from it gets
+    // the end of the body, and the response is still sent.
+    AtomicInteger read = new AtomicInteger(Integer.MIN_VALUE);
+    HTTPHandler handler = (req, res) -> {
+      InputStream is = req.getInputStream();
+      is.close();
+      read.set(is.read(new byte[16]));
+      res.setStatus(200);
+    };
+
+    try (var server = startServer(handler); var client = h2Client()) {
+      int port = server.getActualPort();
+      var resp = client.send(
+          HttpRequest.newBuilder(URI.create("https://local.lattejava.org:" + port + "/"))
+                     .header(HTTPValues.Headers.ContentEncoding, HTTPValues.ContentEncodings.Gzip)
+                     .POST(HttpRequest.BodyPublishers.ofByteArray(gzip("gzip me ".repeat(500).getBytes(StandardCharsets.UTF_8))))
+                     .build(),
+          HttpResponse.BodyHandlers.ofString());
+
+      assertEquals(resp.statusCode(), 200);
+      assertEquals(resp.version(), HttpClient.Version.HTTP_2);
+      assertEquals(read.get(), -1);
+    }
+  }
+
+  @Test
   public void identityNotAcceptable_compresses_h2_response() throws Exception {
     // Use case: over HTTP/2, a client that rules out a body with no content coding gets a compressed response even though
     // compression is off by default.

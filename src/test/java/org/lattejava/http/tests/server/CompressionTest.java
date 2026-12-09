@@ -29,6 +29,32 @@ import static org.testng.Assert.*;
  * @author Brian Pontarelli
  */
 public class CompressionTest extends BaseTest {
+  private static final String KeepAliveOK = """
+      HTTP/1.1 200 \r
+      connection: keep-alive\r
+      content-length: 0\r
+      \r
+      """;
+
+  private static final byte[] SmuggledRequestPrefix = "DELETE /badstuff HTTP/1.1\r\nX-Junk: ".getBytes(StandardCharsets.UTF_8);
+
+  private static final List<String> SmugglingExpectedRequests = List.of(
+      "POST /api/status Authorization [null] Body [a=1]",
+      "GET /some/url Authorization [somesecret] Body []"
+  );
+
+  private static final List<String> SmugglingExpectedRequestsUnreadBody = List.of(
+      "POST /api/status Authorization [null] Body []",
+      "GET /some/url Authorization [somesecret] Body []"
+  );
+
+  private static final byte[] SmugglingVictimRequest = """
+      GET /some/url HTTP/1.1\r
+      Host: localhost:4242\r
+      Authorization: somesecret\r
+      \r
+      """.getBytes(StandardCharsets.UTF_8);
+
   private final Path file = Paths.get("src/test/java/org/lattejava/http/tests/server/ChunkedTest.java");
 
   @DataProvider(name = "chunkedSchemes")
@@ -423,6 +449,152 @@ public class CompressionTest extends BaseTest {
     }
   }
 
+  @Test(dataProvider = "smugglingContentEncodings")
+  public void compressReadAfterClose(String contentEncoding) throws Exception {
+    // Use case: A handler that closes a compressed body without reading it and then reads from it gets the end of the
+    // body, not a decompression error.
+    AtomicInteger read = new AtomicInteger(Integer.MIN_VALUE);
+    HTTPHandler handler = (req, res) -> {
+      InputStream is = req.getInputStream();
+      is.close();
+      read.set(is.read(new byte[16]));
+      res.setStatus(200);
+    };
+
+    byte[] compressed = compressUsingContentEncoding("a=1".getBytes(StandardCharsets.UTF_8), contentEncoding);
+    try (var client = makeClient("http", null); var ignore = makeServer("http", handler).start()) {
+      var response = client.send(
+          HttpRequest.newBuilder()
+                     .uri(makeURI("http", ""))
+                     .header(HTTPValues.Headers.ContentEncoding, contentEncoding)
+                     .POST(HttpRequest.BodyPublishers.ofByteArray(compressed))
+                     .build(),
+          _ -> HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8)
+      );
+
+      assertEquals(response.statusCode(), 200);
+      assertEquals(read.get(), -1);
+    }
+  }
+
+  @Test(dataProvider = "smugglingContentEncodings")
+  public void compressRequestSmuggling(String contentEncoding) throws Exception {
+    // Use case: Bytes that follow the compressed data inside the Content-Length are discarded, so an unfinished request
+    // hidden there is not completed by the next request on the connection.
+    List<String> requests = Collections.synchronizedList(new ArrayList<>());
+    byte[] compressed = compressUsingContentEncoding("a=1".getBytes(StandardCharsets.UTF_8), contentEncoding);
+
+    // These bytes are not a gzip header, so the gzip decompressor stops instead of waiting for another member.
+    byte[] padding = "AA".getBytes(StandardCharsets.UTF_8);
+    int contentLength = compressed.length + padding.length + SmuggledRequestPrefix.length;
+
+    try (var ignore = makeSmugglingServer("http", requests, true).start(); Socket socket = makeClientSocket("http")) {
+      socket.setSoTimeout(5_000);
+      OutputStream os = socket.getOutputStream();
+
+      // Send only the compressed bytes and wait for the response, so the decompressor cannot buffer the smuggled bytes.
+      os.write(makeSmugglingPreamble(contentEncoding, "Content-Length: " + contentLength));
+      os.write(compressed);
+      os.write(padding);
+      os.flush();
+      assertResponses(socket, 1);
+
+      // Send the smuggled bytes followed by the next request.
+      os.write(SmuggledRequestPrefix);
+      os.write(SmugglingVictimRequest);
+      os.flush();
+      assertResponses(socket, 1);
+
+      // Only the two real requests reached the handler.
+      assertEquals(new ArrayList<>(requests), SmugglingExpectedRequests);
+    }
+  }
+
+  @Test(dataProvider = "smugglingContentEncodingsAndReadBody")
+  public void compressRequestSmugglingChunked(String contentEncoding, boolean readBody) throws Exception {
+    // Use case: Chunks that follow the compressed data are consumed through the final chunk, so the next request on the
+    // connection is handled whether or not the handler read the body.
+    List<String> requests = Collections.synchronizedList(new ArrayList<>());
+
+    // More trailing bytes than the decompressor buffers, so some are unread when it reports the end of the body.
+    byte[] trailing = new byte[1024];
+    Arrays.fill(trailing, (byte) 'A');
+
+    ByteArrayOutputStream body = new ByteArrayOutputStream();
+    body.write(compressUsingContentEncoding("a=1".getBytes(StandardCharsets.UTF_8), contentEncoding));
+    body.write(trailing);
+
+    try (var ignore = makeSmugglingServer("http", requests, readBody).start(); Socket socket = makeClientSocket("http")) {
+      socket.setSoTimeout(5_000);
+      OutputStream os = socket.getOutputStream();
+
+      // Send the chunked request and the next request in one write.
+      os.write(makeSmugglingPreamble(contentEncoding, "Transfer-Encoding: chunked"));
+      os.write(chunkEncode(body.toByteArray(), 256, null));
+      os.write(SmugglingVictimRequest);
+      os.flush();
+
+      // Both requests are answered and reached the handler.
+      assertResponses(socket, 2);
+      assertEquals(new ArrayList<>(requests), readBody ? SmugglingExpectedRequests : SmugglingExpectedRequestsUnreadBody);
+    }
+  }
+
+  @Test(dataProvider = "smugglingAttacks")
+  public void compressRequestSmugglingPadded(String scheme, String contentEncoding, boolean readBody) throws Exception {
+    // Use case: An attack sent in one write, padded so the decompressor stops exactly at the smuggled bytes, has those
+    // bytes discarded whether or not the handler reads the body.
+    List<String> requests = Collections.synchronizedList(new ArrayList<>());
+    byte[] compressed = compressUsingContentEncoding("a=1".getBytes(StandardCharsets.UTF_8), contentEncoding);
+
+    // Pad with exactly as many bytes as the decompressor reads past the compressed data.
+    byte[] padding = new byte[measureReadAhead(compressed, contentEncoding)];
+    Arrays.fill(padding, (byte) 'A');
+    int contentLength = compressed.length + padding.length + SmuggledRequestPrefix.length;
+
+    try (var ignore = makeSmugglingServer(scheme, requests, readBody).start(); Socket socket = makeClientSocket(scheme)) {
+      socket.setSoTimeout(5_000);
+      OutputStream os = socket.getOutputStream();
+
+      // Send the request, the smuggled bytes and the next request in one write.
+      ByteArrayOutputStream attack = new ByteArrayOutputStream();
+      attack.write(makeSmugglingPreamble(contentEncoding, "Content-Length: " + contentLength));
+      attack.write(compressed);
+      attack.write(padding);
+      attack.write(SmuggledRequestPrefix);
+      attack.write(SmugglingVictimRequest);
+      os.write(attack.toByteArray());
+      os.flush();
+
+      // Only the two real requests are answered and reached the handler.
+      assertResponses(socket, 2);
+      assertEquals(new ArrayList<>(requests), readBody ? SmugglingExpectedRequests : SmugglingExpectedRequestsUnreadBody);
+    }
+  }
+
+  @Test(dataProvider = "smugglingContentEncodings")
+  public void compressUnreadCorruptBody(String contentEncoding) throws Exception {
+    // Use case: A body that is not valid compressed data and is never read is discarded by its framing, so the next
+    // request on the connection is still handled.
+    List<String> requests = Collections.synchronizedList(new ArrayList<>());
+    byte[] corrupt = "This is not compressed data.".getBytes(StandardCharsets.UTF_8);
+
+    try (var ignore = makeSmugglingServer("http", requests, false).start(); Socket socket = makeClientSocket("http")) {
+      socket.setSoTimeout(5_000);
+      OutputStream os = socket.getOutputStream();
+
+      // Send the corrupt body and the next request in one write.
+      os.write(makeSmugglingPreamble(contentEncoding, "Content-Length: " + corrupt.length));
+      os.write(corrupt);
+      os.write(SmugglingVictimRequest);
+      os.flush();
+
+      // Both requests are answered and reached the handler.
+      assertResponses(socket, 2);
+      assertEquals(new ArrayList<>(requests), SmugglingExpectedRequestsUnreadBody);
+    }
+  }
+
   @Test(dataProvider = "schemes")
   public void compressedRequestBodyAtMaximumSize(String scheme) throws Exception {
     // Use case: A compressed request body that inflates to exactly the maximum request size reaches the handler intact.
@@ -753,6 +925,30 @@ public class CompressionTest extends BaseTest {
     }
   }
 
+  @DataProvider(name = "smugglingAttacks")
+  public Object[][] smugglingAttacks() {
+    return Arrays.stream(smugglingContentEncodingsAndReadBody())
+                 .flatMap(row -> Stream.of(new Object[]{"http", row[0], row[1]}, new Object[]{"https", row[0], row[1]}))
+                 .toArray(Object[][]::new);
+  }
+
+  @DataProvider(name = "smugglingContentEncodings")
+  public Object[][] smugglingContentEncodings() {
+    return new Object[][]{
+        {HTTPValues.ContentEncodings.Gzip},
+        {HTTPValues.ContentEncodings.Deflate},
+        {HTTPValues.ContentEncodings.Gzip + ", " + HTTPValues.ContentEncodings.Deflate},
+        {HTTPValues.ContentEncodings.Deflate + ", " + HTTPValues.ContentEncodings.Gzip}
+    };
+  }
+
+  @DataProvider(name = "smugglingContentEncodingsAndReadBody")
+  public Object[][] smugglingContentEncodingsAndReadBody() {
+    return Arrays.stream(smugglingContentEncodings())
+                 .flatMap(row -> Stream.of(new Object[]{row[0], true}, new Object[]{row[0], false}))
+                 .toArray(Object[][]::new);
+  }
+
   @Test(dataProvider = "schemes")
   public void unsupportedContentType(String scheme) throws Exception {
     // Use case: Tell the server we encoded the request using 'br'
@@ -784,6 +980,59 @@ public class CompressionTest extends BaseTest {
     }
   }
 
+  private void assertResponses(Socket socket, int count) throws IOException {
+    String expected = KeepAliveOK.repeat(count);
+    byte[] actual = socket.getInputStream().readNBytes(expected.getBytes(StandardCharsets.UTF_8).length);
+    assertEquals(new String(actual, StandardCharsets.UTF_8), expected);
+  }
+
+  private byte[] makeSmugglingPreamble(String contentEncoding, String framingHeader) {
+    return """
+        POST /api/status HTTP/1.1\r
+        Host: localhost:4242\r
+        Content-Encoding: {contentEncoding}\r
+        {framingHeader}\r
+        \r
+        """.replace("{contentEncoding}", contentEncoding)
+           .replace("{framingHeader}", framingHeader)
+           .getBytes(StandardCharsets.UTF_8);
+  }
+
+  private HTTPServer makeSmugglingServer(String scheme, List<String> requests, boolean readBody) {
+    // The handler records each request it sees, and reads the body only when asked to.
+    HTTPHandler handler = (req, res) -> {
+      String body = readBody ? new String(req.getInputStream().readAllBytes(), StandardCharsets.UTF_8) : "";
+      requests.add(req.getMethod() + " " + req.getPath() + " Authorization [" + req.getHeader("Authorization") + "] Body [" + body + "]");
+      res.setStatus(200);
+    };
+
+    return makeServer(scheme, handler).withSendDateHeader(false);
+  }
+
+  /**
+   * Measures how many bytes past the compressed data the server's decompressors read from the body.
+   *
+   * @param compressed      The compressed bytes.
+   * @param contentEncoding The Content-Encoding header value used to compress the bytes.
+   * @return The number of bytes read past the end of the compressed data.
+   */
+  private int measureReadAhead(byte[] compressed, String contentEncoding) throws IOException {
+    byte[] source = Arrays.copyOf(compressed, compressed.length + 2048);
+    Arrays.fill(source, compressed.length, source.length, (byte) 'A');
+
+    // Wrap in the same order as the server, the last encoding is the closest to the source.
+    CountingInputStream counting = new CountingInputStream(new ByteArrayInputStream(source));
+    InputStream stream = counting;
+    String[] encodings = contentEncoding.split(",");
+    for (int i = encodings.length - 1; i >= 0; i--) {
+      String encoding = encodings[i].trim();
+      stream = encoding.equals(HTTPValues.ContentEncodings.Deflate) ? new InflaterInputStream(stream) : new GZIPInputStream(stream);
+    }
+
+    assertEquals(new String(stream.readAllBytes(), StandardCharsets.UTF_8), "a=1");
+    return counting.count - compressed.length;
+  }
+
   private HttpResponse<String> sendCompressedBody(String scheme, String contentEncoding, byte[] payload,
                                                   long maxRequestBodySize) throws Exception {
     // The handler reports how many decompressed bytes it read.
@@ -803,6 +1052,39 @@ public class CompressionTest extends BaseTest {
                      .POST(HttpRequest.BodyPublishers.ofByteArray(payload))
                      .build(),
           _ -> HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8));
+    }
+  }
+
+  /**
+   * Counts the bytes read from the delegate. Like the server's body streams, it reports nothing as available.
+   */
+  private static class CountingInputStream extends InputStream {
+    private final InputStream delegate;
+
+    private int count;
+
+    private CountingInputStream(InputStream delegate) {
+      this.delegate = delegate;
+    }
+
+    @Override
+    public int read() throws IOException {
+      int b = delegate.read();
+      if (b >= 0) {
+        count++;
+      }
+
+      return b;
+    }
+
+    @Override
+    public int read(byte[] b, int off, int len) throws IOException {
+      int read = delegate.read(b, off, len);
+      if (read > 0) {
+        count += read;
+      }
+
+      return read;
     }
   }
 }
