@@ -42,4 +42,70 @@ public class ChunkedOutputStreamTrailersTest {
     chunked.close();
     assertEquals(sink.size(), sizeAfterFirstClose, "Second close must not write additional bytes");
   }
+
+  @DataProvider
+  public Object[][] writesAfterFailedFlush() {
+    ThrowingConsumer<ChunkedOutputStream> single = chunked -> chunked.write('y');
+    ThrowingConsumer<ChunkedOutputStream> array = chunked -> chunked.write("yz".getBytes(), 0, 2);
+    return new Object[][]{
+        {single, "1\r\ny\r\n"},
+        {array, "2\r\nyz\r\n"}
+    };
+  }
+
+  @Test(dataProvider = "writesAfterFailedFlush")
+  public void write_after_failed_flush(ThrowingConsumer<ChunkedOutputStream> write, String nextChunk) throws Exception {
+    // Use case: After the flush of a full buffer fails, a later write fails with the delegate's IOException again and
+    // stores nothing. Once the delegate recovers, the buffered chunk is sent exactly once and writing carries on.
+    var sink = new FailingOutputStream();
+    var chunked = new ChunkedOutputStream(sink, new byte[4], new FastByteArrayOutputStream(256, 64));
+
+    // Filling the buffer flushes it, and the delegate rejects the chunk.
+    sink.failing = true;
+    var e = expectThrows(IOException.class, () -> chunked.write("abcd".getBytes()));
+    assertEquals(e.getMessage(), "The delegate failed.");
+
+    // The buffer is still full, so the next write flushes again and fails the same way.
+    e = expectThrows(IOException.class, () -> write.accept(chunked));
+    assertEquals(e.getMessage(), "The delegate failed.");
+    assertEquals(sink.size(), 0);
+
+    // With a working delegate the same write sends the pending chunk once and buffers the new bytes.
+    sink.failing = false;
+    write.accept(chunked);
+    chunked.close();
+    assertEquals(sink.toString(StandardCharsets.US_ASCII), "4\r\nabcd\r\n" + nextChunk);
+  }
+
+  @FunctionalInterface
+  public interface ThrowingConsumer<T> {
+    void accept(T value) throws IOException;
+  }
+
+  private static class FailingOutputStream extends OutputStream {
+    private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    private boolean failing;
+
+    public int size() {
+      return bytes.size();
+    }
+
+    public String toString(Charset charset) {
+      return bytes.toString(charset);
+    }
+
+    @Override
+    public void write(int b) throws IOException {
+      write(new byte[]{(byte) b}, 0, 1);
+    }
+
+    @Override
+    public void write(byte[] b, int off, int len) throws IOException {
+      if (failing) {
+        throw new IOException("The delegate failed.");
+      }
+
+      bytes.write(b, off, len);
+    }
+  }
 }
