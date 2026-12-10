@@ -19,7 +19,13 @@ import module java.base;
 import module org.lattejava.http;
 
 /**
- * An input stream that allows a portion of bytes read into a buffer to be pushed back to be read again.
+ * An input stream that allows bytes that were read to be pushed back so that they are read again.
+ * <p>
+ * The stream keeps its own copy of the bytes pushed back, so the caller is free to reuse its buffer after a push. A push
+ * is accepted at any time. Bytes pushed back while earlier pushed-back bytes are still unread are placed in front of
+ * them, which keeps the stream in its original order when a reader returns the tail of what it just read.
+ * <p>
+ * This class is not thread safe.
  *
  * @author Daniel DeGroff
  */
@@ -30,6 +36,8 @@ public class PushbackInputStream extends InputStream {
 
   private final Instrumenter instrumenter;
 
+  // Owned by this stream and never shared. Allocated on the first push and reused for the life of the stream. The
+  // unread pushed-back bytes are those in [bufferPosition, bufferEndPosition).
   private byte[] buffer;
 
   private int bufferEndPosition;
@@ -42,39 +50,51 @@ public class PushbackInputStream extends InputStream {
   }
 
   public int getAvailableBufferedBytesRemaining() {
-    return buffer != null ? (bufferEndPosition - bufferPosition) : 0;
+    return bufferEndPosition - bufferPosition;
   }
 
   /**
-   * Push back the bytes found in the provided buffer.
+   * Push back bytes so that they are the next bytes read from this stream. The bytes are copied.
    *
-   * @param buffer the buffer that contains bytes that should be pushed back into the stream.
-   * @param offset the offset into the buffer where a read should start
-   * @param length the length of bytes starting from the offset that are available to be read
+   * @param bytes  the buffer that contains the bytes to push back.
+   * @param offset the offset into the buffer of the first byte to push back.
+   * @param length the number of bytes to push back.
+   * @throws IndexOutOfBoundsException if the offset and length do not describe a range inside the buffer.
    */
-  public void push(byte[] buffer, int offset, int length) {
-    if (this.buffer != null) {
-      throw new IllegalStateException("You are not allowed to push more bytes back on to the InputStream until you have read the previously pushed bytes.");
+  public void push(byte[] bytes, int offset, int length) {
+    Objects.checkFromIndexSize(offset, length, bytes.length);
+    if (length == 0) {
+      return;
     }
 
-    this.buffer = buffer;
-    this.bufferPosition = offset;
-    this.bufferEndPosition = offset + length;
+    // Earlier reads freed enough room in front of the unread bytes, so the pushed bytes go there.
+    int unread = bufferEndPosition - bufferPosition;
+    if (unread > 0 && bufferPosition >= length) {
+      bufferPosition -= length;
+      System.arraycopy(bytes, offset, buffer, bufferPosition, length);
+      return;
+    }
+
+    // Lay out the pushed bytes followed by the unread bytes from the start of the buffer, growing it when needed.
+    int total = length + unread;
+    byte[] target = buffer != null && buffer.length >= total ? buffer : new byte[total];
+    if (unread > 0) {
+      System.arraycopy(buffer, bufferPosition, target, length, unread);
+    }
+
+    System.arraycopy(bytes, offset, target, 0, length);
+    buffer = target;
+    bufferPosition = 0;
+    bufferEndPosition = total;
   }
 
   @Override
   public int read(byte[] b, int off, int len) throws IOException {
-    if (buffer != null) {
-      int read = Math.min(len, (bufferEndPosition - bufferPosition));
+    int available = bufferEndPosition - bufferPosition;
+    if (available > 0) {
+      int read = Math.min(len, available);
       System.arraycopy(buffer, bufferPosition, b, off, read);
       bufferPosition += read;
-
-      // Buffer is all used up
-      if (bufferPosition >= bufferEndPosition) {
-        this.buffer = null;
-        this.bufferPosition = -1;
-        this.bufferEndPosition = -1;
-      }
 
       // Note that we must return after reading from the buffer.
       // - We don't know if we are at the end of the InputStream. Calling read again will block causing us not to be able to

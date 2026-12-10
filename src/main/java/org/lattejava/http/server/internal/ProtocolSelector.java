@@ -76,7 +76,7 @@ public class ProtocolSelector {
     // 3. Honor the connection only when negotiation left the protocol open or agrees with what was spoken.
     if (negotiated == Version.unknown || negotiated == spoken) {
       if (spoken == Version.h2) {
-        return new HTTP2Connection(socket, configuration, context, instrumenter, listener, throughput, pushback);
+        return new HTTP2Connection(socket, configuration, context, listener, throughput, pushback);
       }
       return new HTTP1Connection(socket, configuration, context, instrumenter, listener, throughput, pushback);
     }

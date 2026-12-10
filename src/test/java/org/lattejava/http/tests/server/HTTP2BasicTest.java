@@ -214,6 +214,49 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
   }
 
   @Test
+  public void post_h2_body_bytes_counted_once() throws Exception {
+    // Use case: The instrumenter counts each byte of an HTTP/2 request once, body included, so the bytes read equal
+    // the bytes the client sent.
+    HTTPHandler handler = (req, res) -> {
+      req.getInputStream().readAllBytes();
+      res.setStatus(200);
+    };
+    var instrumenter = new CountingInstrumenter();
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+
+    try (var server = makeServer("http", handler, listener).withInstrumenter(instrumenter).start()) {
+      try (var sock = openH2CConnection(server.getActualPort())) {
+        var out = sock.getOutputStream();
+        sock.setSoTimeout(5000);
+
+        // The handshake sent the connection preface and an empty SETTINGS frame.
+        long sent = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".length() + 9;
+
+        // POST / on stream 1 with the body in one DATA frame.
+        byte[] postHeaders = new byte[]{
+            (byte) 0x83, // :method POST
+            (byte) 0x84, // :path /
+            (byte) 0x86, // :scheme http
+            (byte) 0x41, 0x09, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'  // :authority literal, name idx 1
+        };
+        writeFrameHeader(out, postHeaders.length, 0x1 /* HEADERS */, 0x4 /* END_HEADERS, no END_STREAM */, 1);
+        out.write(postHeaders);
+        sent += 9 + postHeaders.length;
+
+        byte[] body = new byte[2048];
+        writeFrameHeader(out, body.length, 0x0 /* DATA */, 0x1 /* END_STREAM */, 1);
+        out.write(body);
+        out.flush();
+        sent += 9 + body.length;
+
+        // The response arrives after the handler has read the whole body.
+        assertEquals(readUntilResponseHeaders(sock.getInputStream()), 1);
+        assertEquals(instrumenter.getBytesRead(), sent);
+      }
+    }
+  }
+
+  @Test
   public void post_h2_enforces_maxRequestBodySize() throws Exception {
     HTTPHandler handler = (req, res) -> {
       byte[] body = req.getInputStream().readAllBytes();

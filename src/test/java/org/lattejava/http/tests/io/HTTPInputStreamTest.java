@@ -71,6 +71,23 @@ public class HTTPInputStreamTest extends BaseTest {
   }
 
   @Test
+  public void drain_socket_chunked_withLargeNextRequest() throws Exception {
+    // Use case: When a handler ignores a chunked body and a next request larger than the chunked buffer arrived with
+    // it, the server drains the body and the keep-alive connection serves the next request.
+    try (var ignore = makeDrainServer().start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(5_000);
+
+      // Send a chunked request and the next request in one write.
+      socket.getOutputStream().write(chunkedPostWithLargeNextRequest());
+
+      // Both requests are answered.
+      String expected = KeepAliveOK + KeepAliveOK;
+      byte[] actual = socket.getInputStream().readNBytes(expected.getBytes(StandardCharsets.UTF_8).length);
+      assertEquals(new String(actual, StandardCharsets.UTF_8), expected);
+    }
+  }
+
+  @Test
   public void drain_socket_compressed_atMaximum() throws Exception {
     // Use case: When a handler ignores a compressed body that is at the drain limit on the wire but inflates past it, the
     // server drains it and the keep-alive connection serves the next request.
@@ -100,6 +117,23 @@ public class HTTPInputStreamTest extends BaseTest {
       assertHTTPResponseEquals(socket, KeepAliveOK);
 
       // The server closed the connection instead of reusing it.
+      assertEquals(socket.getInputStream().read(), -1);
+    }
+  }
+
+  @Test(dataProvider = "hugeContentLengths")
+  public void drain_socket_hugeContentLength(long contentLength) throws Exception {
+    // Use case: When a handler ignores a body whose Content-Length does not fit in an int and more of it arrives than
+    // the drain limit, the response is still sent and then the server closes the connection without answering again.
+    try (var ignore = makeDrainServer().start(); var socket = makeClientSocket("http")) {
+      // A short timeout fails the test quickly if the server never finishes the drain.
+      socket.setSoTimeout(5_000);
+
+      // Send the start of a body the handler never reads.
+      socket.getOutputStream().write(postWithBody(contentLength, 1025));
+      assertHTTPResponseEquals(socket, KeepAliveOK);
+
+      // The server closed the connection instead of parsing the rest of the body as another request.
       assertEquals(socket.getInputStream().read(), -1);
     }
   }
@@ -135,6 +169,45 @@ public class HTTPInputStreamTest extends BaseTest {
       byte[] get = "GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n".getBytes(StandardCharsets.UTF_8);
       socket.getOutputStream().write(get);
       assertHTTPResponseEquals(socket, KeepAliveOK);
+    }
+  }
+
+  @DataProvider(name = "hugeContentLengths")
+  public Object[][] hugeContentLengths() {
+    return new Object[][]{
+        {2147485697L},           // 2^31 plus one more than the drain buffer
+        {4294967295L},           // 2^32 - 1
+        {4294967296L},           // 2^32
+        {4294967297L},           // 2^32 + 1
+        {8589934592L},           // 2^33
+        {9223372036854775807L}   // Long.MAX_VALUE
+    };
+  }
+
+  @Test
+  public void read_socket_chunked_withLargeNextRequest() throws Exception {
+    // Use case: When a handler reads a chunked body and a next request larger than the chunked buffer arrived with it,
+    // the handler sees only the body and the keep-alive connection serves the next request with its headers intact.
+    List<String> received = Collections.synchronizedList(new ArrayList<>());
+    HTTPHandler handler = (req, res) -> {
+      String body = new String(req.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+      received.add(body + "|" + req.getHeader("X-Padding"));
+      res.setStatus(200);
+    };
+
+    try (var ignore = makeServer("http", handler).withSendDateHeader(false).start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(5_000);
+
+      // Send a chunked request and the next request in one write.
+      socket.getOutputStream().write(chunkedPostWithLargeNextRequest());
+
+      // Both requests are answered.
+      String expected = KeepAliveOK + KeepAliveOK;
+      byte[] actual = socket.getInputStream().readNBytes(expected.getBytes(StandardCharsets.UTF_8).length);
+      assertEquals(new String(actual, StandardCharsets.UTF_8), expected);
+
+      // The handler saw only the body of the first request, and the whole padding header of the next.
+      assertEquals(new ArrayList<>(received), List.of("hello|null", "|" + "a".repeat(6000)));
     }
   }
 
@@ -190,9 +263,8 @@ public class HTTPInputStreamTest extends BaseTest {
 
   @Test(dataProvider = "contentEncoding")
   public void read_chunked_withPushback(String contentEncoding) throws Exception {
-    // Ensure that when we read a chunked encoded body that the InputStream returns the correct number of bytes read even when
-    // we read past the end of the current request and use the PushbackInputStream.
-    // - Test with optional compression as well.
+    // Use case: A chunked body, optionally compressed, that arrives with the start of the next request is read in full
+    // and the bytes read past its end are pushed back for the next request.
 
     String content = "These pretzels are making me thirsty. These pretzels are making me thirsty. These pretzels are making me thirsty.";
     byte[] payload = content.getBytes(StandardCharsets.UTF_8);
@@ -217,14 +289,13 @@ public class HTTPInputStreamTest extends BaseTest {
     request.setHeader(HTTPValues.Headers.TransferEncoding, "chunked");
 
     byte[] bytes = out.toByteArray();
-    assertReadWithPushback(bytes, content, contentLength, nextRequestBytes, request);
+    assertReadStopsAtNextRequest(bytes, content, contentLength, nextRequestBytes, nextRequestBytes.length, request);
   }
 
   @Test(dataProvider = "contentEncoding")
-  public void read_fixedLength_withPushback(String contentEncoding) throws Exception {
-    // Ensure that when we read a fixed length body that the InputStream returns the correct number of bytes read even when
-    // we read past the end of the current request and use the PushbackInputStream.
-    // - Test with optional compression as well.
+  public void read_fixedLength_withNextRequest(String contentEncoding) throws Exception {
+    // Use case: A fixed length body, optionally compressed, that arrives with the start of the next request is read in
+    // full without reading past its end, so nothing is pushed back and the next request is still unread.
 
     // Fixed length body with the start of the next request in the buffer
     String content = "These pretzels are making me thirsty. These pretzels are making me thirsty. These pretzels are making me thirsty.";
@@ -250,13 +321,13 @@ public class HTTPInputStreamTest extends BaseTest {
     request.setHeader(HTTPValues.Headers.ContentLength, compressedLength + "");
 
     byte[] bytes = out.toByteArray();
-    assertReadWithPushback(bytes, content, contentLength, nextRequestBytes, request);
+    assertReadStopsAtNextRequest(bytes, content, contentLength, nextRequestBytes, 0, request);
   }
 
   @Test
-  public void read_fixedLength_withOffset_pushesBackTheRightBytes() throws Exception {
-    // Use case: A read into a non-zero offset that runs past the end of a fixed length body returns only the body and
-    // pushes back exactly the bytes of the next request.
+  public void read_fixedLength_withOffset_leavesTheNextRequestUnread() throws Exception {
+    // Use case: A read into a non-zero offset that asks for more than a fixed length body returns only the body, pushes
+    // nothing back, and leaves the bytes of the next request unread.
     String content = "These pretzels are making me thirsty.";
     String nextRequest = "GET / HTTP/1.1\r\n";
     byte[] bytes = (content + nextRequest).getBytes(StandardCharsets.UTF_8);
@@ -266,7 +337,7 @@ public class HTTPInputStreamTest extends BaseTest {
     PushbackInputStream pushbackInputStream = new PushbackInputStream(new ByteArrayInputStream(bytes), null);
     HTTPInputStream httpInputStream = new HTTPInputStream(new HTTPServerConfiguration(), request, pushbackInputStream, -1);
 
-    // Read the whole body and the next request into the buffer past a non-zero offset.
+    // Ask for the whole body and the next request past a non-zero offset.
     int offset = 7;
     byte[] buffer = new byte[bytes.length + offset];
     int read = httpInputStream.read(buffer, offset, bytes.length);
@@ -274,10 +345,40 @@ public class HTTPInputStreamTest extends BaseTest {
     assertEquals(new String(buffer, offset, read, StandardCharsets.UTF_8), content);
     assertEquals(httpInputStream.read(buffer), -1);
 
-    // The pushed-back bytes are the start of the next request.
+    // Nothing after the body reached the caller's buffer or was pushed back.
+    assertEquals(buffer[offset + read], 0);
+    assertEquals(pushbackInputStream.getAvailableBufferedBytesRemaining(), 0);
+
+    // The next read starts at the next request.
     byte[] leftOver = new byte[100];
     int leftOverRead = pushbackInputStream.read(leftOver);
     assertEquals(new String(leftOver, 0, leftOverRead, StandardCharsets.UTF_8), nextRequest);
+  }
+
+  private byte[] chunkedPostWithLargeNextRequest() {
+    // The next request is larger than the chunked buffer and the two together fit in the request buffer, so one read
+    // by the preamble parser can take all of it.
+    String requests = """
+        POST / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Type: text/plain\r
+        Transfer-Encoding: chunked\r
+        \r
+        5\r
+        hello\r
+        0\r
+        \r
+        GET / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        X-Padding: {padding}\r
+        \r
+        """.replace("{padding}", "a".repeat(6000));
+
+    byte[] bytes = requests.getBytes(StandardCharsets.UTF_8);
+    var configuration = new HTTPServerConfiguration();
+    assertTrue(bytes.length > configuration.getHTTP1Configuration().getChunkedBufferSize());
+    assertTrue(bytes.length < configuration.getRequestBufferSize());
+    return bytes;
   }
 
   private HTTPInputStream compressedBody(byte[] compressed, long maximumContentLength) {
@@ -296,14 +397,18 @@ public class HTTPInputStreamTest extends BaseTest {
   }
 
   private byte[] postWithBody(int length) {
+    return postWithBody(length, length);
+  }
+
+  private byte[] postWithBody(long contentLength, int bodyLength) {
     String request = """
         POST / HTTP/1.1\r
         Host: cyberdyne-systems.com\r
         Content-Type: text/plain\r
         Content-Length: {length}\r
         \r
-        """.replace("{length}", length + "");
-    return (request + "X".repeat(length)).getBytes(StandardCharsets.UTF_8);
+        """.replace("{length}", contentLength + "");
+    return (request + "X".repeat(bodyLength)).getBytes(StandardCharsets.UTF_8);
   }
 
   private byte[] postWithCompressedBody(int length) throws Exception {
@@ -335,8 +440,8 @@ public class HTTPInputStreamTest extends BaseTest {
     return new HTTPInputStream(configuration, request, pushback, -1);
   }
 
-  private void assertReadWithPushback(byte[] bytes, String content, int contentLength, byte[] pushedBackBytes, HTTPRequest request)
-      throws Exception {
+  private void assertReadStopsAtNextRequest(byte[] bytes, String content, int contentLength, byte[] nextRequestBytes,
+                                            int expectedPushedBackLength, HTTPRequest request) throws Exception {
     int bytesAvailable = bytes.length;
     HTTPServerConfiguration configuration = new HTTPServerConfiguration().withRequestBufferSize(bytesAvailable + 100);
 
@@ -353,17 +458,18 @@ public class HTTPInputStreamTest extends BaseTest {
     assertEquals(read, contentLength);
     assertEquals(new String(buffer, 0, read), content);
 
-    // We should be at the end of the request, so expect -1 even though we have extra bytes in the PushbackInputStream
+    // We should be at the end of the request, so expect -1 even though the next request follows on the connection
     int secondRead = httpInputStream.read(buffer);
     assertEquals(secondRead, -1);
 
-    // Expect that we have the number of bytes left over we expect
-    assertEquals(pushbackInputStream.getAvailableBufferedBytesRemaining(), pushedBackBytes.length);
+    // Chunked framing reads past the end of the body and pushes the extra bytes back. Fixed length framing never reads
+    // past the end of the body, so it pushes nothing back.
+    assertEquals(pushbackInputStream.getAvailableBufferedBytesRemaining(), expectedPushedBackLength);
 
     // Next read should start at the next request
     byte[] leftOverBuffer = new byte[100];
     int leftOverRead = pushbackInputStream.read(leftOverBuffer);
-    assertEquals(leftOverRead, pushedBackBytes.length);
-    assertEquals(new String(leftOverBuffer, 0, leftOverRead), new String(pushedBackBytes));
+    assertEquals(leftOverRead, nextRequestBytes.length);
+    assertEquals(new String(leftOverBuffer, 0, leftOverRead), new String(nextRequestBytes));
   }
 }
