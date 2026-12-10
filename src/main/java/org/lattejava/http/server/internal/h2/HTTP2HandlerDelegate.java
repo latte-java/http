@@ -29,6 +29,9 @@ public class HTTP2HandlerDelegate implements Runnable {
 
   private final HTTP2Settings peerSettings;
 
+  // Set when the request headers couldn't be decoded. The handler is skipped and this is answered as a response.
+  private final HTTPProcessingException rejection;
+
   private final HTTPRequest request;
 
   private final HTTPResponse response;
@@ -39,12 +42,14 @@ public class HTTP2HandlerDelegate implements Runnable {
 
   public HTTP2HandlerDelegate(HTTPServerConfiguration configuration, HTTP2Window connectionSendWindow,
                               HPACKEncoder encoder, Set<Thread> handlerThreads, HTTP2Settings peerSettings,
-                              HTTPRequest request, HTTPResponse response, HTTP2Stream stream, HTTP2WriterThread writer) {
+                              HTTPProcessingException rejection, HTTPRequest request, HTTPResponse response,
+                              HTTP2Stream stream, HTTP2WriterThread writer) {
     this.configuration = configuration;
     this.connectionSendWindow = connectionSendWindow;
     this.encoder = encoder;
     this.handlerThreads = handlerThreads;
     this.peerSettings = peerSettings;
+    this.rejection = rejection;
     this.request = request;
     this.response = response;
     this.stream = stream;
@@ -68,6 +73,10 @@ public class HTTP2HandlerDelegate implements Runnable {
       // them and the stream ends with an empty DATA frame.
       outputStream.setSuppressBody(suppressBody);
       response.setOutputStream(outputStream);
+
+      if (rejection != null) {
+        throw rejection;
+      }
 
       configuration.getHandler().handle(request, response);
 
@@ -113,8 +122,21 @@ public class HTTP2HandlerDelegate implements Runnable {
       if (stream.state() != HTTP2Stream.State.CLOSED) {
         writer.enqueueOrCloseWriter(new HTTP2Frame.RSTStreamFrame(stream.streamId(), HTTP2ErrorCode.NO_ERROR.value));
       }
-      stream.deregister();
+      stream.deregisterReset();
     } catch (Exception e) {
+      if (stream.sendWindow().isClosed()) {
+        // The stream was reset by either side, and RFC 9113 §5.4.2 forbids answering a reset with another RST_STREAM.
+        // A failed read or write is what a reset causes, so it isn't a server error. Anything else is the handler's
+        // own failure and is logged as one, so that a reset doesn't hide it.
+        if (e instanceof IOException || e instanceof UncheckedIOException) {
+          logger.log(Level.DEBUG, "h2 handler on reset stream [{0}] ended with [{1}]", stream.streamId(), e.toString());
+        } else {
+          logger.log(Level.ERROR, MessageFormat.format("h2 handler exception on reset stream [{0}]", stream.streamId()), e);
+        }
+        stream.deregister();
+        return;
+      }
+
       logger.log(Level.ERROR, MessageFormat.format("h2 handler exception on stream [{0}]", stream.streamId()), e);
       // offer with short timeout — the writer may already be dead and the queue full during connection teardown.
       // We don't want this cleanup path to block, but a silently dropped RST_STREAM is worth a debug log so that
@@ -127,8 +149,10 @@ public class HTTP2HandlerDelegate implements Runnable {
       } catch (InterruptedException ie) {
         Thread.currentThread().interrupt();
       }
-      stream.deregister();
+      stream.deregisterReset();
     } finally {
+      // Clean up temporary files if instructed to do so, using the request-scoped configuration as HTTP/1.1 does.
+      request.getMultiPartStreamProcessor().deleteTemporaryFiles();
       handlerThreads.remove(self);
     }
   }

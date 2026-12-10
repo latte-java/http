@@ -26,9 +26,32 @@ import module org.lattejava.http;
  * @author Daniel DeGroff
  */
 public class MultipartStreamProcessor {
+  private static final System.Logger logger = System.getLogger(MultipartStreamProcessor.class.getName());
+
   private MultipartConfiguration multipartConfiguration;
 
   private MultipartFileManager multipartFileManager;
+
+  /**
+   * Deletes the temporary files this processor created, when the multipart configuration has
+   * {@link MultipartConfiguration#isDeleteTemporaryFiles()} enabled. The server calls this after the request handler
+   * returns, using the request-scoped configuration, so a handler may disable deletion for its own request. Failures are
+   * logged and do not stop the remaining deletions.
+   */
+  public void deleteTemporaryFiles() {
+    if (multipartFileManager == null || !getMultiPartConfiguration().isDeleteTemporaryFiles()) {
+      return;
+    }
+
+    for (var file : multipartFileManager.getTemporaryFiles()) {
+      try {
+        logger.log(System.Logger.Level.DEBUG, "Delete temporary file [{0}]", file);
+        Files.deleteIfExists(file);
+      } catch (Exception e) {
+        logger.log(System.Logger.Level.ERROR, "Unable to delete temporary file. [" + file + "]", e);
+      }
+    }
+  }
 
   /**
    * @return the multipart configuration that will be used for this processor.
@@ -50,8 +73,26 @@ public class MultipartStreamProcessor {
     return multipartFileManager;
   }
 
+  /**
+   * Processes a multipart body.
+   *
+   * @param inputStream The body.
+   * @param parameters  The map to add form parameters to.
+   * @param files       The list to add uploaded files to.
+   * @param boundary    The boundary from the request's {@code Content-Type}.
+   * @throws IOException         If the body can't be read.
+   * @throws BadRequestException If the boundary is too long for the configured multipart buffer, which must hold at
+   *                             least two boundaries.
+   */
   public void process(InputStream inputStream, Map<String, List<String>> parameters, List<FileInfo> files, byte[] boundary)
       throws IOException {
+    // The boundary comes from the client, so a boundary MultipartStream can't buffer is a bad request, not a server
+    // error. RFC 2046 §5.1.1 caps boundaries at 70 characters, far below the default buffer's limit.
+    int bufferSize = getMultiPartConfiguration().getMultipartBufferSize();
+    if (boundary.length * 2 > bufferSize) {
+      throw new BadRequestException("The multipart boundary length [" + boundary.length + "] exceeds the maximum of [" + (bufferSize / 2) + "] for the configured multipart buffer size.");
+    }
+
     // Lazily construct the file manager based upon the configuration;
     new MultipartStream(inputStream, boundary, getMultipartFileManager(), getMultiPartConfiguration()).process(parameters, files);
   }

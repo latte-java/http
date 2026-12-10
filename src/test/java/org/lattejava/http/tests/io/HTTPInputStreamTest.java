@@ -44,6 +44,56 @@ public class HTTPInputStreamTest extends BaseTest {
   }
 
   @Test
+  public void drain_chunked_marksBodyFinished() throws Exception {
+    // Use case: Draining a chunked body the handler never read reaches the end of the body, so the stream reports
+    // finished.
+    //
+    // Why: See drain_marksBodyFinished. The drain reads the framed body directly for chunked bodies as well.
+    HTTPRequest request = new HTTPRequest();
+    request.setHeader(HTTPValues.Headers.TransferEncoding, HTTPValues.TransferEncodings.Chunked);
+    byte[] body = "5\r\nHello\r\n0\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+    var pushback = new PushbackInputStream(new ByteArrayInputStream(body), null);
+    var stream = new HTTPInputStream(new HTTPServerConfiguration(), request, pushback, -1);
+
+    assertFalse(stream.isFinished());
+    stream.drain();
+    assertTrue(stream.isFinished());
+    assertFalse(stream.isTruncated());
+  }
+
+  @Test
+  public void drain_marksBodyFinished() throws Exception {
+    // Use case: Draining a body the handler never read reaches the end of the body, so the stream reports finished.
+    //
+    // Why: The drain reads the framed body directly and does not go through read(), which is where this state is
+    // otherwise recorded. It can't go through read(), because read() enforces the maximum request size and an ignored
+    // body over that size must still be drained. See drain_socket_overMaximumRequestSize. Without this, a body the
+    // handler never read is never reported finished.
+    var stream = unreadBody(1024, 1024);
+    assertFalse(stream.isFinished());
+    stream.drain();
+    assertTrue(stream.isFinished());
+    assertFalse(stream.isTruncated());
+  }
+
+  @Test
+  public void drain_marksTruncatedBody() throws Exception {
+    // Use case: Draining an unread fixed length body that ends early fails with an EOFException and the stream reports
+    // truncated, not finished.
+    //
+    // Why: See drain_marksBodyFinished for why the drain records this itself. The connection uses isTruncated() to tell
+    // a client that stopped sending its body from a server error. See drain_socket_truncatedByClient_closesWithoutResponse.
+    HTTPRequest request = new HTTPRequest();
+    request.setHeader(HTTPValues.Headers.ContentLength, "100");
+    var pushback = new PushbackInputStream(new ByteArrayInputStream(new byte[50]), null);
+    var stream = new HTTPInputStream(new HTTPServerConfiguration(), request, pushback, -1);
+
+    expectThrows(EOFException.class, stream::drain);
+    assertTrue(stream.isTruncated());
+    assertFalse(stream.isFinished());
+  }
+
+  @Test
   public void drain_overMaximum() throws Exception {
     // Use case: An unread body one byte over the drain limit stops the drain with a too many bytes to drain error.
     var stream = unreadBody(1025, 1024);
@@ -212,6 +262,30 @@ public class HTTPInputStreamTest extends BaseTest {
   }
 
   @Test
+  public void drain_socket_truncatedByClient_closesWithoutResponse() throws Exception {
+    // Use case: When a handler closes the request body without reading it and the client stopped sending the body part
+    // way through, the server closes the connection without writing a response.
+    //
+    // Why: Closing the body drains it, and the drain fails because the body ended early. The connection only treats
+    // that failure as a client disconnect when the stream reports truncated. If the drain stops recording it, this
+    // becomes a 500. This is the drain counterpart of read_fixedLength_truncatedByClient_closesWithoutResponse.
+    HTTPHandler handler = (req, res) -> {
+      req.getInputStream().close();
+      res.setStatus(200);
+    };
+
+    try (var server = makeServer("http", handler).start(); var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      // Send half of the declared body, then close the write side.
+      socket.setSoTimeout(5_000);
+      socket.getOutputStream().write(("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n" + "x".repeat(50)).getBytes(StandardCharsets.US_ASCII));
+      socket.getOutputStream().flush();
+      socket.shutdownOutput();
+
+      assertEquals(socket.getInputStream().readAllBytes().length, 0);
+    }
+  }
+
+  @Test
   public void read_socket_fixedLength_withOffset() throws Exception {
     // Use case: When a handler reads a fixed length body into a non-zero offset and the next request arrived with it,
     // the handler sees only the body and the keep-alive connection serves the next request.
@@ -353,6 +427,231 @@ public class HTTPInputStreamTest extends BaseTest {
     byte[] leftOver = new byte[100];
     int leftOverRead = pushbackInputStream.read(leftOver);
     assertEquals(new String(leftOver, 0, leftOverRead, StandardCharsets.UTF_8), nextRequest);
+  }
+
+  @Test
+  public void isFinished_tracksEndOfBody() throws Exception {
+    // Use case: The stream reports finished only after a read reaches the end of the body, and a truncated body never
+    // reports finished. The request body throughput check in #53 reads this from the connection reaper thread.
+    var complete = unreadBody(1024, 1024);
+    assertFalse(complete.isFinished());
+    assertEquals(complete.readAllBytes().length, 1024);
+    assertTrue(complete.isFinished());
+
+    // A body that ends early fails the read and is truncated, not finished.
+    HTTPRequest request = new HTTPRequest();
+    request.setHeader(HTTPValues.Headers.ContentLength, "100");
+    var pushback = new PushbackInputStream(new ByteArrayInputStream(new byte[50]), null);
+    var truncated = new HTTPInputStream(new HTTPServerConfiguration(), request, pushback, -1);
+    expectThrows(EOFException.class, truncated::readAllBytes);
+    assertFalse(truncated.isFinished());
+    assertTrue(truncated.isTruncated());
+  }
+
+  @Test
+  public void read_fixedLength_truncated() throws Exception {
+    // Use case: A fixed length body that ends before Content-Length bytes arrive is reported as an EOFException, not
+    // as a complete shorter body.
+    HTTPRequest request = new HTTPRequest();
+    request.setHeader(HTTPValues.Headers.ContentLength, "100");
+    PushbackInputStream pushbackInputStream = new PushbackInputStream(new ByteArrayInputStream(new byte[50]), null);
+    HTTPInputStream httpInputStream = new HTTPInputStream(new HTTPServerConfiguration(), request, pushbackInputStream, -1);
+
+    var e = expectThrows(EOFException.class, httpInputStream::readAllBytes);
+    assertEquals(e.getMessage(), "Unexpected end of stream with [50] bytes of the fixed length body remaining.");
+  }
+
+  @Test
+  public void read_fixedLength_truncatedByClient() throws Exception {
+    // Use case: A client that closes its side of the connection partway through a fixed length body causes the
+    // handler's read to fail with an EOFException.
+    // Spec: RFC 9112 §8.
+    var observed = new CompletableFuture<Object>();
+    HTTPHandler handler = (req, res) -> {
+      try {
+        observed.complete(req.getInputStream().readAllBytes().length);
+      } catch (IOException e) {
+        observed.complete(e);
+      }
+      res.setStatus(200);
+    };
+
+    try (var server = makeServer("http", handler).start(); var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      // Send half of the declared body, then close the write side.
+      socket.getOutputStream().write(("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n" + "x".repeat(50)).getBytes(StandardCharsets.US_ASCII));
+      socket.getOutputStream().flush();
+      socket.shutdownOutput();
+
+      assertTrue(observed.get(5, TimeUnit.SECONDS) instanceof EOFException, "Handler observed [" + observed.getNow(null) + "]");
+    }
+  }
+
+  @Test
+  public void read_fixedLength_truncatedByClient_closesWithoutResponse() throws Exception {
+    // Use case: When the handler lets the failure from a truncated fixed length body propagate, the server closes the
+    // connection without writing a response.
+    // Spec: RFC 9112 §8.
+    HTTPHandler handler = (req, res) -> {
+      req.getInputStream().readAllBytes();
+      res.setStatus(200);
+    };
+
+    try (var server = makeServer("http", handler).start(); var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      // Send half of the declared body, then close the write side.
+      socket.setSoTimeout(5_000);
+      socket.getOutputStream().write(("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n" + "x".repeat(50)).getBytes(StandardCharsets.US_ASCII));
+      socket.getOutputStream().flush();
+      socket.shutdownOutput();
+
+      assertEquals(socket.getInputStream().readAllBytes().length, 0);
+    }
+  }
+
+  @Test
+  public void read_fixedLength_compressed_truncatedByClient_closesWithoutResponse() throws Exception {
+    // Use case: A compressed fixed length body the client stops sending part way through fails the read with an
+    // EOFException, not a decoding error, and the server closes the connection without writing a response.
+    var thrown = new AtomicReference<Throwable>();
+    var done = new CountDownLatch(1);
+    HTTPHandler handler = (req, res) -> {
+      try {
+        req.getInputStream().readAllBytes();
+      } catch (Throwable t) {
+        thrown.set(t);
+        throw t;
+      } finally {
+        done.countDown();
+      }
+      res.setStatus(200);
+    };
+
+    byte[] body = "This body is compressed and only half of it is sent. ".repeat(100).getBytes(StandardCharsets.UTF_8);
+    byte[] compressed = gzip(body);
+    String preamble = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: gzip\r\nContent-Length: "
+        + compressed.length + "\r\n\r\n";
+
+    try (var server = makeServer("http", handler).start(); var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      // Send half of the declared body, then close the write side.
+      socket.setSoTimeout(5_000);
+      var out = socket.getOutputStream();
+      out.write(preamble.getBytes(StandardCharsets.US_ASCII));
+      out.write(compressed, 0, compressed.length / 2);
+      out.flush();
+      socket.shutdownOutput();
+
+      assertEquals(socket.getInputStream().readAllBytes().length, 0);
+      assertTrue(done.await(5, TimeUnit.SECONDS));
+      assertTrue(thrown.get() instanceof EOFException, String.valueOf(thrown.get()));
+    }
+  }
+
+  @DataProvider
+  public Object[][] truncatedBodyReaders() {
+    HTTPHandler bodyBytes = (req, _) -> req.getBodyBytes();
+    HTTPHandler formData = (req, _) -> req.getFormData();
+    return new Object[][]{
+        // Content-Type, the part of the body that is sent, the handler that reads the body
+        {"application/octet-stream", "x".repeat(50), bodyBytes},
+        {"application/x-www-form-urlencoded", "foo=bar&baz=", formData},
+        {"multipart/form-data; boundary=----boundary", """
+            ------boundary\r
+            Content-Disposition: form-data; name="foo"\r
+            \r
+            bar""", formData}
+    };
+  }
+
+  @Test(dataProvider = "truncatedBodyReaders")
+  public void read_fixedLength_truncatedByClient_wrappedFailure_closesWithoutResponse(String contentType, String sent,
+                                                                                      HTTPHandler reader)
+      throws Exception {
+    // Use case: When the request methods that read the whole body fail on a truncated fixed length body, the failure
+    // they wrap is still treated as a client disconnect: the server closes the connection without writing a response
+    // and doesn't report an unexpected exception.
+    // Spec: RFC 9112 §8.
+    var thrown = new AtomicReference<Throwable>();
+    HTTPHandler handler = (req, res) -> {
+      try {
+        reader.handle(req, res);
+      } catch (Throwable t) {
+        thrown.set(t);
+        throw t;
+      }
+      res.setStatus(200);
+    };
+
+    var unexpected = new AtomicReference<Throwable>();
+    try (var server = makeServer("http", handler)
+        .withUnexpectedExceptionHandler(context -> unexpected.set(context.getThrowable()))
+        .start(); var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      // Send part of the declared body, then close the write side.
+      socket.setSoTimeout(5_000);
+      String preamble = """
+          POST / HTTP/1.1\r
+          Host: localhost\r
+          Content-Type: {contentType}\r
+          Content-Length: {length}\r
+          \r
+          """.replace("{contentType}", contentType).replace("{length}", (sent.length() + 50) + "");
+      socket.getOutputStream().write((preamble + sent).getBytes(StandardCharsets.US_ASCII));
+      socket.getOutputStream().flush();
+      socket.shutdownOutput();
+
+      // The connection is closed with nothing written, after the handler failed on the wrapped read.
+      assertEquals(socket.getInputStream().readAllBytes().length, 0);
+      assertTrue(thrown.get() instanceof BodyException, String.valueOf(thrown.get()));
+      assertTrue(thrown.get().getCause() instanceof EOFException, String.valueOf(thrown.get().getCause()));
+      assertNull(unexpected.get());
+    }
+  }
+
+  @Test
+  public void handlerFailure_afterTruncatedBody_returns500() throws Exception {
+    // Use case: A handler that fails for its own reasons after it saw the truncated body is still a server error. The
+    // unexpected exception handler receives the failure and a 500 is written.
+    var failure = new IllegalStateException("The handler's own failure.");
+    HTTPHandler handler = (req, _) -> {
+      try {
+        req.getBodyBytes();
+      } catch (BodyException ignore) {
+      }
+
+      throw failure;
+    };
+
+    var unexpected = new AtomicReference<Throwable>();
+    try (var server = makeServer("http", handler)
+        .withUnexpectedExceptionHandler(context -> unexpected.set(context.getThrowable()))
+        .start(); var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      // Send half of the declared body, then close the write side.
+      socket.setSoTimeout(5_000);
+      socket.getOutputStream().write(("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n" + "x".repeat(50)).getBytes(StandardCharsets.US_ASCII));
+      socket.getOutputStream().flush();
+      socket.shutdownOutput();
+
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+      assertTrue(response.startsWith("HTTP/1.1 500 "), response);
+      assertSame(unexpected.get(), failure);
+    }
+  }
+
+  @Test
+  public void handlerEOFException_withUnreadBody_returns500() throws Exception {
+    // Use case: An EOFException from the handler's own I/O, thrown while the request body is still unread, is a server
+    // error answered with a 500. It is not mistaken for a client that stopped sending its body.
+    HTTPHandler handler = (req, res) -> {
+      throw new EOFException("The handler's own stream ended early.");
+    };
+
+    try (var server = makeServer("http", handler).start(); var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      // Send a complete request with a body the handler never reads.
+      socket.setSoTimeout(5_000);
+      socket.getOutputStream().write(postWithBody(100));
+      socket.getOutputStream().flush();
+
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+      assertTrue(response.startsWith("HTTP/1.1 500 "), response);
+    }
   }
 
   private byte[] chunkedPostWithLargeNextRequest() {

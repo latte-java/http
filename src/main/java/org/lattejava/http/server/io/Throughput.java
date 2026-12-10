@@ -81,19 +81,13 @@ public class Throughput {
       return Long.MAX_VALUE;
     }
 
-    // No bytes have been written
-    if (numberOfBytesWritten == 0) {
-      long millis = now - firstReadInstant;
-      // We are within the read delay and do not yet have enough data to make a meaningful calculation for actual throughput.
-      if (millis < readThroughputDelay) {
-        return Long.MAX_VALUE;
-      }
-
-      // Always zero
-      return numberOfBytesWritten;
+    // We are within the read delay and do not yet have enough data to make a meaningful calculation for actual throughput.
+    if (now - firstReadInstant < readThroughputDelay) {
+      return Long.MAX_VALUE;
     }
 
-    // The number of bytes read in seconds
+    // The number of bytes read in seconds. Only read data counts: whether anything has been written has no bearing on
+    // how fast the client is sending.
     double result = ((double) numberOfBytesRead / (double) (lastReadInstant - firstReadInstant)) * 1_000;
     return Math.round(result);
   }

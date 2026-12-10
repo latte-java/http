@@ -24,6 +24,9 @@ import static org.testng.Assert.*;
  * @author Daniel DeGroff
  */
 public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
+  /** HPACK block of one trailer field: a literal without indexing and with a new name. */
+  private static final byte[] LITERAL_TRAILER = {0x00, 0x09, 'x', '-', 't', 'r', 'a', 'i', 'l', 'e', 'r', 0x01, 'v'};
+
   /**
    * Design §2.2 — the default 1 MB connection window is advertised in the server's FIRST flight, coalesced with the
    * server preface SETTINGS and ahead of the SETTINGS ACK (RFC 9113 §6.9.2: a stream-0 WINDOW_UPDATE is the only
@@ -324,6 +327,388 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     }
   }
 
+  @Test
+  public void data_after_server_reset_is_ignored_once_handler_completes() throws Exception {
+    // Use case: DATA the client already had in flight when the server reset the stream is ignored even after the
+    // stream's handler has completed. The connection stays open and serves the next request.
+    // Spec: RFC 9113 §5.1.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var handlerThread = new AtomicReference<Thread>();
+    var started = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    HTTPHandler handler = (req, res) -> {
+      if (req.getMethod().is(HTTPMethod.POST)) {
+        handlerThread.set(Thread.currentThread());
+        started.countDown();
+        release.await();
+      }
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Open a stream with a declared content-length and wait for its handler.
+      byte[] post = postWithContentLength("5");
+      writeFrameHeader(out, post.length, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1);
+      out.write(post);
+      out.flush();
+      assertTrue(started.await(30, TimeUnit.SECONDS));
+
+      // DATA past the declared content-length makes the server reset the stream.
+      writeFrameHeader(out, 10, 0x0 /* DATA */, 0, 1);
+      out.write(new byte[10]);
+      out.flush();
+      assertEquals(readUntilRstStream(in), 0x1 /* PROTOCOL_ERROR */);
+
+      // Let the handler return normally and wait for the server to finish cleaning up after it.
+      release.countDown();
+      assertTrue(handlerThread.get().join(Duration.ofSeconds(30)), "The handler never completed");
+
+      // More DATA on the reset stream is ignored: the PING is answered with no GOAWAY before it.
+      writeFrameHeader(out, 10, 0x0 /* DATA */, 0x1 /* END_STREAM */, 1);
+      out.write(new byte[10]);
+      out.flush();
+      assertPingAcked(sock);
+
+      // The connection still serves a new request.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 3);
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test
+  public void trailers_after_server_reset_are_decoded_and_ignored() throws Exception {
+    // Use case: Trailers the client already had in flight when the server reset the stream are ignored but still HPACK
+    // decoded. The connection stays open, a stream in flight completes, and a new stream can use the table entry.
+    // Spec: RFC 9113 §5.1 and §4.3.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var started = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var probeHeader = new CompletableFuture<String>();
+    HTTPHandler handler = (req, res) -> {
+      if (req.getHeader("x-probe") != null) {
+        probeHeader.complete(req.getHeader("x-probe"));
+      } else if (req.getMethod().is(HTTPMethod.POST)) {
+        readBodyUntilReset(req);
+      } else {
+        started.countDown();
+        release.await();
+      }
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Put one stream in flight with its handler blocked.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, MINIMAL_HPACK_GET);
+      out.flush();
+      assertTrue(started.await(30, TimeUnit.SECONDS));
+
+      // Have the server reset a second stream.
+      provokeServerReset(out, in, 3);
+
+      // Trailers the client sent before it saw the reset, which add an entry to the HPACK dynamic table.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3,
+          new byte[]{0x40, 0x07, 'x', '-', 'p', 'r', 'o', 'b', 'e', 0x01, 'v'});
+      out.flush();
+
+      // The connection is still served: the PING is answered with no GOAWAY before it.
+      assertPingAcked(sock);
+
+      // The stream in flight completes.
+      release.countDown();
+      assertEquals(readUntilResponseHeaders(in), 1);
+
+      // A new stream refers to the entry the trailers added, which is second in the table once this block has added
+      // its own entry.
+      var block = new ByteArrayOutputStream();
+      block.writeBytes(MINIMAL_HPACK_GET);
+      block.write(0xBF);
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 5, block.toByteArray());
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 5);
+      assertEquals(probeHeader.get(30, TimeUnit.SECONDS), "v");
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test(dataProvider = "trailersOrNot")
+  public void response_end_not_sent_after_client_reset(boolean trailers) throws Exception {
+    // Use case: A response whose stream the client reset after the body started sends nothing more on that stream when
+    // the handler finishes, neither trailers nor an empty final DATA frame, and the connection keeps serving other
+    // streams.
+    // Spec: RFC 9113 §6.4.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var resetSeen = new CountDownLatch(1);
+    var firstClosed = new CountDownLatch(1);
+    var requests = new AtomicInteger();
+    HTTPHandler handler = (req, res) -> {
+      res.setStatus(200);
+      if (requests.incrementAndGet() == 1) {
+        if (trailers) {
+          res.setTrailer("x-checksum", "abc");
+        }
+        var os = res.getOutputStream();
+        os.write('a');
+        os.flush();
+        resetSeen.await();
+        try {
+          os.close();
+        } finally {
+          firstClosed.countDown();
+        }
+      } else {
+        // Respond only after the reset stream's response is closed, so any trailers it sent come first.
+        assertTrue(firstClosed.await(5, TimeUnit.SECONDS));
+      }
+    };
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // The response starts, then the client resets the stream. The PING ACK proves the server read the reset.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, MINIMAL_HPACK_GET);
+      out.flush();
+      awaitFrame(in, 0x0 /* DATA */, 0);
+      writeFrame(out, 0x3 /* RST_STREAM */, 0, 1, new byte[]{0, 0, 0, 0x8 /* CANCEL */});
+      out.flush();
+      assertPingAcked(sock);
+      resetSeen.countDown();
+
+      // Another stream is served, and nothing arrives on the reset stream before that stream's response.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3, MINIMAL_HPACK_GET);
+      out.flush();
+      while (true) {
+        int[] header = readFrameHeader(in);
+        byte[] payload = in.readNBytes(header[3]);
+        assertEquals(payload.length, header[3], "EOF while reading a frame payload");
+        assertNotEquals(header[2], 1, "Frame type [" + header[0] + "] sent on the stream the client reset");
+        if (header[0] == 0x1 && header[2] == 3) {
+          break;
+        }
+      }
+    }
+  }
+
+  @Test
+  public void second_header_block_after_server_reset_triggers_protocol_error() throws Exception {
+    // Use case: Only one late header block is ignored on a stream the server reset. Another HEADERS frame on the same
+    // stream is a reused stream ID and fails the connection with GOAWAY(PROTOCOL_ERROR).
+    // Spec: RFC 9113 §5.1 and §5.1.1.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    HTTPHandler handler = (req, res) -> {
+      readBodyUntilReset(req);
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Have the server reset a stream, then send the trailers that were in flight.
+      provokeServerReset(out, in, 1);
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, LITERAL_TRAILER);
+      out.flush();
+      assertPingAcked(sock);
+
+      // A second header block on the same stream is not ignored.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, LITERAL_TRAILER);
+      out.flush();
+      assertEquals(readGoaway(in)[1], 0x1 /* PROTOCOL_ERROR */);
+    }
+  }
+
+  @Test
+  public void trailers_after_server_reset_are_ignored_only_for_recent_resets() throws Exception {
+    // Use case: The server remembers a bounded number of the streams it reset. Late trailers on the oldest one it still
+    // remembers are ignored, and a HEADERS frame on one it has forgotten fails the connection with
+    // GOAWAY(PROTOCOL_ERROR).
+    // Spec: RFC 9113 §5.1.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    HTTPHandler handler = (req, res) -> {
+      readBodyUntilReset(req);
+      res.setStatus(200);
+    };
+    // The resets this test provokes are more than the default reset limit allows, so raise it out of the way.
+    try (var server = makeServer("http", handler, listener).withHTTP2(h2 -> h2.withRateLimits(rl -> rl.withRstStreamMax(1_000))).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Have the server reset one more stream than it remembers, so the first falls out of its memory.
+      for (int id = 1; id <= 201; id += 2) {
+        provokeServerReset(out, in, id);
+      }
+
+      // Trailers on the oldest remembered stream are ignored.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3, LITERAL_TRAILER);
+      out.flush();
+      assertPingAcked(sock);
+
+      // A header block on the forgotten stream is a reused stream ID.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, LITERAL_TRAILER);
+      out.flush();
+      assertEquals(readGoaway(in)[1], 0x1 /* PROTOCOL_ERROR */);
+    }
+  }
+
+  @DataProvider
+  public Object[][] trailersOrNot() {
+    return new Object[][]{
+        {true},
+        {false}
+    };
+  }
+
+  @DataProvider
+  public Object[][] invalidTrailersAfterServerReset() {
+    return new Object[][]{
+        // Literal with an indexed name and no value string.
+        {new byte[]{(byte) 0x41}, 0x9 /* COMPRESSION_ERROR */},
+        // A block that decodes to a header list over the limit.
+        {headerListBomb(), 0xb /* ENHANCE_YOUR_CALM */}
+    };
+  }
+
+  @Test(dataProvider = "invalidTrailersAfterServerReset")
+  public void invalid_trailers_after_server_reset_fail_connection(byte[] trailers, int expectedCode) throws Exception {
+    // Use case: Late trailers on a stream the server reset are still decoded and held to the header list limit, so a
+    // block that is malformed or decodes past the limit fails the connection with the matching GOAWAY.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    HTTPHandler handler = (req, res) -> {
+      readBodyUntilReset(req);
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).withMaxRequestHeaderSize(16 * 1024).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Have the server reset a stream, then send the invalid trailers on it.
+      provokeServerReset(out, in, 1);
+      assertTrue(trailers.length < 16 * 1024);
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, trailers);
+      out.flush();
+      assertEquals(readGoaway(in)[1], expectedCode);
+    }
+  }
+
+  @DataProvider
+  public Object[][] malformedRequestHeaders() {
+    // A field name that is not lowercase.
+    var invalidName = new ByteArrayOutputStream();
+    invalidName.writeBytes(postWithContentLength(null));
+    invalidName.writeBytes(new byte[]{0x00, 0x01, 'X', 0x01, 'v'});
+
+    // A priority block that makes the stream depend on itself.
+    var selfDependency = new ByteArrayOutputStream();
+    selfDependency.writeBytes(new byte[]{0, 0, 0, 1, 16});
+    selfDependency.writeBytes(postWithContentLength(null));
+
+    return new Object[][]{
+        {"content-length", 0x4 /* END_HEADERS */, postWithContentLength("x")},
+        {"field name", 0x4 /* END_HEADERS */, invalidName.toByteArray()},
+        {"self dependency", 0x4 | 0x20 /* END_HEADERS | PRIORITY */, selfDependency.toByteArray()}
+    };
+  }
+
+  @Test(dataProvider = "malformedRequestHeaders")
+  public void trailers_after_malformed_request_headers_are_ignored(String malformed, int flags, byte[] payload)
+      throws Exception {
+    // Use case: A request reset for its malformed headers may already have its trailers in flight. They are ignored,
+    // and the connection stays open and serves the next request.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    try (var server = makeServer("http", (_, res) -> res.setStatus(200), listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Open a stream with malformed headers and a body still to come.
+      writeFrame(out, 0x1 /* HEADERS */, flags, 1, payload);
+      out.flush();
+      assertEquals(readUntilRstStream(in), 0x1 /* PROTOCOL_ERROR */);
+
+      // Trailers the client sent before it saw the reset.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, LITERAL_TRAILER);
+      out.flush();
+      assertPingAcked(sock);
+
+      // The connection still serves a new request.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3, MINIMAL_HPACK_GET);
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 3);
+    }
+  }
+
+  @DataProvider
+  public Object[][] handlerResets() {
+    // Whether the handler fails on its own, and the RST_STREAM code the server sends.
+    return new Object[][]{
+        {false, 0x0 /* NO_ERROR */},
+        {true, 0x2 /* INTERNAL_ERROR */}
+    };
+  }
+
+  @Test(dataProvider = "handlerResets")
+  public void trailers_after_handler_reset_are_ignored(boolean handlerFails, int expectedCode) throws Exception {
+    // Use case: A stream reset after its handler ended early, on a body over the size limit or on the handler's own
+    // failure, may still have trailers in flight. They are ignored and the connection serves the next request.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var handlerThread = new AtomicReference<Thread>();
+    HTTPHandler handler = (req, res) -> {
+      if (req.getMethod().is(HTTPMethod.POST)) {
+        handlerThread.set(Thread.currentThread());
+        if (handlerFails) {
+          throw new IllegalStateException("Expected by the test");
+        }
+        req.getInputStream().readAllBytes();
+      }
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).withMaxRequestBodySize(Map.of("*", 10L)).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Send a request whose body is over the size limit and still open.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, postWithContentLength(null));
+      writeFrame(out, 0x0 /* DATA */, 0, 1, new byte[100]);
+      out.flush();
+
+      // The server resets the stream. Wait for it to finish cleaning up after the handler.
+      assertEquals(readUntilRstStream(in), expectedCode);
+      assertTrue(handlerThread.get().join(Duration.ofSeconds(30)), "The handler never completed");
+
+      // Trailers the client sent before it saw the reset.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, LITERAL_TRAILER);
+      out.flush();
+      assertPingAcked(sock);
+
+      // The connection still serves a new request.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3, MINIMAL_HPACK_GET);
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 3);
+    }
+  }
+
   /**
    * RFC 9113 §5.1 — a DATA frame on a recently-closed stream (one the client just RST'd) must produce
    * {@code GOAWAY(STREAM_CLOSED)} (error code {@code 0x5}).
@@ -529,6 +914,332 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
         int errorCode = readUntilGoaway(sock.getInputStream());
         assertEquals(errorCode, 0xb, "Expected GOAWAY(ENHANCE_YOUR_CALM=0xb) for oversized header block; got: " + errorCode);
       }
+    }
+  }
+
+  @Test
+  public void decoded_header_list_exceeding_max_header_list_size_triggers_enhance_your_calm() throws Exception {
+    // Use case: A small header block that expands past the advertised header list limit through repeated dynamic table
+    // references fails the connection with GOAWAY(ENHANCE_YOUR_CALM) and never reaches the handler.
+    // Spec: RFC 9113 §10.5.1.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var handlerCalled = new AtomicBoolean(false);
+    HTTPHandler handler = (req, res) -> {
+      handlerCalled.set(true);
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).withMaxRequestHeaderSize(16 * 1024).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      // Build a block under the limit that decodes to a header list far over it.
+      var block = new ByteArrayOutputStream();
+      block.writeBytes(MINIMAL_HPACK_GET);
+      block.writeBytes(headerListBomb());
+      byte[] payload = block.toByteArray();
+      assertTrue(payload.length < 16 * 1024);
+
+      var out = sock.getOutputStream();
+      writeFrameHeader(out, payload.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
+      out.write(payload);
+      out.flush();
+
+      sock.setSoTimeout(5000);
+      assertEquals(readUntilGoaway(sock.getInputStream()), 0xb /* ENHANCE_YOUR_CALM */);
+      assertFalse(handlerCalled.get());
+    }
+  }
+
+  @Test
+  public void decoded_trailer_list_exceeding_max_header_list_size_triggers_enhance_your_calm() throws Exception {
+    // Use case: Request trailers that expand past the advertised header list limit through repeated dynamic table
+    // references fail the connection with GOAWAY(ENHANCE_YOUR_CALM).
+    // Spec: RFC 9113 §10.5.1.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    HTTPHandler handler = (req, res) -> {
+      req.getInputStream().readAllBytes();
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).withMaxRequestHeaderSize(16 * 1024).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+
+      // Open a stream whose body is still to come.
+      byte[] post = postWithContentLength(null);
+      writeFrameHeader(out, post.length, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1);
+      out.write(post);
+
+      // End it with a trailer block under the limit that decodes to a header list far over it.
+      byte[] trailers = headerListBomb();
+      assertTrue(trailers.length < 16 * 1024);
+      writeFrameHeader(out, trailers.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
+      out.write(trailers);
+      out.flush();
+
+      assertEquals(readGoaway(sock.getInputStream())[1], 0xb /* ENHANCE_YOUR_CALM */);
+    }
+  }
+
+  @DataProvider
+  public Object[][] resetWakesHandler() {
+    // Which side resets the stream, and whether the handler lets the failed write propagate.
+    return new Object[][]{
+        {"client", false},
+        {"client", true},
+        {"server", false},
+        {"server", true}
+    };
+  }
+
+  @Test(dataProvider = "resetWakesHandler")
+  public void reset_wakes_handler_waiting_for_send_window(String resetBy, boolean propagate) throws Exception {
+    // Use case: A handler parked waiting for stream send-window credit has its write fail when the stream is reset by
+    // either side. Whether the handler swallows that failure or lets it propagate, the server sends no RST_STREAM of
+    // its own afterwards.
+    assertResetWakesHandlerWaitingForSendCredit(resetBy, propagate, 1, 1);
+  }
+
+  @Test(dataProvider = "resetWakesHandler")
+  public void reset_wakes_handler_waiting_for_connection_send_window(String resetBy, boolean propagate)
+      throws Exception {
+    // Use case: A handler holding stream credit and parked waiting for connection send-window credit has its write fail
+    // when the stream is reset by either side, and the server sends no RST_STREAM of its own afterwards.
+    assertResetWakesHandlerWaitingForSendCredit(resetBy, propagate, 1_048_576, 65_535);
+  }
+
+  /**
+   * Parks a handler mid-write by letting it exhaust its send credit, resets the stream from the side named by
+   * {@code resetBy}, and asserts that the handler's write fails and that the server sends no further RST_STREAM on the
+   * stream. The stream send window is set to {@code streamWindow}; the handler is parked once the client has received
+   * {@code bytesBeforePark} bytes of the body, which is the smaller of that window and the connection send window.
+   */
+  private void assertResetWakesHandlerWaitingForSendCredit(String resetBy, boolean propagate, int streamWindow,
+                                                           int bytesBeforePark) throws Exception {
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var handlerThread = new AtomicReference<Thread>();
+    var thrown = new AtomicReference<Throwable>();
+    HTTPHandler handler = (req, res) -> {
+      handlerThread.set(Thread.currentThread());
+      try {
+        res.setStatus(200);
+        var os = res.getOutputStream();
+        os.write(new byte[100_000]);
+        os.close();
+      } catch (Throwable t) {
+        thrown.set(t);
+        if (propagate) {
+          throw t;
+        }
+      }
+    };
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Set the stream send window and wait for the ACK so it applies to the next stream.
+      writeFrameHeader(out, 6, 0x4 /* SETTINGS */, 0, 0);
+      out.write(new byte[]{0, 0x4});
+      out.write(ByteBuffer.allocate(4).putInt(streamWindow).array());
+      out.flush();
+      awaitFrame(in, 0x4, 0x1);
+
+      // Open stream 1 as a POST whose body is still open, declaring a short content-length.
+      byte[] post = postWithContentLength("5");
+      writeFrameHeader(out, post.length, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1);
+      out.write(post);
+      out.flush();
+
+      // Read the body until the send credit is used up, then wait for the handler to park on the next acquire.
+      int received = 0;
+      while (received < bytesBeforePark) {
+        int[] header = readFrameHeader(in);
+        in.readNBytes(header[3]);
+        if (header[0] == 0x0) {
+          received += header[3];
+        }
+      }
+      assertEquals(received, bytesBeforePark);
+      awaitParked(handlerThread.get());
+
+      if (resetBy.equals("client")) {
+        writeFrameHeader(out, 4, 0x3 /* RST_STREAM */, 0, 1);
+        out.write(new byte[]{0, 0, 0, 0x8}); // CANCEL
+        out.flush();
+      } else {
+        // DATA past the declared content-length makes the server reset the stream.
+        writeFrameHeader(out, 10, 0x0 /* DATA */, 0, 1);
+        out.write(new byte[10]);
+        out.flush();
+        assertEquals(readUntilRstStream(in), 0x1 /* PROTOCOL_ERROR */);
+      }
+
+      // The handler thread ends, which also means the server has finished cleaning up after it.
+      assertTrue(handlerThread.get().join(Duration.ofSeconds(30)),
+          "The handler is still waiting for send-window credit on a reset stream");
+      assertTrue(thrown.get() instanceof IOException, "Expected the handler's write to fail, got [" + thrown.get() + "]");
+
+      // A PING round trip shows no further RST_STREAM was sent for the reset stream.
+      writeFrameHeader(out, 8, 0x6 /* PING */, 0, 0);
+      out.write(new byte[8]);
+      out.flush();
+      while (true) {
+        int[] header = readFrameHeader(in);
+        in.readNBytes(header[3]);
+        assertNotEquals(header[0], 0x7, "Unexpected GOAWAY after the stream was reset");
+        assertNotEquals(header[0], 0x3, "Unexpected RST_STREAM after the stream was reset");
+        if (header[0] == 0x6 && (header[1] & 0x1) != 0) {
+          break;
+        }
+      }
+    }
+  }
+
+  /**
+   * Opens {@code streamId} as a POST and sends more body than its content-length declares, which makes the server reset
+   * the stream. Returns once the RST_STREAM has arrived.
+   */
+  private void provokeServerReset(OutputStream out, InputStream in, int streamId) throws Exception {
+    writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, streamId, postWithContentLength("5"));
+    writeFrame(out, 0x0 /* DATA */, 0, streamId, new byte[10]);
+    out.flush();
+    assertEquals(readUntilRstStream(in), 0x1 /* PROTOCOL_ERROR */);
+  }
+
+  /** Reads the request body, tolerating the failure that a reset of the stream causes. */
+  private static void readBodyUntilReset(HTTPRequest req) {
+    try {
+      req.getInputStream().readAllBytes();
+    } catch (IOException ignore) {
+      // The stream was reset before the body ended.
+    }
+  }
+
+  /**
+   * Builds the HPACK block of a minimal POST, with a {@code content-length} field when {@code contentLength} is not
+   * null.
+   */
+  private static byte[] postWithContentLength(String contentLength) {
+    var block = new ByteArrayOutputStream();
+    block.write(0x83); // :method POST
+    block.writeBytes(Arrays.copyOfRange(MINIMAL_HPACK_GET, 1, MINIMAL_HPACK_GET.length));
+    if (contentLength != null) {
+      block.write(0x0F); // literal without indexing, name from static index 28 (content-length)
+      block.write(0x0D);
+      block.write(contentLength.length());
+      block.writeBytes(contentLength.getBytes(StandardCharsets.US_ASCII));
+    }
+    return block.toByteArray();
+  }
+
+  @DataProvider
+  public Object[][] streamErrorsOnOpenRequest() throws Exception {
+    // DATA past the declared content-length.
+    var overflow = new ByteArrayOutputStream();
+    writeFrameHeader(overflow, 10, 0x0 /* DATA */, 0, 1);
+    overflow.write(new byte[10]);
+
+    // END_STREAM before the declared content-length arrives.
+    var underflow = new ByteArrayOutputStream();
+    writeFrameHeader(underflow, 2, 0x0 /* DATA */, 0x1 /* END_STREAM */, 1);
+    underflow.write(new byte[2]);
+
+    // DATA past the stream receive window.
+    var windowOverrun = new ByteArrayOutputStream();
+    writeFrameHeader(windowOverrun, 2048, 0x0 /* DATA */, 0, 1);
+    windowOverrun.write(new byte[2048]);
+
+    // WINDOW_UPDATE with a zero increment.
+    var zeroIncrement = new ByteArrayOutputStream();
+    writeFrameHeader(zeroIncrement, 4, 0x8 /* WINDOW_UPDATE */, 0, 1);
+    zeroIncrement.write(new byte[4]);
+
+    return new Object[][]{
+        {"5", overflow.toByteArray(), 0x1 /* PROTOCOL_ERROR */},
+        {"5", underflow.toByteArray(), 0x1 /* PROTOCOL_ERROR */},
+        {"4096", windowOverrun.toByteArray(), 0x3 /* FLOW_CONTROL_ERROR */},
+        {"5", zeroIncrement.toByteArray(), 0x1 /* PROTOCOL_ERROR */},
+    };
+  }
+
+  @Test(dataProvider = "streamErrorsOnOpenRequest")
+  public void stream_error_on_open_request_releases_handler_and_stream(String contentLength, byte[] frames,
+                                                                        int expectedCode) throws Exception {
+    // Use case: A stream reset for a DATA or WINDOW_UPDATE violation unblocks the handler reading its body, sends no
+    // response on the reset stream, and frees its concurrency slot for the next stream.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var released = new CountDownLatch(1);
+    HTTPHandler handler = (req, res) -> {
+      try {
+        req.getInputStream().readAllBytes();
+      } catch (Exception ignore) {
+        // A reset stream may end the body early.
+      } finally {
+        if (req.getMethod().is(HTTPMethod.POST)) {
+          released.countDown();
+        }
+      }
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener)
+        .withHTTP2(h2 -> h2.withInitialWindowSize(1024).withMaxConcurrentStreams(1)).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Open stream 1 as a POST with a declared content-length and a body still to come.
+      var block = new ByteArrayOutputStream();
+      block.write(0x83); // :method POST
+      block.writeBytes(Arrays.copyOfRange(MINIMAL_HPACK_GET, 1, MINIMAL_HPACK_GET.length));
+      block.write(0x0F); // literal without indexing, name from static index 28 (content-length)
+      block.write(0x0D);
+      block.write(contentLength.length());
+      block.writeBytes(contentLength.getBytes(StandardCharsets.US_ASCII));
+      writeFrameHeader(out, block.size(), 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1);
+      out.write(block.toByteArray());
+      out.flush();
+
+      // Send the violating frame and expect the stream to be reset.
+      out.write(frames);
+      out.flush();
+      assertEquals(readUntilRstStream(in), expectedCode);
+      assertTrue(released.await(5, TimeUnit.SECONDS), "The handler is still blocked reading the body of a reset stream");
+
+      // The only concurrency slot is free, and the first response on the connection is for the new stream.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 3);
+    }
+  }
+
+  @DataProvider
+  public Object[][] malformedHPACKBlocks() {
+    return new Object[][]{
+        // Indexed field past the end of an empty dynamic table.
+        {new byte[]{(byte) 0xBE}},
+        // Literal with an indexed name and no value string.
+        {new byte[]{(byte) 0x41}},
+        // Huffman value whose padding is not an EOS prefix.
+        {new byte[]{(byte) 0x01, (byte) 0x81, (byte) 0x00}},
+    };
+  }
+
+  @Test(dataProvider = "malformedHPACKBlocks")
+  public void malformed_hpack_block_triggers_compression_error(byte[] block) throws Exception {
+    // Use case: A HEADERS frame carrying a malformed HPACK block fails the connection with GOAWAY(COMPRESSION_ERROR).
+    // Spec: RFC 9113 §4.3.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    try (var server = makeServer("http", (_, res) -> res.setStatus(200), listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      writeFrameHeader(out, block.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
+      out.write(block);
+      out.flush();
+
+      sock.setSoTimeout(5000);
+      assertEquals(readUntilGoaway(sock.getInputStream()), 0x9 /* COMPRESSION_ERROR */);
     }
   }
 
@@ -941,6 +1652,96 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     }
   }
 
+  @DataProvider
+  public Object[][] rejectedHeaderBlocks() {
+    // The state the stream is in, the flags of the request that opens it, and the RST_STREAM code the server sends for
+    // a second header block.
+    return new Object[][]{
+        {"open", 0x4 /* END_HEADERS */, 0x1 /* PROTOCOL_ERROR */},
+        {"half-closed (remote)", 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 0x5 /* STREAM_CLOSED */}
+    };
+  }
+
+  @Test(dataProvider = "rejectedHeaderBlocks")
+  public void rejected_header_block_still_updates_hpack_state(String state, int requestFlags, int expectedCode)
+      throws Exception {
+    // Use case: A header block that is rejected with a stream error because of the stream's state is still decoded, so
+    // a later request that refers to a dynamic table entry the rejected block added is decoded correctly.
+    // Spec: RFC 9113 §4.3.
+    var release = new CountDownLatch(1);
+    var customHeader = new AtomicReference<String>();
+    HTTPHandler handler = (req, res) -> {
+      String value = req.getHeader("x-a");
+      if (value != null) {
+        customHeader.set(value);
+      } else {
+        release.await(10, TimeUnit.SECONDS); // keeps the first stream in its state until the test is done
+      }
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+      sock.setSoTimeout(5000);
+
+      // The first request puts the stream in the state under test and adds its authority to the dynamic table.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, requestFlags, 1);
+      out.write(MINIMAL_HPACK_GET);
+
+      // A second header block without END_STREAM on the same stream adds one more field to the dynamic table.
+      byte[] rejectedBlock = {(byte) 0x40, 0x03, 'x', '-', 'a', 0x01, '1'};
+      writeFrameHeader(out, rejectedBlock.length, 0x1, 0x4 /* END_HEADERS */, 1);
+      out.write(rejectedBlock);
+      out.flush();
+      assertEquals(readUntilRstStream(in), expectedCode, "Unexpected RST_STREAM code for the [" + state + "] stream");
+
+      // A new request refers to both dynamic table entries by index: the authority, then the newest entry.
+      byte[] indexedBlock = {(byte) 0x82, (byte) 0x84, (byte) 0x86, (byte) 0xBF, (byte) 0xBE};
+      writeFrameHeader(out, indexedBlock.length, 0x1, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3);
+      out.write(indexedBlock);
+      out.flush();
+
+      // The handler saw the field from the rejected block.
+      assertEquals(readUntilResponseHeaders(in), 3, "Expected a response on the new stream");
+      assertEquals(customHeader.get(), "1");
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test(dataProvider = "rejectedHeaderBlocks")
+  public void rejected_header_block_that_fails_to_decode_fails_connection(String state, int requestFlags,
+                                                                          int ignoredCode) throws Exception {
+    // Use case: A header block that would be rejected with a stream error because of the stream's state, and that also
+    // can't be decoded, fails the whole connection with a compression error instead.
+    // Spec: RFC 9113 §4.3.
+    var release = new CountDownLatch(1);
+    HTTPHandler handler = (req, res) -> {
+      release.await(10, TimeUnit.SECONDS); // keeps the stream in its state until the test is done
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      sock.setSoTimeout(5000);
+
+      // The request puts the stream in the state under test.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, requestFlags, 1);
+      out.write(MINIMAL_HPACK_GET);
+
+      // A second header block on the same stream is a literal with an indexed name and no value string.
+      writeFrameHeader(out, 1, 0x1, 0x4 /* END_HEADERS */, 1);
+      out.write(0x41);
+      out.flush();
+
+      assertEquals(readGoaway(sock.getInputStream())[1], 0x9 /* COMPRESSION_ERROR */,
+          "Unexpected GOAWAY code for the [" + state + "] stream");
+    } finally {
+      release.countDown();
+    }
+  }
+
   /** Design §2.1 bug 3 — padding is flow-controlled but not data; using flowControlledLength for debit ensures padded
    * uploads do not exhaust the connection window. */
   @Test
@@ -1018,6 +1819,91 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
         int errorCode = readUntilGoaway(sock.getInputStream());
         assertEquals(errorCode, 0x1, "Expected GOAWAY(PROTOCOL_ERROR=0x1) for PING on stream 1; got: " + errorCode);
       }
+    }
+  }
+
+  @Test
+  public void response_header_frames_respect_peer_max_frame_size() throws Exception {
+    // Use case: When the server's own max frame size is larger than the peer's, response HEADERS and CONTINUATION frames
+    // still fit the peer's limit.
+    // Spec: RFC 9113 §4.2.
+    var random = new Random(42);
+    var value = new StringBuilder();
+    for (int i = 0; i < 30_000; i++) {
+      value.append((char) ('a' + random.nextInt(26))); // random so HPACK can't compress it below one frame
+    }
+    HTTPHandler handler = (req, res) -> {
+      res.setHeader("X-Big", value.toString());
+      res.setStatus(200);
+    };
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    try (var server = makeServer("http", handler, listener).withHTTP2(h2 -> h2.withMaxFrameSize(65_536)).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+
+      // Every frame of the header block fits the peer's default limit, and the block spans more than one frame.
+      int headerBlockFrames = 0;
+      while (true) {
+        int[] header = readFrameHeader(in);
+        in.readNBytes(header[3]);
+        if (header[0] == 0x1 || header[0] == 0x9) {
+          headerBlockFrames++;
+          assertTrue(header[3] <= 16_384, "Header block frame of [" + header[3] + "] bytes exceeds the peer's max frame size");
+          if ((header[1] & 0x4) != 0) {
+            break;
+          }
+        }
+      }
+      assertTrue(headerBlockFrames > 1, "Expected the header block to be split into CONTINUATION frames");
+    }
+  }
+
+  @Test
+  public void peer_raising_max_frame_size_after_handshake_receives_full_response() throws Exception {
+    // Use case: A peer that raises SETTINGS_MAX_FRAME_SIZE after the handshake receives the whole response body in
+    // DATA frames larger than the handshake-time frame buffer.
+    int size = 60_000;
+    HTTPHandler handler = (req, res) -> {
+      res.setStatus(200);
+      res.getOutputStream().write(new byte[size]);
+      res.getOutputStream().close();
+    };
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Raise SETTINGS_MAX_FRAME_SIZE above the default, then request the body.
+      writeFrameHeader(out, 6, 0x4 /* SETTINGS */, 0, 0);
+      out.write(new byte[]{0, 0x5, 0, 0x1, 0, 0});
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+
+      // Collect DATA until END_STREAM.
+      long received = 0;
+      int largestFrame = 0;
+      while (true) {
+        int[] header = readFrameHeader(in);
+        in.readNBytes(header[3]);
+        assertNotEquals(header[0], 0x7 /* GOAWAY */);
+        if (header[0] == 0x0 /* DATA */) {
+          received += header[3];
+          largestFrame = Math.max(largestFrame, header[3]);
+          if ((header[1] & 0x1) != 0) {
+            break;
+          }
+        }
+      }
+      assertEquals(received, size);
+      assertTrue(largestFrame > 16_384, "Expected a DATA frame larger than the default max frame size; largest was [" + largestFrame + "]");
     }
   }
 

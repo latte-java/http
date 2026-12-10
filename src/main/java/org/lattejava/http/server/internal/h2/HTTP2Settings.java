@@ -35,7 +35,8 @@ public class HTTP2Settings {
 
   private int maxConcurrentStreams = 100;
 
-  private int maxFrameSize = 16384;
+  // Read by the writer thread while the reader thread applies the peer's SETTINGS
+  private volatile int maxFrameSize = 16384;
 
   private int maxHeaderListSize = Integer.MAX_VALUE;
 

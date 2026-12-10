@@ -9,9 +9,11 @@ import module org.lattejava.http;
 import module org.testng;
 
 import org.lattejava.http.server.internal.h2.HTTP2Frame;
-import org.lattejava.http.server.internal.h2.HTTP2Window;
 import org.lattejava.http.server.internal.h2.HTTP2OutputStream;
+import org.lattejava.http.server.internal.h2.HTTP2Settings;
 import org.lattejava.http.server.internal.h2.HTTP2Stream;
+import org.lattejava.http.server.internal.h2.HTTP2StreamRegistry;
+import org.lattejava.http.server.internal.h2.HTTP2Window;
 import org.lattejava.http.server.internal.h2.HTTP2WriterThread;
 
 import static org.testng.Assert.*;
@@ -55,6 +57,52 @@ public class HTTP2OutputStreamFragmentationTest {
     assertNotNull(f3);
     assertEquals(f3.data().length, 4);
     assertEquals(f3.flags(), HTTP2Frame.FLAG_END_STREAM);
+  }
+
+  @DataProvider
+  public Object[][] endStreamPayloads() {
+    return new Object[][]{
+        {0, 16},  // Empty close: a lone zero-length frame.
+        {5, 16},  // Fits one frame: the fast path.
+        {40, 16}  // Larger than a frame: the fragment loop.
+    };
+  }
+
+  @Test(dataProvider = "endStreamPayloads")
+  public void end_stream_frame_is_queued_before_stream_leaves_roster(int size, int maxFrameSize) throws Exception {
+    // Use case: Closing the output queues the END_STREAM frame while the stream is still in the roster and removes it
+    // only afterward, so a shutdown that finds the roster empty can't queue its final GOAWAY ahead of the last frame.
+    // Spec: RFC 9113 §6.8.
+    var registry = new HTTP2StreamRegistry(HTTP2Settings.defaults(), HTTP2Settings.defaults(), null);
+    var stream = new HTTP2Stream(1, HTTP2Stream.State.HALF_CLOSED_REMOTE, false, 65535, 65535, null, registry);
+    assertTrue(stream.open());
+
+    // A writer queue that records whether the stream is still live each time an END_STREAM frame is queued.
+    var liveAtEnqueue = new ArrayList<Boolean>();
+    var queue = new LinkedBlockingQueue<HTTP2Frame>() {
+      @Override
+      public void put(HTTP2Frame frame) throws InterruptedException {
+        if (frame instanceof HTTP2Frame.DataFrame data && (data.flags() & HTTP2Frame.FLAG_END_STREAM) != 0) {
+          liveAtEnqueue.add(registry.live(data.streamId()) != null);
+        }
+        super.put(frame);
+      }
+    };
+    var os = new HTTP2OutputStream(stream, HTTP2WriterThread.forQueue(queue), maxFrameSize);
+
+    os.write(new byte[size]);
+    os.close();
+
+    // One END_STREAM frame was queued, last, and the stream was live when it went in.
+    assertEquals(liveAtEnqueue, List.of(true));
+    var frames = new ArrayList<>(queue);
+    assertEquals(frames.size(), Math.max(1, (size + maxFrameSize - 1) / maxFrameSize));
+    assertEquals(((HTTP2Frame.DataFrame) frames.getLast()).flags(), HTTP2Frame.FLAG_END_STREAM);
+
+    // Once close() returns the stream is closed and out of the roster, which a shutdown can now seal.
+    assertEquals(stream.state(), HTTP2Stream.State.CLOSED);
+    assertNull(registry.live(stream.streamId()));
+    assertTrue(registry.sealIfEmpty());
   }
 
   @Test

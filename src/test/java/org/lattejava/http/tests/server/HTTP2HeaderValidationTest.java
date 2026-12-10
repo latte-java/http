@@ -74,6 +74,61 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
     }
   }
 
+  @Test
+  public void content_type_with_unknown_charset_is_bad_request_on_that_stream() throws Exception {
+    // Use case: A Content-Type whose charset can't be decoded is answered with a 400 on its own stream without calling
+    // the handler, and the connection keeps serving new streams.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var handlerCalls = new AtomicInteger();
+    HTTPHandler handler = (_, res) -> {
+      handlerCalls.incrementAndGet();
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // The stream with the bad Content-Type gets a 400 response.
+      byte[] block = hpackWith(List.of(new HPACKDynamicTable.HeaderField("content-type", "text/plain; charset=bogus")));
+      writeFrameHeader(out, block.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
+      out.write(block);
+      out.flush();
+      byte[] responseBlock = awaitFrame(in, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */);
+      assertEquals(responseBlock[0], (byte) 0x8C, "Expected the indexed [:status: 400] field first");
+      assertEquals(handlerCalls.get(), 0);
+
+      // A following request on the same connection is answered.
+      block = hpackWith(List.of());
+      writeFrameHeader(out, block.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3);
+      out.write(block);
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 3);
+      assertEquals(handlerCalls.get(), 1);
+    }
+  }
+
+  @Test
+  public void multipart_without_boundary_is_served_when_the_body_is_not_parsed() throws Exception {
+    // Use case: A multipart Content-Type with no boundary is not rejected when the handler never parses the body as
+    // form data, so the request gets the handler's response.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    HTTPHandler handler = (_, res) -> res.setStatus(200);
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+
+      byte[] block = hpackWith(List.of(new HPACKDynamicTable.HeaderField("content-type", "multipart/form-data")));
+      writeFrameHeader(out, block.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
+      out.write(block);
+      out.flush();
+      byte[] responseBlock = awaitFrame(sock.getInputStream(), 0x1 /* HEADERS */, 0x4 /* END_HEADERS */);
+      assertEquals(responseBlock[0], (byte) 0x88, "Expected the indexed [:status: 200] field first");
+    }
+  }
+
   // ─── §8.1.2.1: pseudo-header rules ──────────────────────────────────────────────────────────────
 
   /**
@@ -552,6 +607,43 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
         sock.setSoTimeout(5000);
         int errorCode = readUntilRstStream(sock.getInputStream());
         assertEquals(errorCode, 0x1, "Expected RST_STREAM(PROTOCOL_ERROR=0x1) for content-length over-delivery; got: " + errorCode);
+      }
+    }
+  }
+
+  @Test
+  public void content_length_with_sign_triggers_rst_stream() throws Exception {
+    // Use case: A content-length with a sign character isn't all digits, so the stream is reset with PROTOCOL_ERROR
+    // and the handler never runs.
+    // Spec: RFC 9110 §8.6 and RFC 9113 §8.1.1.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var handlerCalled = new AtomicBoolean(false);
+    HTTPHandler handler = (_, res) -> {
+      handlerCalled.set(true);
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).start()) {
+      try (var sock = openH2CConnection(server.getActualPort())) {
+        var out = sock.getOutputStream();
+
+        // HEADERS for a POST with a signed content-length, followed by a matching DATA frame.
+        byte[] block = hpackExact(List.of(
+            new HPACKDynamicTable.HeaderField(":method", "POST"),
+            new HPACKDynamicTable.HeaderField(":path", "/"),
+            new HPACKDynamicTable.HeaderField(":scheme", "http"),
+            new HPACKDynamicTable.HeaderField(":authority", "localhost"),
+            new HPACKDynamicTable.HeaderField("content-length", "+3")
+        ));
+        writeFrameHeader(out, block.length, 0x1, 0x4 /* END_HEADERS only */, 1);
+        out.write(block);
+        byte[] data = {1, 2, 3};
+        writeFrameHeader(out, data.length, 0x0, 0x1 /* END_STREAM */, 1);
+        out.write(data);
+        out.flush();
+
+        sock.setSoTimeout(5000);
+        assertEquals(readUntilRstStream(sock.getInputStream()), 0x1);
+        assertFalse(handlerCalled.get());
       }
     }
   }

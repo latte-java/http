@@ -42,6 +42,11 @@ public class HTTPServer implements Closeable, Configurable<HTTPServer> {
   /**
    * Shuts down every listener and resets the server so that {@link #start()} can be called again. Safe to call on a
    * server that was never started or whose start failed.
+   * <p>
+   * This method blocks while requests in flight finish, for up to the configured shutdown duration, and then interrupts
+   * whatever is left. A handler that calls it from its own request thread always waits the full duration, because its
+   * own request is one of the requests in flight and can't finish until this method returns. To shut down from a
+   * handler, call this method from another thread so the handler can return and send its response.
    */
   @Override
   public synchronized void close() {
@@ -54,18 +59,27 @@ public class HTTPServer implements Closeable, Configurable<HTTPServer> {
       thread.shutdown();
     }
 
-    // Next, try joining on them
+    // Next, try joining on them. Each listener waits up to the shutdown duration for its in-flight requests and then
+    // interrupts the rest, so allow a short grace past the deadline for that to finish.
+    long deadline = start + shutdownDuration + 1_000;
+    boolean interrupted = false;
     for (Thread thread : servers) {
-      try {
-        thread.join(shutdownDuration);
-      } catch (InterruptedException e) {
-        // Ignore so we join on all the threads
-      }
-
-      // Just bail
-      if (System.currentTimeMillis() - start > shutdownDuration) {
+      long remaining = deadline - System.currentTimeMillis();
+      if (remaining <= 0) {
         break;
       }
+
+      try {
+        thread.join(remaining);
+      } catch (InterruptedException e) {
+        // Keep joining on the rest, and restore the interrupt below. A handler that calls close() is interrupted here
+        // when the shutdown duration runs out, and it must still see that interrupt once close() returns.
+        interrupted = true;
+      }
+    }
+
+    if (interrupted) {
+      Thread.currentThread().interrupt();
     }
 
     // Reset so a later start() builds fresh listeners rather than returning early

@@ -4,6 +4,8 @@
  */
 package org.lattejava.http.server.internal.h2;
 
+import java.util.function.BooleanSupplier;
+
 /**
  * A flow-control window (RFC 9113 §6.9). One class serves all four windows on a connection: per-stream and
  * connection-level, send and receive. Synchronized throughout; send-side acquirers park on this object's monitor and
@@ -14,6 +16,8 @@ package org.lattejava.http.server.internal.h2;
  * SETTINGS_INITIAL_WINDOW_SIZE decrease applies retroactively to open streams).
  */
 public class HTTP2Window {
+  private volatile boolean closed;
+
   private long window;
 
   public HTTP2Window(int initial) {
@@ -24,15 +28,46 @@ public class HTTP2Window {
    * Atomically waits until the window is positive, then consumes {@code min(numberOfBytes, available)} octets and
    * returns the amount consumed — partial grants are the contract, backing the min-of-two-windows acquisition in
    * {@link HTTP2OutputStream}. {@code timeoutMillis} bounds each park, not the total wait, keeping the caller
-   * responsive to interruption and connection teardown.
+   * responsive to interruption and connection teardown. Returns 0 without consuming anything once the window is
+   * {@link #close() closed}.
    */
-  public synchronized int acquire(int numberOfBytes, long timeoutMillis) throws InterruptedException {
-    while (window <= 0) {
+  public int acquire(int numberOfBytes, long timeoutMillis) throws InterruptedException {
+    return acquire(numberOfBytes, timeoutMillis, () -> false);
+  }
+
+  /**
+   * Like {@link #acquire(int, long)}, but also returns 0 without consuming anything once {@code cancelled} reports
+   * true. It is checked before each park, so a waiter notices within {@code timeoutMillis}.
+   */
+  public synchronized int acquire(int numberOfBytes, long timeoutMillis, BooleanSupplier cancelled)
+      throws InterruptedException {
+    while (true) {
+      if (closed || cancelled.getAsBoolean()) {
+        return 0;
+      }
+      if (window > 0) {
+        break;
+      }
       wait(timeoutMillis);
     }
     int grant = (int) Math.min(numberOfBytes, window);
     window -= grant;
     return grant;
+  }
+
+  /**
+   * Closes the window for good when its stream is reset, and wakes parked acquirers. Every later acquire returns 0.
+   */
+  public synchronized void close() {
+    closed = true;
+    notifyAll();
+  }
+
+  /**
+   * @return Whether {@link #close()} has been called. Not synchronized, so another window's acquirer can poll it.
+   */
+  public boolean isClosed() {
+    return closed;
   }
 
   public synchronized long available() {
@@ -67,7 +102,7 @@ public class HTTP2Window {
    * {@link HTTP2OutputStream}.
    */
   public synchronized boolean tryAcquire(int numberOfBytes) {
-    if (window < numberOfBytes) {
+    if (closed || window < numberOfBytes) {
       return false;
     }
     window -= numberOfBytes;

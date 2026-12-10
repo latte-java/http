@@ -43,6 +43,8 @@ public class HTTPInputStream extends InputStream {
 
   private final int maxRequestChunkSize;
 
+  private final int maxRequestHeaderSize;
+
   private final int maximumBytesToDrain;
 
   private final long maximumContentLength;
@@ -61,11 +63,20 @@ public class HTTPInputStream extends InputStream {
 
   private boolean drained;
 
+  // The body as it arrives, beneath the content decoders. Null when the body has no Content-Encoding to decode.
+  private EncodedBodyInputStream encodedBody;
+
+  // Read by the connection reaper thread to decide whether the client still owes body bytes.
+  private volatile boolean finished;
+
   private InputStream framedDelegate;
 
   private boolean initialized;
 
   private boolean trailersCopied;
+
+  // Read by the connection after the handler fails, to tell a body the client stopped sending from other failures.
+  private volatile boolean truncated;
 
   public HTTPInputStream(HTTPServerConfiguration configuration, HTTPRequest request, PushbackInputStream pushbackInputStream,
                          long maximumContentLength) {
@@ -75,6 +86,7 @@ public class HTTPInputStream extends InputStream {
     this.pushbackInputStream = pushbackInputStream;
     this.chunkedBufferSize = configuration.getHTTP1Configuration().getChunkedBufferSize();
     this.maxRequestChunkSize = configuration.getHTTP1Configuration().getMaxRequestChunkSize();
+    this.maxRequestHeaderSize = configuration.getMaxRequestHeaderSize();
     this.maximumBytesToDrain = configuration.getMaxBytesToDrain();
     this.maximumContentLength = maximumContentLength;
   }
@@ -91,6 +103,7 @@ public class HTTPInputStream extends InputStream {
     this.pushbackInputStream = null;
     this.chunkedBufferSize = 0;
     this.maxRequestChunkSize = 0;
+    this.maxRequestHeaderSize = 0;
     this.maximumBytesToDrain = 0;
     this.maximumContentLength = 0;
   }
@@ -107,6 +120,22 @@ public class HTTPInputStream extends InputStream {
     }
 
     drain();
+  }
+
+  /**
+   * @return {@code true} once a read has reached the end of the request body. Safe to call from another thread.
+   */
+  public boolean isFinished() {
+    return finished;
+  }
+
+  /**
+   * @return {@code true} once a read has failed because the request body ended before all of it arrived: the client
+   *     closed the connection part way through a fixed length body, or the HTTP/2 stream was reset. Safe to call from
+   *     another thread.
+   */
+  public boolean isTruncated() {
+    return truncated;
   }
 
   public int drain() throws IOException {
@@ -136,10 +165,23 @@ public class HTTPInputStream extends InputStream {
     delegate = framedDelegate;
     initialized = true;
 
+    // This loop reads the framed body directly, so read() never sees these bytes and can't record how the body ended.
+    // The truncated and finished state is recorded here as well, the same way read() records it. Don't replace this
+    // loop with calls to read(). That would enforce the maximum request size on a body the handler ignored, and the
+    // connection would be closed where it should be reused.
     int total = 0;
     byte[] skipBuffer = new byte[2048];
     while (true) {
-      int skipped = framedDelegate.read(skipBuffer);
+      int skipped;
+      try {
+        skipped = framedDelegate.read(skipBuffer);
+      } catch (EOFException e) {
+        // The body stopped before all of it arrived. The connection reads this to close without a response and not
+        // report a server error.
+        truncated = true;
+        throw e;
+      }
+
       if (skipped < 0) {
         break;
       }
@@ -151,6 +193,7 @@ public class HTTPInputStream extends InputStream {
       }
     }
 
+    finished = true;
     copyTrailers();
     return total;
   }
@@ -176,17 +219,34 @@ public class HTTPInputStream extends InputStream {
       return 0;
     }
 
-    if (!initialized) {
-      initialize();
-    }
-
     // When a maximum content length has been specified, read at most one byte past the maximum so the streaming check
     // below can trip with a single boundary read. maximumContentLength is a long so the +1 cannot overflow at the int
     // boundary, but we still clamp against len via Math.min before casting back to int.
-    int maxReadLen = maximumContentLength == -1
-        ? len
-        : (int) Math.min(len, maximumContentLength - bytesRead + 1L);
-    int read = delegate.read(b, off, maxReadLen);
+    int read;
+    try {
+      if (!initialized) {
+        initialize();
+      }
+
+      int maxReadLen = maximumContentLength == -1
+          ? len
+          : (int) Math.min(len, maximumContentLength - bytesRead + 1L);
+      read = delegate.read(b, off, maxReadLen);
+    } catch (ZipException e) {
+      // The gzip or deflate decoder rejected the body. That's bad client data, not a server failure.
+      throw new ContentDecodingException("Unable to decode the request body using the Content-Encoding " + request.getContentEncodings() + ".", e);
+    } catch (EOFException e) {
+      // The whole body arrived and the decoder still wanted more: the compressed data is cut short, which is bad
+      // client data like any other malformed encoding.
+      if (encodedBody != null && encodedBody.ended) {
+        throw new ContentDecodingException("Unable to decode the request body using the Content-Encoding " + request.getContentEncodings() + ". The encoded data ends early.", e);
+      }
+
+      // Otherwise the body itself stopped before all of it arrived.
+      truncated = true;
+      throw e;
+    }
+
     if (read > 0) {
       bytesRead += read;
     }
@@ -198,6 +258,7 @@ public class HTTPInputStream extends InputStream {
     }
 
     if (read == -1) {
+      finished = true;
       copyTrailers();
     }
 
@@ -231,9 +292,18 @@ public class HTTPInputStream extends InputStream {
       // The request may contain more than one value, apply in reverse order.
       // - These are both using the default 512 buffer size.
       for (String contentEncoding : request.getContentEncodings().reversed()) {
-        if (contentEncoding.equalsIgnoreCase(ContentEncodings.Deflate)) {
+        boolean deflate = contentEncoding.equalsIgnoreCase(ContentEncodings.Deflate);
+        boolean gzip = contentEncoding.equalsIgnoreCase(ContentEncodings.Gzip);
+        if ((deflate || gzip) && encodedBody == null) {
+          // The decoders report a body that ends early with the same EOFException whether the encoded data was cut
+          // short or the client stopped sending. Tracking the end of the body beneath them tells the two apart.
+          encodedBody = new EncodedBodyInputStream(delegate);
+          delegate = encodedBody;
+        }
+
+        if (deflate) {
           delegate = new InflaterInputStream(delegate);
-        } else if (contentEncoding.equalsIgnoreCase(ContentEncodings.Gzip)) {
+        } else if (gzip) {
           delegate = new GZIPInputStream(delegate);
         }
       }
@@ -276,7 +346,7 @@ public class HTTPInputStream extends InputStream {
     // the request we would have removed Content-Length during validation to remove ambiguity. See HTTP1Connection.validatePreamble.
     if (request.isChunked()) {
       logger.log(Level.TRACE, "Client indicated it was sending an entity-body in the request. Handling body using chunked encoding.");
-      ChunkedInputStream chunked = new ChunkedInputStream(pushbackInputStream, chunkedBufferSize, maxRequestChunkSize);
+      ChunkedInputStream chunked = new ChunkedInputStream(pushbackInputStream, chunkedBufferSize, maxRequestChunkSize, maxRequestHeaderSize);
       chunkedDelegate = chunked;
       framedDelegate = chunked;
       if (instrumenter != null) {
@@ -292,6 +362,35 @@ public class HTTPInputStream extends InputStream {
       Long contentLength = request.getContentLength();
       logger.log(Level.TRACE, "Client indicated it was sending an entity-body in the request. Handling body using Content-Length header [{0}].", contentLength);
       framedDelegate = new FixedLengthInputStream(pushbackInputStream, contentLength);
+    }
+  }
+
+  /**
+   * Passes reads through to the body beneath the content decoders and records when that body reaches its end.
+   */
+  private static class EncodedBodyInputStream extends FilterInputStream {
+    private boolean ended;
+
+    private EncodedBodyInputStream(InputStream in) {
+      super(in);
+    }
+
+    @Override
+    public int read() throws IOException {
+      int b = in.read();
+      if (b == -1) {
+        ended = true;
+      }
+      return b;
+    }
+
+    @Override
+    public int read(byte[] b, int off, int len) throws IOException {
+      int read = in.read(b, off, len);
+      if (read == -1) {
+        ended = true;
+      }
+      return read;
     }
   }
 }

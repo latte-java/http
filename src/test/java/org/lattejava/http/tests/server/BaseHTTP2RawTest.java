@@ -29,6 +29,48 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
     return new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
   }
 
+  /**
+   * Waits until {@code thread} is parked in a wait, so that a test wakes a thread that is really waiting instead of one
+   * that has not reached the wait yet. Fails if the thread ends or never parks.
+   */
+  protected static void awaitParked(Thread thread) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    while (true) {
+      Thread.State state = thread.getState();
+      if (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING) {
+        return;
+      }
+      assertNotEquals(state, Thread.State.TERMINATED, "The thread ended without parking");
+      assertTrue(System.nanoTime() < deadline, "The thread never parked, its state is [" + state + "]");
+      Thread.sleep(1);
+    }
+  }
+
+  /**
+   * Builds an HPACK fragment that is small on the wire and large once decoded: one long literal added to the dynamic
+   * table followed by many one-byte references to it. Append it to a header block to push the decoded header list past
+   * the server's limit while the block itself stays under it.
+   */
+  protected static byte[] headerListBomb() {
+    var block = new ByteArrayOutputStream();
+    block.write(0x40); // literal with incremental indexing, new name
+    block.write(6);
+    block.writeBytes("x-bomb".getBytes(StandardCharsets.US_ASCII));
+    byte[] value = "a".repeat(4000).getBytes(StandardCharsets.US_ASCII);
+    block.write(0x7F); // 7-bit prefixed length that continues
+    int remaining = value.length - 127;
+    while (remaining >= 128) {
+      block.write((remaining & 0x7F) | 0x80);
+      remaining >>>= 7;
+    }
+    block.write(remaining);
+    block.writeBytes(value);
+    for (int i = 0; i < 100; i++) {
+      block.write(0xBE); // the newest dynamic table entry
+    }
+    return block.toByteArray();
+  }
+
   /** Decodes the error code from a GOAWAY payload. */
   protected static int goawayErrorCode(byte[] payload) {
     assertTrue(payload.length >= 8, "GOAWAY payload too short [" + payload.length + "]");

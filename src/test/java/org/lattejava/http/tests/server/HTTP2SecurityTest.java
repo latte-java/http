@@ -294,6 +294,13 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
               openStreamWithBodyPending(out, streamId);
               writeFrameHeader(out, 4, 0x3 /* RST_STREAM */, 0, streamId);
               out.write(new byte[]{0, 0, 0, 0x8});
+            })},
+        {"server RST_STREAM", limit(rl -> rl.withRstStreamMax(MAX).withRstStreamWindowMs(60_000)), false, -1,
+            frame((out, i) -> {
+              // Open a new stream and immediately make the server reset it.
+              int streamId = 1 + 2 * i;
+              openStreamWithBodyPending(out, streamId);
+              writeSelfDependentPriority(out, streamId);
             })}
     };
   }
@@ -332,6 +339,75 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
     }
   }
 
+  @Test
+  public void provoked_resets_do_not_raise_handler_concurrency() throws Exception {
+    // Use case: A client that makes the server reset each request it opens can't run more handlers at once than the
+    // reset limit allows; the connection is closed with ENHANCE_YOUR_CALM instead.
+    // Spec: CVE-2025-8671 (MadeYouReset).
+    var running = new AtomicInteger();
+    var peak = new AtomicInteger();
+    var release = new CountDownLatch(1);
+    HTTPHandler handler = (_, res) -> {
+      // Work that never touches the request or response, so a reset alone doesn't end it.
+      peak.accumulateAndGet(running.incrementAndGet(), Math::max);
+      try {
+        release.await();
+      } catch (InterruptedException ignore) {
+      } finally {
+        running.decrementAndGet();
+      }
+      res.setStatus(200);
+    };
+
+    var server = makeServer("http", handler, sniffListener())
+        .withHTTP2(h2 -> h2.withMaxConcurrentStreams(1).withRateLimits(rl -> rl.withRstStreamMax(MAX).withRstStreamWindowMs(60_000)));
+    try (server; var sock = openH2CConnection(server.start().getActualPort())) {
+      var out = sock.getOutputStream();
+      sock.setSoTimeout(5000);
+
+      // Open far more requests than the reset limit, provoking a reset of each one.
+      int attempts = MAX * 4;
+      try {
+        for (int i = 0; i < attempts; i++) {
+          int streamId = 1 + 2 * i;
+          writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, streamId);
+          out.write(MINIMAL_HPACK_GET);
+          writeSelfDependentPriority(out, streamId);
+        }
+        out.flush();
+      } catch (IOException ignore) {
+        // The server may close the connection while the rest of the flood is still being written.
+      }
+
+      // The connection is closed once the limit is crossed, and no more handlers were started than that.
+      assertEquals(readGoaway(sock.getInputStream())[1], HTTP2ErrorCode.ENHANCE_YOUR_CALM.value);
+      assertTrue(peak.get() <= MAX + 1, "[" + peak.get() + "] handlers ran at once");
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test
+  public void stream_errors_without_a_handler_do_not_count_as_resets() throws Exception {
+    // Use case: A stream error on a stream that no handler is running for is answered with RST_STREAM and never counts
+    // toward the reset limit, so the connection keeps serving.
+    HTTPHandler handler = (_, res) -> res.setStatus(200);
+    try (var server = makeServer("http", handler, sniffListener())
+        .withHTTP2(h2 -> h2.withRateLimits(rl -> rl.withRstStreamMax(MAX).withRstStreamWindowMs(60_000))).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      sock.setSoTimeout(5000);
+
+      // More stream errors than the reset limit, each on a stream that was never opened.
+      for (int i = 0; i < MAX * 2; i++) {
+        writeSelfDependentPriority(out, 1 + 2 * i);
+      }
+      out.flush();
+
+      assertPingAcked(sock);
+    }
+  }
+
   /** Handler that waits for a request body; streams opened without END_STREAM stay open. */
   private static HTTPHandler bodyWaitingHandler() {
     return (req, res) -> {
@@ -344,6 +420,12 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
   private void openStreamWithBodyPending(OutputStream out, int streamId) throws Exception {
     writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 /* END_HEADERS */, streamId);
     out.write(MINIMAL_HPACK_GET);
+  }
+
+  /** Writes a PRIORITY frame that makes {@code streamId} depend on itself, a stream error (RFC 9113 §5.3.1). */
+  private void writeSelfDependentPriority(OutputStream out, int streamId) throws Exception {
+    writeFrameHeader(out, 5, 0x2 /* PRIORITY */, 0, streamId);
+    out.write(ByteBuffer.allocate(5).putInt(streamId).put((byte) 0).array());
   }
 
   /** Names a lambda as a {@link FloodFrame} so it can sit in a data provider row. */

@@ -87,6 +87,17 @@ public class HTTP2OutputStream extends OutputStream {
     writer.enqueueBlocking(frame);
   }
 
+  // The stream's send window is closed when either side resets the stream; the handler's write fails instead of waiting
+  // for credit that will never come.
+  private IOException streamReset() {
+    return new IOException("HTTP/2 stream [" + stream.streamId() + "] was reset");
+  }
+
+  // Ordering of the END_STREAM frame: at each of the three places below that end the stream, the frame is queued first
+  // and the stream leaves the roster second (applySendEndStream). A server shutdown sends its final GOAWAY and stops
+  // the writer as soon as it finds the roster empty, so an empty roster has to mean that every final frame is already
+  // in the writer queue ahead of them. If the enqueue is interrupted, the stream is not marked ended and the handler's
+  // failure path resets it.
   private void flushAndFragment(boolean endStream) throws IOException {
     int size = buffer.size();
     // Fast path: the buffered payload fits in a single DATA frame AND the full credit is available right now in BOTH
@@ -98,10 +109,10 @@ public class HTTP2OutputStream extends OutputStream {
       if (connectionWindow.tryAcquire(size)) {
         byte[] piece = buffer.toByteArray();
         buffer.reset();
+        enqueue(new HTTP2Frame.DataFrame(stream.streamId(), endStream ? HTTP2Frame.FLAG_END_STREAM : 0, piece));
         if (endStream) {
           stream.applySendEndStream(HTTP2Stream.Event.SEND_DATA_END_STREAM);
         }
-        enqueue(new HTTP2Frame.DataFrame(stream.streamId(), endStream ? HTTP2Frame.FLAG_END_STREAM : 0, piece));
         return;
       }
 
@@ -127,14 +138,21 @@ public class HTTP2OutputStream extends OutputStream {
         Thread.currentThread().interrupt();
         throw new InterruptedIOException();
       }
+      if (streamGrant == 0) {
+        throw streamReset();
+      }
 
       int chunk;
       try {
-        chunk = connectionWindow.acquire(streamGrant, 100);
+        // Stop waiting for connection credit if the stream is reset meanwhile.
+        chunk = connectionWindow.acquire(streamGrant, 100, stream.sendWindow()::isClosed);
       } catch (InterruptedException e) {
         stream.sendWindow().increment(streamGrant);
         Thread.currentThread().interrupt();
         throw new InterruptedIOException();
+      }
+      if (chunk == 0) {
+        throw streamReset();
       }
 
       if (chunk < streamGrant) {
@@ -145,16 +163,18 @@ public class HTTP2OutputStream extends OutputStream {
       System.arraycopy(all, off, piece, 0, chunk);
       off += chunk;
       boolean last = (off >= all.length) && endStream;
+      enqueue(new HTTP2Frame.DataFrame(stream.streamId(), last ? HTTP2Frame.FLAG_END_STREAM : 0, piece));
       if (last) {
         stream.applySendEndStream(HTTP2Stream.Event.SEND_DATA_END_STREAM);
       }
-      enqueue(new HTTP2Frame.DataFrame(stream.streamId(), last ? HTTP2Frame.FLAG_END_STREAM : 0, piece));
     }
 
-    // If endStream and the buffer was empty, still emit a zero-length DATA frame with END_STREAM.
-    if (endStream && all.length == 0) {
-      stream.applySendEndStream(HTTP2Stream.Event.SEND_DATA_END_STREAM);
+    // If endStream and the buffer was empty, still emit a zero-length DATA frame with END_STREAM. A stream that either
+    // side reset is already closed and gets nothing more (RFC 9113 §6.4); an empty frame needs no send credit, so the
+    // closed send window that stops every other write doesn't stop this one.
+    if (endStream && all.length == 0 && stream.state() != HTTP2Stream.State.CLOSED) {
       enqueue(new HTTP2Frame.DataFrame(stream.streamId(), HTTP2Frame.FLAG_END_STREAM, new byte[0]));
+      stream.applySendEndStream(HTTP2Stream.Event.SEND_DATA_END_STREAM);
     }
   }
 }

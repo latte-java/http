@@ -161,6 +161,30 @@ public final class HTTPTools {
   }
 
   /**
+   * Parses a Content-Length field value. RFC 9110 §8.6 only allows {@code 1*DIGIT}, so signs, whitespace, and non-ASCII
+   * digits are rejected even though {@link Long#parseLong(String)} accepts some of them.
+   *
+   * @param value The field value.
+   * @return The content length.
+   * @throws NumberFormatException If the value is empty, contains anything other than ASCII digits, or overflows a
+   *                               long.
+   */
+  public static long parseContentLength(String value) {
+    if (value == null || value.isEmpty()) {
+      throw new NumberFormatException("Empty Content-Length");
+    }
+
+    for (int i = 0; i < value.length(); i++) {
+      char c = value.charAt(i);
+      if (c < '0' || c > '9') {
+        throw new NumberFormatException("Invalid Content-Length [" + value + "]");
+      }
+    }
+
+    return Long.parseLong(value);
+  }
+
+  /**
    * Parse an Accept-Encoding header value into the list of encodings ordered by RFC 9110 priority — q-value descending,
    * original-position ascending for ties. A coding with a q-value of zero is not acceptable and is left out. Walks the
    * input with indexOf() instead of {@link String#split(String)} + {@link java.util.TreeSet} + a stream pipeline. The
@@ -176,7 +200,7 @@ public final class HTTPTools {
    * {@code x-gzip} is returned as {@code gzip} (RFC 9110 section 8.4.1.3).
    *
    * @param value the raw header value, e.g. {@code "gzip, deflate, br;q=0.5"}
-   * @return the encodings in priority order, never null
+   * @return the acceptable encodings in priority order, never null
    */
   public static List<String> parseAcceptEncoding(String value) {
     return parseAcceptEncoding(value, null);
@@ -483,7 +507,7 @@ public final class HTTPTools {
   public static void parseRequestPreamble(PushbackInputStream inputStream, int maxRequestHeaderSize, HTTPRequest request,
                                           byte[] requestBuffer, Runnable readObserver)
       throws IOException {
-    RequestPreambleState state = RequestPreambleState.RequestMethod;
+    RequestPreambleState state = RequestPreambleState.RequestMethodStart;
     // Local byte[]+int for the request-line tokens (method, path, protocol). The header block is accumulated separately
     // by the HTTPFieldParser below.
     byte[] valueBuffer = new byte[512];
@@ -771,7 +795,8 @@ public final class HTTPTools {
         String charsetName = new String(chars, start, i - start);
         try {
           charset = Charset.forName(charsetName);
-        } catch (IllegalCharsetNameException e) {
+        } catch (IllegalArgumentException e) {
+          // Covers both IllegalCharsetNameException and UnsupportedCharsetException.
           charset = StandardCharsets.UTF_8; // Fallback to UTF-8
         }
         start = i + 1;

@@ -56,6 +56,8 @@ public class ChunkedOutputStream extends OutputStream {
     }
 
     if (bufferIndex > 0) {
+      // A flush that failed part way leaves its chunk behind. Discard it so the chunk isn't sent twice.
+      chunkOutputStream.reset();
       chunkOutputStream.write(Integer.toHexString(bufferIndex).getBytes(StandardCharsets.US_ASCII));
       chunkOutputStream.write(HTTPValues.ControlBytes.CRLF);
       chunkOutputStream.write(buffer, 0, bufferIndex);
@@ -75,9 +77,16 @@ public class ChunkedOutputStream extends OutputStream {
 
   @Override
   public void write(byte[] b, int offset, int length) throws IOException {
+    // The last chunk has been sent, so nothing written from here on can reach the client. Discard it, as a response
+    // with a Content-Length does. flush() stops emptying the buffer once closed, so buffering would never end.
+    if (closed) {
+      return;
+    }
+
     int index = offset;
-    while (index < length) {
-      int wrote = Math.min(buffer.length - bufferIndex, length - index);
+    int end = offset + length;
+    while (index < end) {
+      int wrote = Math.min(buffer.length - bufferIndex, end - index);
       System.arraycopy(b, index, buffer, bufferIndex, wrote);
       bufferIndex += wrote;
       index += wrote;
@@ -90,8 +99,19 @@ public class ChunkedOutputStream extends OutputStream {
 
   @Override
   public void write(int b) throws IOException {
-    if (bufferIndex < buffer.length) {
-      buffer[bufferIndex++] = (byte) b;
+    if (closed) {
+      return;
+    }
+
+    // The buffer is only full here when the flush that should have emptied it failed. Flush again so this write fails
+    // the same way, or empties the buffer if the delegate has recovered.
+    if (bufferIndex >= buffer.length) {
+      flush();
+    }
+
+    buffer[bufferIndex++] = (byte) b;
+    if (bufferIndex >= buffer.length) {
+      flush();
     }
   }
 }

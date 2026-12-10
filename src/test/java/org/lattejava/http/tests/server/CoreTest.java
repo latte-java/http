@@ -121,6 +121,196 @@ public class CoreTest extends BaseTest {
     }
   }
 
+  @Test
+  public void closeWaitsForInFlightRequest() throws Exception {
+    // Use case: Closing the server lets a request already in the handler finish and send its response with
+    // Connection: close, while an idle keep-alive connection is closed right away. close() returns once the request is
+    // done, well inside the shutdown duration.
+    var shutdownDuration = Duration.ofSeconds(30);
+    var started = new CountDownLatch(1);
+    var interrupted = new AtomicBoolean(false);
+    var finished = new AtomicBoolean(false);
+    HTTPHandler handler = (req, res) -> {
+      if (req.getPath().equals("/slow")) {
+        started.countDown();
+        try {
+          Thread.sleep(1_500);
+        } catch (InterruptedException e) {
+          interrupted.set(true);
+        }
+        finished.set(true);
+      }
+      res.setStatus(200);
+    };
+
+    var server = makeServer("http", handler).withSendDateHeader(false).withShutdownDuration(shutdownDuration).start();
+    try (var idle = makeClientSocket("http"); var busy = makeClientSocket("http")) {
+      idle.setSoTimeout(30_000);
+      busy.setSoTimeout(30_000);
+
+      // Leave one connection idle in keep-alive after a completed request.
+      idle.getOutputStream().write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+      byte[] expected = "HTTP/1.1 200 \r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+      assertEquals(new String(idle.getInputStream().readNBytes(expected.length), StandardCharsets.US_ASCII), new String(expected, StandardCharsets.US_ASCII));
+
+      // Start a slow request on the other connection, then close the server while it is in the handler.
+      busy.getOutputStream().write("GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+      assertTrue(started.await(30, TimeUnit.SECONDS));
+      long start = System.nanoTime();
+      server.close();
+      long closeMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+      // The handler ran to the end without an interrupt, so close() waited for it but not for the shutdown duration.
+      assertEquals(new String(busy.getInputStream().readAllBytes(), StandardCharsets.US_ASCII), "HTTP/1.1 200 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+      assertFalse(interrupted.get());
+      assertTrue(finished.get(), "close() returned before the handler finished");
+      assertTrue(closeMillis < shutdownDuration.toMillis(), "close() returned after [" + closeMillis + "] ms");
+
+      // The idle connection was closed without a response.
+      assertEquals(idle.getInputStream().readAllBytes().length, 0);
+    } finally {
+      server.close();
+    }
+  }
+
+  @Test
+  public void closeInterruptsRequestPastShutdownDuration() throws Exception {
+    // Use case: A request still in the handler when the shutdown duration runs out is interrupted, so close() waits for
+    // that duration and then returns long before the handler would have finished on its own.
+    long handlerMillis = 60_000;
+    var started = new CountDownLatch(1);
+    var interrupted = new CountDownLatch(1);
+    HTTPHandler handler = (_, res) -> {
+      started.countDown();
+      try {
+        Thread.sleep(handlerMillis);
+      } catch (InterruptedException e) {
+        interrupted.countDown();
+      }
+      res.setStatus(200);
+    };
+
+    var server = makeServer("http", handler).withShutdownDuration(Duration.ofMillis(500)).start();
+    try (var socket = makeClientSocket("http")) {
+      socket.getOutputStream().write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+      assertTrue(started.await(30, TimeUnit.SECONDS));
+      long start = System.nanoTime();
+      server.close();
+      long closeMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+      // close() waited for the shutdown duration, and the interrupt is what ended the handler.
+      assertTrue(interrupted.await(30, TimeUnit.SECONDS), "The handler was never interrupted");
+      assertTrue(closeMillis >= 400, "close() returned after [" + closeMillis + "] ms");
+      assertTrue(closeMillis < handlerMillis / 2, "close() returned after [" + closeMillis + "] ms");
+    } finally {
+      server.close();
+    }
+  }
+
+  @Test(dataProvider = "schemes")
+  public void closeDoesNotWaitForSilentConnection(String scheme) throws Exception {
+    // Use case: A client that has connected but sent nothing, like a browser's pre-connect socket, has no request in
+    // flight. close() ends that connection at once instead of waiting out the initial read timeout or the shutdown
+    // duration.
+    var shutdownDuration = Duration.ofSeconds(30);
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    HTTPHandler handler = (_, res) -> res.setStatus(200);
+
+    var server = makeServer(scheme, handler, instrumenter).withShutdownDuration(shutdownDuration).start();
+    try (var silent = makeClientSocket(scheme)) {
+      silent.setSoTimeout(30_000);
+
+      // Wait until the server has accepted the connection, so the shutdown has to deal with it.
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      while (instrumenter.getAcceptedConnections() < 1) {
+        assertTrue(System.nanoTime() < deadline, "The server never accepted the connection");
+        Thread.sleep(10);
+      }
+
+      long start = System.nanoTime();
+      server.close();
+      long closeMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+      assertTrue(closeMillis < 5_000, "close() returned after [" + closeMillis + "] ms");
+    } finally {
+      server.close();
+    }
+  }
+
+  @Test
+  public void closeFromHandlerKeepsInterrupt() throws Exception {
+    // Use case: A handler that closes the server from its own request thread waits out the shutdown duration, and the
+    // interrupt that ends the wait is still set on its thread when close() returns.
+    var serverRef = new AtomicReference<HTTPServer>();
+    var interruptedAfterClose = new CompletableFuture<Boolean>();
+    HTTPHandler handler = (_, res) -> {
+      serverRef.get().close();
+      interruptedAfterClose.complete(Thread.currentThread().isInterrupted());
+      res.setStatus(200);
+    };
+
+    var server = makeServer("http", handler).withShutdownDuration(Duration.ofMillis(500)).start();
+    serverRef.set(server);
+    try (var socket = makeClientSocket("http")) {
+      socket.getOutputStream().write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+      assertTrue(interruptedAfterClose.get(30, TimeUnit.SECONDS), "close() swallowed the interrupt");
+    } finally {
+      server.close();
+    }
+  }
+
+  @Test
+  public void closeNeverHandlesRequestItCannotAnswer() throws Exception {
+    // Use case: A request the server has read but not yet handed to the handler when close() runs is dropped with its
+    // connection. The handler never runs for a request whose response could not be sent.
+    var parsed = new CountDownLatch(1);
+    var proceed = new CountDownLatch(1);
+    var handled = new AtomicBoolean(false);
+    HTTPHandler handler = (_, res) -> {
+      handled.set(true);
+      res.setStatus(200);
+    };
+
+    // Hold the connection between parsing the request and calling the handler.
+    var instrumenter = new ThreadSafeCountingInstrumenter() {
+      @Override
+      public void acceptedRequest() {
+        super.acceptedRequest();
+        parsed.countDown();
+        try {
+          proceed.await(30, TimeUnit.SECONDS);
+        } catch (InterruptedException ignore) {
+        }
+      }
+    };
+
+    var shutdownDuration = Duration.ofSeconds(30);
+    var server = makeServer("http", handler, instrumenter).withShutdownDuration(shutdownDuration).start();
+    try (var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(30_000);
+      socket.getOutputStream().write("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+      assertTrue(parsed.await(30, TimeUnit.SECONDS));
+
+      // Close the server. The connection is closed without a response, because its request hasn't started.
+      var closed = new CompletableFuture<Long>();
+      Thread.ofVirtual().start(() -> {
+        long start = System.nanoTime();
+        server.close();
+        closed.complete(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+      });
+      assertEquals(socket.getInputStream().readAllBytes().length, 0);
+
+      // Let the connection go on. It ends without calling the handler, and close() doesn't wait out the duration.
+      proceed.countDown();
+      long closeMillis = closed.get(shutdownDuration.toMillis() * 2, TimeUnit.MILLISECONDS);
+      assertTrue(closeMillis < shutdownDuration.toMillis(), "close() returned after [" + closeMillis + "] ms");
+      assertFalse(handled.get(), "The handler ran for a request whose connection was already closed");
+    } finally {
+      proceed.countDown();
+      server.close();
+    }
+  }
+
   @Test(enabled = false)
   public void certificateChain() throws Exception {
     HTTPHandler handler = (_, res) -> {
@@ -674,6 +864,31 @@ public class CoreTest extends BaseTest {
       );
 
       assertEquals(response.statusCode(), 500);
+    }
+  }
+
+  @Test
+  public void partialWriteThenException_responseBufferDisabled() throws Exception {
+    // Use case: With response buffering disabled, body bytes go straight to the socket, so the response reports
+    // committed and a handler that then throws leaves the started response truncated with no second status line.
+    var committed = new AtomicBoolean();
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(200);
+      res.setContentLength(1024L);
+      var out = res.getOutputStream();
+      out.write("partial".getBytes(StandardCharsets.UTF_8));
+      committed.set(res.isCommitted());
+      throw new IllegalStateException("Failure");
+    };
+
+    try (var ignore = makeServer("http", handler).withResponseBufferSize(-1).withSendDateHeader(false).start();
+         var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+      socket.getOutputStream().write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+      assertEquals(response, "HTTP/1.1 200 \r\nconnection: keep-alive\r\ncontent-length: 1024\r\n\r\npartial");
+      assertTrue(committed.get());
     }
   }
 

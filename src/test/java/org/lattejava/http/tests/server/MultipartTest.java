@@ -247,6 +247,50 @@ public class MultipartTest extends BaseTest {
     }
   }
 
+  @DataProvider
+  public Object[][] httpVersions() {
+    return new Object[][]{
+        {HttpClient.Version.HTTP_1_1},
+        {HttpClient.Version.HTTP_2}
+    };
+  }
+
+  @Test(dataProvider = "httpVersions")
+  public void post_temporary_files_deleted_after_request(HttpClient.Version version) throws Exception {
+    // Use case: The temporary file for an uploaded multipart file is deleted once the request completes, on both
+    // HTTP/1.1 and HTTP/2.
+    var uploaded = new AtomicReference<Path>();
+    HTTPHandler handler = (req, res) -> {
+      uploaded.set(req.getFiles().getFirst().file());
+      res.setStatus(200);
+    };
+
+    try (HTTPServer ignore = makeServer("https", handler)
+        .withMultipartConfiguration(new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Allow))
+        .start();
+         var client = HttpClient.newBuilder().sslContext(SecurityTools.clientContext(rootCertificate)).version(version).build()) {
+      var response = client.send(
+          HttpRequest.newBuilder()
+                     .uri(makeURI("https", ""))
+                     .header(HTTPValues.Headers.ContentType, "multipart/form-data; boundary=----WebKitFormBoundaryTWfMVJErBoLURJIe")
+                     .POST(HttpRequest.BodyPublishers.ofString(Body)).build(),
+          HttpResponse.BodyHandlers.discarding()
+      );
+      assertEquals(response.version(), version);
+      assertEquals(response.statusCode(), 200);
+      assertNotNull(uploaded.get());
+
+      // HTTP/2 deletes after the response is sent, so allow the handler thread a moment to finish.
+      long deadline = System.currentTimeMillis() + 2000;
+      while (Files.exists(uploaded.get()) && System.currentTimeMillis() < deadline) {
+        Thread.sleep(25);
+      }
+      boolean exists = Files.exists(uploaded.get());
+      Files.deleteIfExists(uploaded.get());
+      assertFalse(exists, "The temporary file [" + uploaded.get() + "] was not deleted");
+    }
+  }
+
   @Test(dataProvider = "schemes")
   public void post_server_configuration_fileTooBig(String scheme) throws Exception {
     // File too big even though the overall request size is ok.
@@ -324,6 +368,40 @@ public class MultipartTest extends BaseTest {
         // we will take an exception while trying to write all the bytes to the server.
         .assertOptionalExceptionOnWrite(SocketException.class);
 
+  }
+
+  @Test(dataProvider = "schemes")
+  public void post_boundaryLength(String scheme) throws Exception {
+    // Use case: A boundary as long as the multipart buffer can hold is parsed, and one character longer is rejected with
+    // 400 instead of a server error.
+    var received = new AtomicReference<Map<String, List<String>>>();
+    HTTPHandler handler = (req, res) -> {
+      received.set(req.getFormData());
+      res.setStatus(200);
+    };
+
+    int maxBoundaryLength = new MultipartConfiguration().getMultipartBufferSize() / 2;
+    try (var client = makeClient(scheme, null); var ignore = makeServer(scheme, handler).start()) {
+      // The longest boundary the buffer can hold works.
+      assertEquals(postMultipart(client, scheme, "X".repeat(maxBoundaryLength)), 200);
+      assertEquals(received.get(), Map.of("foo", List.of("bar")));
+
+      // One character more is a bad request and the handler's form data is never produced.
+      received.set(null);
+      assertEquals(postMultipart(client, scheme, "X".repeat(maxBoundaryLength + 1)), 400);
+      assertNull(received.get());
+    }
+  }
+
+  private int postMultipart(HttpClient client, String scheme, String boundary) throws Exception {
+    String body = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"foo\"\r\n\r\nbar\r\n--" + boundary + "--";
+    return client.send(
+        HttpRequest.newBuilder()
+                   .uri(makeURI(scheme, ""))
+                   .header(HTTPValues.Headers.ContentType, "multipart/form-data; boundary=" + boundary)
+                   .POST(HttpRequest.BodyPublishers.ofString(body))
+                   .build(),
+        HttpResponse.BodyHandlers.discarding()).statusCode();
   }
 
   @Test(dataProvider = "schemes")

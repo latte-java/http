@@ -7,18 +7,23 @@ package org.lattejava.http.server.internal.h2;
 import module java.base;
 
 /**
- * The stream roster for one connection: live streams, recently-closed memory, the highest client stream-id seen, and
- * the MAX_CONCURRENT_STREAMS bound. The registry classifies stream IDs and materializes stream objects — it never
+ * The stream roster for one connection: live streams, recently-closed and recently-reset memory, the highest client stream-id seen, the
+ * highest one opened, and the MAX_CONCURRENT_STREAMS bound. The registry classifies stream IDs and materializes stream objects — it never
  * interprets frames; all frame policy lives in {@link HTTP2Stream}.
  *
- * <p>Threading: {@link #lookup} and {@link #open} are reader-thread-only. {@link #remove} and {@link #close} may be
- * called from handler virtual-threads (completion cleanup), so recently-closed memory is guarded by its own lock.
- * {@link #highestSeenStreamId()} is read by the acceptor thread during shutdown.
+ * <p>Threading: {@link #lookup}, {@link #open} and {@link #refuse} are reader-thread-only. {@link #remove},
+ * {@link #close} and {@link #reset} may be called from handler virtual-threads (completion cleanup), so the
+ * recently-closed and recently-reset memories are each guarded by their own lock.
+ * {@link #highestOpenedStreamId()} is read by the acceptor thread during shutdown.
  */
 public class HTTP2StreamRegistry {
   private static final int MAX_RECENTLY_CLOSED = 100;
 
+  private static final int MAX_RECENTLY_RESET = 100;
+
   private final HTTP2StreamFrameHandlers handlers;
+
+  private final AtomicInteger highestOpenedStreamId = new AtomicInteger();
 
   private final AtomicInteger highestSeenStreamId = new AtomicInteger();
 
@@ -29,6 +34,16 @@ public class HTTP2StreamRegistry {
   private final HTTP2Settings peerSettings;
 
   private final Deque<Integer> recentlyClosed = new ArrayDeque<>(MAX_RECENTLY_CLOSED + 1);
+
+  // Streams the server reset that may still have a header block from the peer in flight. RFC 9113 §5.1 has an endpoint
+  // that sent RST_STREAM ignore frames the peer sent before the reset arrived, and lets it treat frames that arrive
+  // much later as an error. Both bounds follow from that: only the most recent resets are kept, so a peer that provokes
+  // resets cannot grow this, and an entry is consumed by the one header block it excuses (a request has at most its
+  // trailers left to send), so any further HEADERS on the ID is the reused stream ID it is for any other closed stream.
+  private final Deque<Integer> recentlyReset = new ArrayDeque<>(MAX_RECENTLY_RESET + 1);
+
+  // Set by sealIfEmpty() and read by open(), both under this registry's monitor.
+  private boolean sealed;
 
   // The instant the roster last became empty (or the registry's construction), or 0 while streams are live. Volatile,
   // updated on open/close/remove and read by the idle-budget loop and the reaper. A benign race with a concurrent
@@ -70,10 +85,15 @@ public class HTTP2StreamRegistry {
 
   /**
    * Removes {@code streamId} from the roster and records it in recently-closed memory (the RST_STREAM path and
-   * fully-closed handler completion). Contrast with {@link #remove}, which leaves no memory.
+   * fully-closed handler completion). A no-op when the stream is no longer in the roster. Contrast with
+   * {@link #remove}, which leaves no memory.
    */
   public void close(int streamId) {
-    openStreams.remove(streamId);
+    // Only a live stream gains closed-stream memory. A stream already removed without memory (deregistered after the
+    // server reset it) stays forgotten when its handler finishes, so the peer's in-flight frames are ignored.
+    if (openStreams.remove(streamId) == null) {
+      return;
+    }
     if (openStreams.isEmpty()) {
       emptySince = System.currentTimeMillis();
     }
@@ -91,6 +111,17 @@ public class HTTP2StreamRegistry {
   }
 
   /**
+   * Forgets that the server reset {@code streamId}, so that only one late header block is ignored on it.
+   *
+   * @return True when {@code streamId} was reset by the server recently and no header block has arrived on it since.
+   */
+  public boolean consumeReset(int streamId) {
+    synchronized (recentlyReset) {
+      return recentlyReset.remove((Integer) streamId);
+    }
+  }
+
+  /**
    * @return The instant the roster last became empty (or the registry's construction), or 0 while streams are live.
    *     Approximate under concurrent close - the readers are advisory (idle budget, reaper).
    */
@@ -98,8 +129,27 @@ public class HTTP2StreamRegistry {
     return emptySince;
   }
 
-  public int highestSeenStreamId() {
-    return highestSeenStreamId.get();
+  /**
+   * @return The highest stream ID passed to {@link #open}, which is the last-stream-id a GOAWAY reports. A stream
+   *     refused while the connection drains never counts, so the peer knows it was not processed (RFC 9113 §6.8).
+   */
+  public int highestOpenedStreamId() {
+    return highestOpenedStreamId.get();
+  }
+
+  /**
+   * @return True when {@code streamId} was refused by {@link #refuse}: seen, but above every opened stream. No stream is
+   *     opened once a connection drains, so this covers every stream refused during the drain.
+   */
+  public boolean isRefused(int streamId) {
+    return streamId > highestOpenedStreamId.get() && streamId <= highestSeenStreamId.get();
+  }
+
+  /**
+   * @return The live stream for {@code streamId}, or {@code null} if it is not in the roster.
+   */
+  public HTTP2Stream live(int streamId) {
+    return openStreams.get(streamId);
   }
 
   public Collection<HTTP2Stream> liveStreams() {
@@ -135,10 +185,19 @@ public class HTTP2StreamRegistry {
    * Registers an opening stream. Bumps the highest seen ID even when refusing at the MAX_CONCURRENT_STREAMS cap — the
    * ID is consumed either way, so a retry on the same ID is a monotonicity PROTOCOL_ERROR (RFC 9113 permits retrying a
    * refused request only on a new stream).
+   * <p>
+   * Once {@link #sealIfEmpty()} has sealed the roster, every stream is refused and its ID stays out of
+   * {@link #highestOpenedStreamId()}, like a stream refused while the connection drains. Synchronized with the seal so
+   * that a stream can't open after the roster was found empty.
    */
-  public boolean open(HTTP2Stream stream) {
+  public synchronized boolean open(HTTP2Stream stream) {
     int streamId = stream.streamId();
     highestSeenStreamId.getAndUpdate(cur -> Math.max(cur, streamId));
+    if (sealed) {
+      return false;
+    }
+
+    highestOpenedStreamId.getAndUpdate(cur -> Math.max(cur, streamId));
 
     if (openStreams.size() >= localSettings.maxConcurrentStreams()) {
       return false;
@@ -150,6 +209,29 @@ public class HTTP2StreamRegistry {
   }
 
   /**
+   * Records {@code streamId} as seen without opening it: the stream was refused because the connection is draining.
+   * The peer may have sent more frames on it before it learned of the refusal, and {@link #lookup} now classifies those
+   * as frames on a closed stream instead of an idle one. The ID stays out of {@link #highestOpenedStreamId()}.
+   */
+  public void refuse(int streamId) {
+    highestSeenStreamId.getAndUpdate(cur -> Math.max(cur, streamId));
+  }
+
+  /**
+   * Remembers {@code streamId} as recently reset without touching the roster, so that {@link #consumeReset} can excuse
+   * a header block the peer already had in flight. For a stream that was reset before it was ever registered: one
+   * refused at the MAX_CONCURRENT_STREAMS cap.
+   */
+  public void rememberReset(int streamId) {
+    synchronized (recentlyReset) {
+      recentlyReset.addLast(streamId);
+      if (recentlyReset.size() > MAX_RECENTLY_RESET) {
+        recentlyReset.removeFirst();
+      }
+    }
+  }
+
+  /**
    * Removes {@code streamId} without closed-stream memory — the handler-thread completion path.
    */
   public void remove(int streamId) {
@@ -157,6 +239,36 @@ public class HTTP2StreamRegistry {
     if (openStreams.isEmpty()) {
       emptySince = System.currentTimeMillis();
     }
+  }
+
+  /**
+   * Removes {@code streamId} from the roster after the server sent RST_STREAM on it, and remembers it as recently reset
+   * so that {@link #consumeReset} can excuse a header block the peer already had in flight. It gains no closed-stream
+   * memory, so late DATA is ignored too. A no-op when the stream is no longer in the roster. May be called from the
+   * reader thread and from handler virtual-threads.
+   */
+  public void reset(int streamId) {
+    if (openStreams.remove(streamId) == null) {
+      return;
+    }
+    if (openStreams.isEmpty()) {
+      emptySince = System.currentTimeMillis();
+    }
+    rememberReset(streamId);
+  }
+
+  /**
+   * Seals the roster if no stream is live, so that no stream can open from here on. A server shutdown calls this before
+   * its final GOAWAY: the last-stream-id it then reports is final, and a request that arrives a moment later is refused
+   * instead of being handled after the peer was told it would not be (RFC 9113 §6.8).
+   *
+   * @return True when the roster is sealed.
+   */
+  public synchronized boolean sealIfEmpty() {
+    if (openStreams.isEmpty()) {
+      sealed = true;
+    }
+    return sealed;
   }
 
   private HTTP2Stream materialize(int streamId, HTTP2Stream.State state, boolean remembered) {

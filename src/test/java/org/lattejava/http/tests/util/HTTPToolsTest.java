@@ -170,6 +170,21 @@ public class HTTPToolsTest extends BaseTest {
   }
 
   @Test
+  public void parseContentLength() {
+    // Use case: Only values made entirely of ASCII digits that fit in a long are accepted as a Content-Length, and
+    // leading zeros are allowed and don't change the value.
+    assertEquals(HTTPTools.parseContentLength("0"), 0L);
+    assertEquals(HTTPTools.parseContentLength("42"), 42L);
+    assertEquals(HTTPTools.parseContentLength("007"), 7L);
+    assertEquals(HTTPTools.parseContentLength("00"), 0L);
+    assertEquals(HTTPTools.parseContentLength(String.valueOf(Long.MAX_VALUE)), Long.MAX_VALUE);
+
+    for (String invalid : Arrays.asList(null, "", "+5", "-5", " 5", "5 ", "0x5", "\u0665", "9223372036854775808")) {
+      expectThrows(NumberFormatException.class, () -> HTTPTools.parseContentLength(invalid));
+    }
+  }
+
+  @Test
   public void parseEncodedData() {
     // Happy path
     assertEncodedData("bar", "bar", StandardCharsets.UTF_8);
@@ -229,6 +244,12 @@ public class HTTPToolsTest extends BaseTest {
     assertHexValue("Ã©", "C3 A9", StandardCharsets.ISO_8859_1);
     assertHexValue("ö", "C3 B6", StandardCharsets.UTF_8);
     assertHexValue("Ã¶", "C3 B6", StandardCharsets.ISO_8859_1);
+  }
+
+  @Test
+  public void parseHeaderValue_unsupported_extended_charset_falls_back_to_utf8() {
+    // Use case: An RFC 8187 extended parameter naming an unsupported charset is decoded as UTF-8 instead of failing.
+    assertEquals(HTTPTools.parseHeaderValue("form-data; filename*=bogus''foo.jpg"), new HTTPTools.HeaderValue("form-data", Map.of("filename", "foo.jpg")));
   }
 
   @Test

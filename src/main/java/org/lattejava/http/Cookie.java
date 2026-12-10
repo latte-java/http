@@ -271,14 +271,17 @@ public class Cookie implements Buildable<Cookie> {
         path = value;
         break;
       case HTTPValues.CookieAttributes.SameSiteLower:
-        try {
-          sameSite = SameSite.valueOf(value);
-        } catch (Exception e) {
-          // Ignore
+        // Attribute values are case-insensitive
+        for (SameSite candidate : SameSite.values()) {
+          if (candidate.name().equalsIgnoreCase(value)) {
+            sameSite = candidate;
+            break;
+          }
         }
         break;
       case HTTPValues.CookieAttributes.SecureLower:
         secure = true;
+        break;
       default:
         // Attributes should be not be required to have a value
         attributes.put(name, value == null ? "" : value);

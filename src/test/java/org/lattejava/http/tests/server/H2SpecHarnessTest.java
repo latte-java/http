@@ -29,6 +29,25 @@ public class H2SpecHarnessTest extends BaseTest {
   // Specific descriptions can be found in build/h2spec-report.xml after a real run.
   private static final Set<String> KNOWN_FAILING_SECTIONS = Set.of();
 
+  private static final String FAILING_REPORT = """
+      <testsuites>
+        <testsuite name="3.5. HTTP/2 Connection Preface" tests="1">
+          <testcase name="passes"></testcase>
+        </testsuite>
+        <testsuite name="4.2. Frame Size" tests="1">
+          <testcase name="fails"><failure>bad</failure></testcase>
+        </testsuite>
+      </testsuites>
+      """;
+
+  private static final String PASSING_REPORT = """
+      <testsuites>
+        <testsuite name="3.5. HTTP/2 Connection Preface" tests="1">
+          <testcase name="passes"></testcase>
+        </testsuite>
+      </testsuites>
+      """;
+
   @Test(groups = "h2spec")
   public void run_h2spec() throws Exception {
     if (!Files.isExecutable(H2SPEC_BIN)) {
@@ -46,49 +65,213 @@ public class H2SpecHarnessTest extends BaseTest {
     try (var server = makeServer("http", handler, listener).start()) {
       int port = server.getActualPort();
       Path reportPath = Path.of("build/h2spec-report.xml");
-      var pb = new ProcessBuilder(
+      List<String> command = List.of(
           H2SPEC_BIN.toString(),
           "-h", "127.0.0.1",
           "-p", String.valueOf(port),
           "--strict",
           "--junit-report", reportPath.toString()
       );
-      pb.redirectErrorStream(true);
-      Process p = pb.start();
-      String output = new String(p.getInputStream().readAllBytes());
-      p.waitFor();
-
-      Files.writeString(Path.of("build/h2spec-output.txt"), output);
+      String output = runAndVerify(command, reportPath, Path.of("build/h2spec-output.txt"), KNOWN_FAILING_SECTIONS);
       System.out.println(output);
-
-      // Extract the section identifiers (e.g. "6.5.3") for every failing test from the JUnit report.
-      Set<String> actualFailingSections = parseFailingSections(reportPath);
-      assertEquals(actualFailingSections, KNOWN_FAILING_SECTIONS,
-          "h2spec known-failure set drifted. Update KNOWN_FAILING_SECTIONS in this test AND the bug ledger in docs/design/2026-05-05-HTTP2.md. " +
-              "Expected [" + KNOWN_FAILING_SECTIONS + "], actual [" + actualFailingSections + "]. " +
-              "Full report at [" + reportPath + "].");
     }
   }
 
+  @Test
+  public void run_passes_when_report_and_exit_code_agree() throws Exception {
+    // Use case: A run whose report has no failing sections and whose exit code says so passes, and its output is
+    // saved.
+    Path directory = Files.createTempDirectory("h2spec-harness");
+    Path reportPath = directory.resolve("report.xml");
+    Path outputPath = directory.resolve("output.txt");
+
+    String output = runAndVerify(fakeH2Spec(reportPath, PASSING_REPORT, 0), reportPath, outputPath, Set.of());
+    assertEquals(output, "fake h2spec\n");
+    assertEquals(Files.readString(outputPath), "fake h2spec\n");
+  }
+
+  @Test
+  public void run_passes_when_failures_match_known_set() throws Exception {
+    // Use case: A run whose failing sections are exactly the known set, with the exit code h2spec uses for failures,
+    // passes.
+    Path directory = Files.createTempDirectory("h2spec-harness");
+    Path reportPath = directory.resolve("report.xml");
+
+    runAndVerify(fakeH2Spec(reportPath, FAILING_REPORT, 1), reportPath, directory.resolve("output.txt"), Set.of("4.2"));
+  }
+
+  @Test
+  public void run_fails_when_failures_drift_from_known_set() throws Exception {
+    // Use case: A failing section missing from the known set fails the run, and so does a known section that now
+    // passes.
+    Path directory = Files.createTempDirectory("h2spec-harness");
+    Path reportPath = directory.resolve("report.xml");
+    Path outputPath = directory.resolve("output.txt");
+
+    // A new failure.
+    var e = expectThrows(AssertionError.class,
+        () -> runAndVerify(fakeH2Spec(reportPath, FAILING_REPORT, 1), reportPath, outputPath, Set.of()));
+    assertTrue(e.getMessage().contains("known-failure set drifted"), e.getMessage());
+
+    // A known failure that no longer fails.
+    e = expectThrows(AssertionError.class,
+        () -> runAndVerify(fakeH2Spec(reportPath, PASSING_REPORT, 0), reportPath, outputPath, Set.of("4.2")));
+    assertTrue(e.getMessage().contains("known-failure set drifted"), e.getMessage());
+  }
+
+  @Test
+  public void run_deletes_stale_report_and_fails_without_a_new_one() throws Exception {
+    // Use case: A report left by an earlier run is deleted before the run, so a run that writes no report fails
+    // instead of passing on the old one.
+    Path directory = Files.createTempDirectory("h2spec-harness");
+    Path reportPath = directory.resolve("report.xml");
+    Files.writeString(reportPath, PASSING_REPORT);
+
+    var e = expectThrows(AssertionError.class,
+        () -> runAndVerify(fakeH2Spec(reportPath, null, 0), reportPath, directory.resolve("output.txt"), Set.of()));
+    assertTrue(e.getMessage().contains("wrote no report"), e.getMessage());
+    assertFalse(Files.exists(reportPath));
+  }
+
+  @Test
+  public void run_fails_when_report_has_no_test_cases() throws Exception {
+    // Use case: A run that writes a report with no test cases fails even though its exit code reports success.
+    Path directory = Files.createTempDirectory("h2spec-harness");
+    Path reportPath = directory.resolve("report.xml");
+
+    var e = expectThrows(AssertionError.class,
+        () -> runAndVerify(fakeH2Spec(reportPath, "<testsuites></testsuites>", 0), reportPath,
+            directory.resolve("output.txt"), Set.of()));
+    assertTrue(e.getMessage().contains("has no test cases"), e.getMessage());
+  }
+
+  @DataProvider
+  public Object[][] disagreeingExitCodes() {
+    return new Object[][]{
+        // Every test passed but the exit code reports failures.
+        {PASSING_REPORT, Set.of(), 1},
+        // The known failures are reported but the exit code reports success.
+        {FAILING_REPORT, Set.of("4.2"), 0},
+        // An exit code h2spec never uses for a completed run.
+        {PASSING_REPORT, Set.of(), 2}
+    };
+  }
+
+  @Test(dataProvider = "disagreeingExitCodes")
+  public void run_fails_when_exit_code_disagrees_with_report(String report, Set<String> knownFailingSections,
+                                                             int exitCode) throws Exception {
+    // Use case: A run whose exit code doesn't match what its report says fails, even when the failing sections are the
+    // expected ones.
+    Path directory = Files.createTempDirectory("h2spec-harness");
+    Path reportPath = directory.resolve("report.xml");
+
+    var e = expectThrows(AssertionError.class,
+        () -> runAndVerify(fakeH2Spec(reportPath, report, exitCode), reportPath, directory.resolve("output.txt"),
+            knownFailingSections));
+    assertTrue(e.getMessage().contains("Unexpected h2spec exit code"), e.getMessage());
+  }
+
+  @Test
+  public void parse_report_counts_failures_and_errors() {
+    // Use case: Sections with a failing or erroring test case are both reported as failing, and passing sections are not.
+    String xml = """
+        <testsuites>
+          <testsuite name="3.5. HTTP/2 Connection Preface" tests="1">
+            <testcase name="passes"></testcase>
+          </testsuite>
+          <testsuite name="4.2. Frame Size" tests="1">
+            <testcase name="fails"><failure>bad</failure></testcase>
+          </testsuite>
+          <testsuite name="6.5.3. Settings Synchronization" tests="1">
+            <testcase name="errors"><error>timeout</error></testcase>
+          </testsuite>
+        </testsuites>
+        """;
+    H2SpecReport report = parseReport(xml);
+    assertEquals(report.testCases(), 3);
+    assertEquals(report.failingSections(), Set.of("4.2", "6.5.3"));
+  }
+
+  @Test
+  public void parse_report_without_test_cases() {
+    // Use case: A report with no test cases is recognized as empty so a crashed run can't pass.
+    H2SpecReport report = parseReport("<testsuites></testsuites>");
+    assertEquals(report.testCases(), 0);
+    assertEquals(report.failingSections(), Set.of());
+  }
+
   /**
-   * Parses h2spec's JUnit XML and returns the set of failing section identifiers (e.g. "6.5.3"). The h2spec JUnit
-   * report puts each section name in the {@code <testsuite name="...">} element and individual test cases under that
-   * suite with optional {@code <failure>} children. We collect the section names that have any failing case.
+   * Stands in for the h2spec binary: a shell command that prints a line, writes {@code report} to {@code reportPath}
+   * unless it is null, and exits with {@code exitCode}.
    */
-  private static Set<String> parseFailingSections(Path reportPath) throws IOException {
-    if (!Files.exists(reportPath)) {
-      return Set.of();
+  private static List<String> fakeH2Spec(Path reportPath, String report, int exitCode) {
+    String script = "echo 'fake h2spec'; ";
+    if (report != null) {
+      script += "printf '%s' '" + report + "' > '" + reportPath + "'; ";
     }
-    String xml = Files.readString(reportPath);
+    return List.of("/bin/sh", "-c", script + "exit " + exitCode);
+  }
+
+  /**
+   * Runs {@code command}, which must write a JUnit report to {@code reportPath}, saves its output to
+   * {@code outputPath}, and asserts that the run is one to trust: it wrote a fresh report with test cases in it, its
+   * failing sections are exactly {@code knownFailingSections}, and its exit code agrees with the report.
+   *
+   * @return The command's output.
+   */
+  private static String runAndVerify(List<String> command, Path reportPath, Path outputPath,
+                                     Set<String> knownFailingSections) throws Exception {
+    // A report left by an earlier run must never stand in for this one.
+    Files.deleteIfExists(reportPath);
+    var pb = new ProcessBuilder(command);
+    pb.redirectErrorStream(true);
+    Process p = pb.start();
+    String output = new String(p.getInputStream().readAllBytes());
+    int exitCode = p.waitFor();
+
+    Files.writeString(outputPath, output);
+
+    // A crashed run writes no report, or an empty one.
+    assertTrue(Files.exists(reportPath), "h2spec exited with [" + exitCode + "] and wrote no report at [" + reportPath + "]. Output:\n" + output);
+    H2SpecReport report = parseReport(Files.readString(reportPath));
+    assertTrue(report.testCases() > 0, "h2spec exited with [" + exitCode + "] and its report has no test cases. Output:\n" + output);
+
+    // Extract the section identifiers (e.g. "6.5.3") for every failing test from the JUnit report.
+    Set<String> actualFailingSections = report.failingSections();
+    assertEquals(actualFailingSections, knownFailingSections,
+        "h2spec known-failure set drifted. Update KNOWN_FAILING_SECTIONS in this test AND the bug ledger in docs/design/2026-05-05-HTTP2.md. " +
+            "Expected [" + knownFailingSections + "], actual [" + actualFailingSections + "]. " +
+            "Full report at [" + reportPath + "].");
+
+    // h2spec exits 0 when every test passes and 1 when any fails. Anything else, or a code that disagrees with the
+    // report, means the run itself went wrong.
+    int expectedExitCode = actualFailingSections.isEmpty() ? 0 : 1;
+    assertEquals(exitCode, expectedExitCode, "Unexpected h2spec exit code. Output:\n" + output);
+    return output;
+  }
+
+  /**
+   * Parses h2spec's JUnit XML and returns the number of test cases plus the set of failing section identifiers (e.g.
+   * "6.5.3"). The h2spec JUnit report puts each section name in the {@code <testsuite name="...">} element and
+   * individual test cases under that suite with optional {@code <failure>} or {@code <error>} children. We collect the
+   * section names that have any failing or erroring case.
+   */
+  private static H2SpecReport parseReport(String xml) {
+    int testCases = 0;
+    Matcher testCaseMatcher = Pattern.compile("<testcase[\\s>]").matcher(xml);
+    while (testCaseMatcher.find()) {
+      testCases++;
+    }
+
     Set<String> failingSections = new TreeSet<>();
     // h2spec output groups testcases under <testsuite name="..."> blocks. A failing testcase contains a <failure ...
-    // element. We pair each <testsuite> with whether any subsequent testcase before the next </testsuite> has a
-    // <failure>. The section identifier we record is the leading "x.y.z" prefix of the suite name.
+    // or <error ... element. We pair each <testsuite> with whether any testcase before the next </testsuite> has one.
+    // The section identifier we record is the leading "x.y.z" prefix of the suite name.
     Matcher suiteMatcher = Pattern.compile("<testsuite\\s[^>]*name=\"([^\"]+)\"[^>]*>(.*?)</testsuite>", Pattern.DOTALL).matcher(xml);
     while (suiteMatcher.find()) {
       String name = suiteMatcher.group(1);
       String body = suiteMatcher.group(2);
-      if (!body.contains("<failure")) {
+      if (!body.contains("<failure") && !body.contains("<error")) {
         continue;
       }
       // Extract leading section number (e.g. "6.5.3" from "6.5.3. Settings Synchronization").
@@ -99,6 +282,9 @@ public class H2SpecHarnessTest extends BaseTest {
         failingSections.add(name);
       }
     }
-    return failingSections;
+    return new H2SpecReport(testCases, failingSections);
+  }
+
+  private record H2SpecReport(int testCases, Set<String> failingSections) {
   }
 }

@@ -40,7 +40,7 @@ public class ChunkedInputStreamTrailersTest {
 
   @Test
   public void forbidden_trailer_names_silently_dropped() throws Exception {
-    // RFC 9110 §6.5.2: framing/auth/etc. headers are forbidden as trailers. ChunkedInputStream silently drops them.
+    // RFC 9110 §6.5.1: framing/auth/etc. headers are forbidden as trailers. ChunkedInputStream silently drops them.
     String wire = "5\r\nhello\r\n0\r\n" +
         "Content-Length: 100\r\n" +     // forbidden — framing
         "Authorization: secret\r\n" +    // forbidden — auth
@@ -81,5 +81,75 @@ public class ChunkedInputStreamTrailersTest {
     assertEquals(new String(chunked.readAllBytes()), "hello");
     assertEquals(chunked.getTrailers().get("x-checksum"), List.of("abc123"));
     assertEquals(chunked.getTrailers().get("x-other"), List.of("42"));
+  }
+
+  @Test
+  public void trailer_section_limited_to_metadata_size() throws Exception {
+    // Use case: A trailer section exactly at the metadata limit is accepted, and one byte more is rejected with a
+    // request-headers-too-large error.
+    String trailerSection = "X-Checksum: abc123\r\n\r\n";
+    int limit = trailerSection.length();
+
+    var atLimit = chunked("5\r\nhello\r\n0\r\n" + trailerSection, limit);
+    assertEquals(new String(atLimit.readAllBytes()), "hello");
+    assertEquals(atLimit.getTrailers().get("x-checksum"), List.of("abc123"));
+
+    var overLimit = chunked("5\r\nhello\r\n0\r\n" + trailerSection, limit - 1);
+    var e = expectThrows(RequestHeadersTooLargeException.class, overLimit::readAllBytes);
+    assertEquals(e.getStatus(), 431);
+    assertEquals(e.maximumRequestHeadersSize, limit - 1);
+  }
+
+  @Test
+  public void chunk_extensions_count_toward_metadata_size() throws Exception {
+    // Use case: Chunk extension bytes across all chunks count toward the same limit as trailers. A body at the limit is
+    // accepted, one that goes over it in an extension is content too large, and one whose extensions leave too little
+    // room for the trailer section is a request-headers-too-large error.
+    String extension = ";name=value";
+    String wire = "5" + extension + "\r\nhello\r\n5" + extension + "\r\nworld\r\n0\r\n\r\n";
+    // Both extensions plus the trailer section's terminating CRLF.
+    int limit = extension.length() * 2 + 2;
+
+    assertEquals(new String(chunked(wire, limit).readAllBytes()), "helloworld");
+
+    // The second extension goes one byte over.
+    int extensionsOnly = extension.length() * 2;
+    var tooLarge = expectThrows(ContentTooLargeException.class, () -> chunked(wire, extensionsOnly - 1).readAllBytes());
+    assertEquals(tooLarge.getStatus(), 413);
+    assertEquals(tooLarge.maximumRequestSize, extensionsOnly - 1);
+
+    // The extensions fit exactly, and the trailer section goes over.
+    var headersTooLarge = expectThrows(RequestHeadersTooLargeException.class, () -> chunked(wire, extensionsOnly).readAllBytes());
+    assertEquals(headersTooLarge.getStatus(), 431);
+  }
+
+  @Test
+  public void quoted_chunk_extensions_count_toward_metadata_size() throws Exception {
+    // Use case: Quoted-string extension values and the whitespace around them count toward the metadata limit like any
+    // other extension bytes.
+    String extension = " ; name = \"a \\\" b\" ";
+    String wire = "5" + extension + ";x\r\nhello\r\n0\r\n\r\n";
+    // The extension, the trailing ";x", and the trailer section's terminating CRLF.
+    int limit = extension.length() + 2 + 2;
+
+    assertEquals(new String(chunked(wire, limit).readAllBytes()), "hello");
+    // The extensions use the whole budget except one byte, so the trailer section's terminating CRLF goes over.
+    expectThrows(RequestHeadersTooLargeException.class, () -> chunked(wire, limit - 1).readAllBytes());
+    // One byte less, and the last extension byte goes over.
+    expectThrows(ContentTooLargeException.class, () -> chunked(wire, limit - 3).readAllBytes());
+  }
+
+  @Test
+  public void metadata_size_unlimited() throws Exception {
+    // Use case: With no metadata limit, a trailer section far larger than any read buffer is accepted.
+    String value = "a".repeat(64 * 1024);
+    var chunked = chunked("5\r\nhello\r\n0\r\nX-Big: " + value + "\r\n\r\n", -1);
+    assertEquals(new String(chunked.readAllBytes()), "hello");
+    assertEquals(chunked.getTrailers().get("x-big"), List.of(value));
+  }
+
+  private ChunkedInputStream chunked(String wire, int maxMetadataSize) {
+    var pushback = new PushbackInputStream(new ByteArrayInputStream(wire.getBytes(StandardCharsets.US_ASCII)), null);
+    return new ChunkedInputStream(pushback, 1024, 1_000_000, maxMetadataSize);
   }
 }

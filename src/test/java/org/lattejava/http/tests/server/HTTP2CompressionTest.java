@@ -58,6 +58,49 @@ public class HTTP2CompressionTest extends BaseTest {
     }
   }
 
+  @DataProvider
+  public Object[][] contentEncodings() {
+    return new Object[][]{
+        {HTTPValues.ContentEncodings.Gzip},
+        {HTTPValues.ContentEncodings.Deflate}
+    };
+  }
+
+  @Test(dataProvider = "contentEncodings")
+  public void truncated_compressed_h2_request_body(String contentEncoding) throws Exception {
+    // Use case: An HTTP/2 request body that arrives whole but whose compressed data ends early is answered with 400,
+    // and the handler sees a ContentDecodingException.
+    var thrown = new AtomicReference<Throwable>();
+    HTTPHandler handler = (req, res) -> {
+      try {
+        req.getInputStream().readAllBytes();
+      } catch (Throwable t) {
+        thrown.set(t);
+        throw t;
+      }
+      res.setStatus(200);
+    };
+
+    // Compress a body and cut off its end.
+    byte[] body = "This body is compressed and then cut short. ".repeat(100).getBytes(StandardCharsets.UTF_8);
+    byte[] compressed = contentEncoding.equals(HTTPValues.ContentEncodings.Gzip) ? gzip(body) : deflate(body);
+    byte[] truncated = Arrays.copyOf(compressed, compressed.length - 12);
+
+    try (var server = startServer(handler); var client = h2Client()) {
+      var resp = client.send(
+          HttpRequest.newBuilder(URI.create("https://local.lattejava.org:" + server.getActualPort() + "/"))
+                     .header(HTTPValues.Headers.ContentEncoding, contentEncoding)
+                     .POST(HttpRequest.BodyPublishers.ofByteArray(truncated))
+                     .build(),
+          HttpResponse.BodyHandlers.ofString());
+
+      assertEquals(resp.statusCode(), 400);
+      assertEquals(resp.version(), HttpClient.Version.HTTP_2);
+      assertTrue(thrown.get() instanceof ContentDecodingException, String.valueOf(thrown.get()));
+      assertTrue(thrown.get().getCause() instanceof EOFException, String.valueOf(thrown.get().getCause()));
+    }
+  }
+
   @Test
   public void gzip_compresses_h2_response() throws Exception {
     String body = "Hello world! ".repeat(500);

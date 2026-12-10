@@ -285,6 +285,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    *
    * @param name  The header name.
    * @param value The header value.
+   * @throws BadRequestException If the value is a {@code Content-Type} with an unknown or illegal charset.
    */
   public void addHeader(String name, String value) {
     name = HTTPTools.asciiLowerCase(name);
@@ -775,6 +776,12 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
         byte[] body = getBodyBytes();
         HTTPTools.parseEncodedData(body, 0, body.length, getCharacterEncoding(), formData);
       } else if (isMultipart()) {
+        // RFC 2046 §5.1.1 — the boundary parameter is required for every multipart type. It is only needed to parse the
+        // body, so a request whose body is never parsed as form data is not rejected for lacking one.
+        if (multipartBoundary == null || multipartBoundary.isEmpty()) {
+          throw new BadRequestException("The multipart Content-Type header is missing the boundary parameter");
+        }
+
         try {
           multipartStreamProcessor.process(inputStream, formData, files, multipartBoundary.getBytes());
         } catch (IOException e) {
@@ -1118,14 +1125,14 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   }
 
   /**
-   * Returns the port for this request. If an {@code X-Forwarded-Port} header is present, its value is parsed and
-   * returned; otherwise the raw connection port is returned.
+   * Returns the port for this request. If an {@code X-Forwarded-Port} header is present and holds a valid port number
+   * (1-65535, digits only), that value is returned; otherwise the raw connection port is returned.
    *
    * @return The port.
    */
   public int getPort() {
-    String xPort = getHeader(HTTPValues.Headers.XForwardedPort);
-    return xPort == null ? port : Integer.parseInt(xPort);
+    int xPort = getForwardedPort();
+    return xPort == -1 ? port : xPort;
   }
 
   /**
@@ -1412,7 +1419,8 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    * <p>
    * This method will account for HTTP 1.0 and 1.1 protocol versions. In HTTP 1.0, you must explicitly ask for a
    * persistent connection, and in HTTP 1.1 it is on by default, and you must request for it to be disabled by providing
-   * the <code>Connection: close</code> request header.
+   * the <code>Connection: close</code> request header. An HTTP 1.0 request that carries {@code Transfer-Encoding} is
+   * never kept alive, because RFC 9112 §6.1 requires its framing to be treated as faulty and the connection closed.
    *
    * @return True if the Connection header is missing or not `Close`.
    */
@@ -1427,7 +1435,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
     if (HTTPValues.Protocols.HTTTP1_0.equals(protocol)) {
       // HTTP/1.0 requires the client to ask explicitly for keep-alive. Some load testing frameworks still use HTTP/1.0, so this path
       // matters for benchmark accuracy.
-      return tokens.contains(HTTPValues.Connections.KeepAlive);
+      return tokens.contains(HTTPValues.Connections.KeepAlive) && getHeader(HTTPValues.Headers.TransferEncoding) == null;
     }
 
     return !tokens.contains(HTTPValues.Connections.Close);
@@ -1511,6 +1519,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    *
    * @param name  The header name.
    * @param value The header value.
+   * @throws BadRequestException If the value is a {@code Content-Type} with an unknown or illegal charset.
    */
   public void setHeader(String name, String value) {
     name = name.toLowerCase(Locale.ROOT);
@@ -1758,7 +1767,12 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
         String charset = headerValue.parameters().get(HTTPValues.ContentTypes.CharsetParameter);
         if (charset != null) {
-          this.encoding = Charset.forName(charset);
+          try {
+            this.encoding = Charset.forName(charset);
+          } catch (IllegalArgumentException e) {
+            // Covers both IllegalCharsetNameException and UnsupportedCharsetException.
+            throw new BadRequestException("The Content-Type header has an unknown or illegal charset [" + charset + "]");
+          }
         }
 
         break;
@@ -1767,7 +1781,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
           contentLength = null;
         } else {
           try {
-            contentLength = Long.parseLong(value);
+            contentLength = HTTPTools.parseContentLength(value);
           } catch (NumberFormatException e) {
             contentLength = null;
           }
@@ -1843,6 +1857,29 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   }
 
   /**
+   * Parses the {@code X-Forwarded-Port} header.
+   *
+   * @return The port, or -1 if the header is missing or isn't a port number between 1 and 65535 made only of digits.
+   */
+  private int getForwardedPort() {
+    String xPort = getHeader(HTTPValues.Headers.XForwardedPort);
+    if (xPort == null || xPort.isEmpty() || xPort.length() > 5) {
+      return -1;
+    }
+
+    int value = 0;
+    for (int i = 0; i < xPort.length(); i++) {
+      char c = xPort.charAt(i);
+      if (c < '0' || c > '9') {
+        return -1;
+      }
+      value = value * 10 + (c - '0');
+    }
+
+    return value >= 1 && value <= 65535 ? value : -1;
+  }
+
+  /**
    * Try and infer the port if the X-Forwarded-Port header is not present.
    *
    * @return the server port
@@ -1856,8 +1893,8 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
     // See if we can infer a better choice for the port than the current serverPort.
 
-    // If we already have an X-Forwarded-Port header, nothing to do here.
-    if (getHeader(HTTPValues.Headers.XForwardedPort) != null) {
+    // If we already have a valid X-Forwarded-Port header, nothing to do here.
+    if (getForwardedPort() != -1) {
       return serverPort;
     }
 

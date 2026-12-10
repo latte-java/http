@@ -54,11 +54,11 @@ public class HTTP1Configuration {
   /**
    * Sets the buffer size used to decode a {@code chunked} request body.
    *
-   * @param chunkedBufferSize The buffer size in bytes.
+   * @param chunkedBufferSize The buffer size in bytes. Must be greater than or equal to 1024.
    * @return This.
    */
   public HTTP1Configuration withChunkedBufferSize(int chunkedBufferSize) {
-    if (chunkedBufferSize <= 1024) {
+    if (chunkedBufferSize < 1024) {
       throw new IllegalArgumentException("The chunked buffer size must be greater than or equal to 1024 bytes");
     }
 

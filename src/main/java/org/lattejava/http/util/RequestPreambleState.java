@@ -24,6 +24,26 @@ import static org.lattejava.http.util.HTTPTools.*;
  * @author Brian Pontarelli
  */
 public enum RequestPreambleState {
+  /**
+   * The initial state. The method must have at least one token character, so a request line that starts with anything
+   * else (including SP) is rejected.
+   */
+  RequestMethodStart {
+    @Override
+    public RequestPreambleState next(byte ch) {
+      if (HTTPTools.isTokenCharacter(ch)) {
+        return RequestMethod;
+      }
+
+      throw makeParseException(ch, this);
+    }
+
+    @Override
+    public boolean store() {
+      return false;
+    }
+  },
+
   RequestMethod {
     @Override
     public RequestPreambleState next(byte ch) {

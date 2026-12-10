@@ -19,7 +19,8 @@ import module java.base;
 
 /**
  * A filter InputStream that reads a fixed length body. It never reads past the end of the body, so it works with any
- * delegate and leaves the bytes that follow the body unread.
+ * delegate and leaves the bytes that follow the body unread. An {@link EOFException} is thrown if the delegate ends
+ * before the full body has been read.
  *
  * @author Daniel DeGroff
  */
@@ -43,6 +44,11 @@ public class FixedLengthInputStream extends InputStream {
 
     // Never read past the end of the body. Bytes that follow it belong to the next request and stay in the delegate.
     int read = delegate.read(b, off, (int) Math.min(len, bytesRemaining));
+    if (read < 0) {
+      // RFC 9112 §8: a message that ends before Content-Length bytes arrive is incomplete, not a shorter body.
+      throw new EOFException("Unexpected end of stream with [" + bytesRemaining + "] bytes of the fixed length body remaining.");
+    }
+
     if (read > 0) {
       bytesRemaining -= read;
     }

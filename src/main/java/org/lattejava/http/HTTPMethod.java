@@ -18,6 +18,9 @@ package org.lattejava.http;
 import module java.base;
 
 /**
+ * An HTTP request method. Method names are case-sensitive (RFC 9110 §9.1), so {@code get} is a different method than
+ * {@link #GET}.
+ *
  * @author Brian Pontarelli
  */
 public class HTTPMethod {
@@ -57,11 +60,17 @@ public class HTTPMethod {
 
   private HTTPMethod(String name) {
     Objects.requireNonNull(name);
-    this.name = name.toUpperCase(Locale.ROOT);
+    this.name = name;
   }
 
+  /**
+   * Returns the method with the given name. The name is case-sensitive: standard names return the shared constants
+   * only when they match exactly.
+   *
+   * @param name The method name.
+   * @return The method.
+   */
   public static HTTPMethod of(String name) {
-    name = name.toUpperCase(Locale.ROOT);
     HTTPMethod method = StandardMethods.get(name);
     if (method == null) {
       method = new HTTPMethod(name);

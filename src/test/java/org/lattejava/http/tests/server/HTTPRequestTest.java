@@ -36,6 +36,56 @@ public class HTTPRequestTest {
     assertEquals(request.getAcceptEncodings(), List.of("foo", "bar", "baz"));
   }
 
+  @DataProvider
+  public Object[][] undecodableContentTypes() {
+    return new Object[][]{
+        // Unknown charset.
+        {"text/plain; charset=bogus"},
+        // Illegal charset name.
+        {"text/plain; charset=bad/name"},
+    };
+  }
+
+  @Test(dataProvider = "undecodableContentTypes")
+  public void content_type_that_cannot_be_decoded_is_bad_request(String contentType) {
+    // Use case: A Content-Type with an unusable charset is rejected as a 400 when the header is set.
+    var request = new HTTPRequest();
+    var e = expectThrows(BadRequestException.class, () -> request.setHeader(HTTPValues.Headers.ContentType, contentType));
+    assertEquals(e.getStatus(), 400);
+  }
+
+  @DataProvider
+  public Object[][] multipartWithoutBoundary() {
+    return new Object[][]{
+        // No boundary parameter.
+        {"multipart/form-data"},
+        // An empty boundary parameter.
+        {"multipart/form-data; boundary="},
+    };
+  }
+
+  @Test(dataProvider = "multipartWithoutBoundary")
+  public void multipart_without_boundary_is_bad_request_only_when_parsed(String contentType) {
+    // Use case: A multipart Content-Type with no usable boundary is accepted as a header, and is rejected as a 400 only
+    // when the body is parsed as form data.
+    var request = new HTTPRequest();
+    request.setHeader(HTTPValues.Headers.ContentType, contentType);
+    assertTrue(request.isMultipart());
+
+    var e = expectThrows(BadRequestException.class, request::getFormData);
+    assertEquals(e.getStatus(), 400);
+  }
+
+  @Test
+  public void content_type_charset_and_boundary_are_decoded() {
+    // Use case: A known charset and a multipart boundary are decoded from the Content-Type.
+    var request = new HTTPRequest();
+    request.setHeader(HTTPValues.Headers.ContentType, "multipart/form-data; boundary=abc; charset=ISO-8859-1");
+    assertEquals(request.getCharacterEncoding(), StandardCharsets.ISO_8859_1);
+    assertEquals(request.getMultipartBoundary(), "abc");
+    assertTrue(request.isMultipart());
+  }
+
   @Test
   public void acceptEncoding_invalidQValue() {
     // Use case: an Accept-Encoding weight that is not a valid qvalue is ignored, so it neither rules a coding out nor moves
@@ -774,6 +824,29 @@ public class HTTPRequestTest {
           request.setScheme("https");
         },
         "X-Forwarded-Proto", "http");
+  }
+
+  @Test
+  public void getPortIgnoresInvalidForwardedPort() {
+    // Use case: An X-Forwarded-Port value that isn't a valid port number is ignored, so the port and base URL come
+    // from the connection instead of throwing.
+    for (String invalid : List.of("abc", "", "+443", "-1", "0", "65536", "99999999999", "44 3")) {
+      HTTPRequest request = new HTTPRequest();
+      request.setScheme("http");
+      request.setHost("localhost");
+      request.setPort(8080);
+      request.setHeader(HTTPValues.Headers.XForwardedPort, invalid);
+      assertEquals(request.getPort(), 8080, invalid);
+      assertEquals(request.getBaseURL(), "http://localhost:8080", invalid);
+    }
+
+    // The boundaries of the valid range are still honored.
+    HTTPRequest request = new HTTPRequest();
+    request.setPort(8080);
+    request.setHeader(HTTPValues.Headers.XForwardedPort, "1");
+    assertEquals(request.getPort(), 1);
+    request.setHeader(HTTPValues.Headers.XForwardedPort, "65535");
+    assertEquals(request.getPort(), 65535);
   }
 
   @Test

@@ -90,8 +90,9 @@ public class HTTP2Stream implements HTTP2FrameHandler {
   }
 
   /**
-   * Applies a SEND_*_END_STREAM {@code event} at the moment the END_STREAM-bearing frame is handed to the writer, and
-   * releases this stream's MAX_CONCURRENT_STREAMS slot when that send closes the stream entirely. RFC 9113 §5.1.2 —
+   * Applies a SEND_*_END_STREAM {@code event} right after the END_STREAM-bearing frame is queued to the writer, so a
+   * stream that has left the roster always has its final frame queued, and releases this stream's
+   * MAX_CONCURRENT_STREAMS slot when that send closes the stream entirely. RFC 9113 §5.1.2 —
    * the peer counts the stream as closed as soon as the frame arrives and may immediately open a replacement, so
    * delaying the roster release until handler-thread cleanup causes spurious REFUSED_STREAM at the cap. A no-op when
    * the stream is already closed (e.g. reset by the client) — the RST path owns that cleanup.
@@ -117,6 +118,41 @@ public class HTTP2Stream implements HTTP2FrameHandler {
   }
 
   /**
+   * Closes this stream after the server sent RST_STREAM (RFC 9113 §5.4.2). Marks it CLOSED so the handler's response
+   * is suppressed, removes it from the roster as recently reset so frames the peer already had in flight are ignored
+   * (§5.1), fails a handler's read of the body (see {@link #abortBody}), and closes the send window so a handler
+   * waiting for send credit fails its write. Called from the reader thread.
+   */
+  public void reset() {
+    synchronized (this) {
+      if (state != State.CLOSED) {
+        state = transition(state, Event.SEND_RST_STREAM);
+      }
+
+      // The roster removal shares the monitor with the state change. A handler that finishes now can't observe CLOSED
+      // and close the stream as an ordinary one before it is remembered as reset, which would turn frames the peer
+      // already had in flight into a connection error. The lock order is stream, then registry, as in
+      // applySendEndStream.
+      deregisterReset();
+    }
+    sendWindow.close();
+    abortBody();
+  }
+
+  /**
+   * Fails the handler's read of the request body because the stream was reset by either side before the body ended.
+   * Body data the handler has not read yet is dropped. Called from the reader thread, the only producer on the pipe,
+   * so the offer after the clear always has room and the reader never waits on a handler that is not reading.
+   */
+  public void abortBody() {
+    BlockingQueue<byte[]> pipe = this.pipe;
+    if (pipe != null) {
+      pipe.clear();
+      pipe.offer(HTTP2InputStream.resetSentinel());
+    }
+  }
+
+  /**
    * Returns {@code true} if the total received DATA bytes match the declared content-length (or no content-length was
    * declared). Called when END_STREAM arrives to detect under-delivery.
    */
@@ -129,6 +165,15 @@ public class HTTP2Stream implements HTTP2FrameHandler {
    */
   public void deregister() {
     registry.remove(streamId);
+  }
+
+  /**
+   * Removes this stream from the roster because the server is sending RST_STREAM on it, and remembers it as recently
+   * reset so a header block the peer already had in flight is ignored (RFC 9113 §5.1). Unlike {@link #reset}, this
+   * leaves the stream's state, send window and body alone, so it is also safe on a handler virtual-thread.
+   */
+  public void deregisterReset() {
+    registry.reset(streamId);
   }
 
   /**
@@ -159,6 +204,22 @@ public class HTTP2Stream implements HTTP2FrameHandler {
   public synchronized boolean incrementDataCount(int n) {
     receivedDataBytes += n;
     return declaredContentLength == -1 || receivedDataBytes <= declaredContentLength;
+  }
+
+  /**
+   * Records this stream as refused because the connection is draining. It is never registered with the roster, and
+   * frames the peer already sent on it are ignored.
+   */
+  public void refuse() {
+    registry.refuse(streamId);
+  }
+
+  /**
+   * Remembers this stream as reset when it was refused before it was ever registered, so that the trailers the peer
+   * already sent on it are ignored.
+   */
+  public void rememberReset() {
+    registry.rememberReset(streamId);
   }
 
   /**
@@ -233,13 +294,20 @@ public class HTTP2Stream implements HTTP2FrameHandler {
       case IDLE -> (streamId & 1) == 0
           ? new HTTP2Result.ConnectionError(HTTP2ErrorCode.PROTOCOL_ERROR)  // §5.1.1 — client streams are odd
           : handlers.headerHandler().handleNewStream(this, f);
-      case CLOSED -> remembered
-          ? new HTTP2Result.ConnectionError(HTTP2ErrorCode.STREAM_CLOSED)   // §5.1
-          : new HTTP2Result.ConnectionError(HTTP2ErrorCode.PROTOCOL_ERROR); // §5.1.1 monotonicity
+      case CLOSED -> {
+        if (remembered) {
+          yield new HTTP2Result.ConnectionError(HTTP2ErrorCode.STREAM_CLOSED);  // §5.1
+        }
+        // §6.8, §5.1 — trailers the peer sent before it learned the stream was refused or reset are ignored, not a
+        // reused stream ID. A reset stream is excused one such block.
+        yield registry.isRefused(streamId) || registry.consumeReset(streamId)
+            ? handlers.headerHandler().handleIgnoredStream(f)
+            : new HTTP2Result.ConnectionError(HTTP2ErrorCode.PROTOCOL_ERROR);   // §5.1.1 monotonicity
+      }
       case OPEN, HALF_CLOSED_LOCAL -> (f.flags() & HTTP2Frame.FLAG_END_STREAM) != 0
           ? handlers.headerHandler().handleTrailers(this, f)
-          : new HTTP2Result.StreamError(streamId, HTTP2ErrorCode.PROTOCOL_ERROR); // §8.1 — trailers without END_STREAM are malformed
-      case HALF_CLOSED_REMOTE -> new HTTP2Result.StreamError(streamId, HTTP2ErrorCode.STREAM_CLOSED); // §5.1
+          : rejectHeaders(f, HTTP2ErrorCode.PROTOCOL_ERROR); // §8.1 — trailers without END_STREAM are malformed
+      case HALF_CLOSED_REMOTE -> rejectHeaders(f, HTTP2ErrorCode.STREAM_CLOSED); // §5.1
     };
   }
 
@@ -267,6 +335,16 @@ public class HTTP2Stream implements HTTP2FrameHandler {
       case CLOSED -> HTTP2Result.OK;                                        // §6.9 — tolerated after close
       default -> handlers.windowUpdateHandler().handle(this, f);
     };
+  }
+
+  /**
+   * Rejects a header block this stream's state does not allow with a stream error of {@code code}. The block is decoded
+   * first and its fields discarded: RFC 9113 §4.3 requires every header block to be decoded so the connection's HPACK
+   * dynamic table stays synchronized. A block that fails to decode is a connection error instead.
+   */
+  private HTTP2Result rejectHeaders(HTTP2Frame.HeadersFrame f, HTTP2ErrorCode code) {
+    HTTP2Result result = handlers.headerHandler().handleIgnoredStream(f);
+    return result instanceof HTTP2Result.Ok ? new HTTP2Result.StreamError(streamId, code) : result;
   }
 
   public enum Event {

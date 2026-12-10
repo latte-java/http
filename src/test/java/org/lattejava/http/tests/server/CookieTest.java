@@ -480,6 +480,28 @@ public class CookieTest extends BaseTest {
     assertFalse(cookie.hasAttribute("boom"));
   }
 
+  @Test
+  public void fromResponseHeaderSameSiteCaseInsensitive() {
+    // Use case: SameSite values are matched case-insensitively and an unknown value leaves SameSite unset.
+    assertEquals(Cookie.fromResponseHeader("foo=bar; SameSite=lax").sameSite, Cookie.SameSite.Lax);
+    assertEquals(Cookie.fromResponseHeader("foo=bar; SameSite=STRICT").sameSite, Cookie.SameSite.Strict);
+    assertEquals(Cookie.fromResponseHeader("foo=bar; SameSite=nOnE").sameSite, Cookie.SameSite.None);
+    assertNull(Cookie.fromResponseHeader("foo=bar; SameSite=bogus").sameSite);
+  }
+
+  @Test
+  public void fromResponseHeaderSecureIsOnlyAFlag() {
+    // Use case: The Secure attribute sets the flag without landing in the generic attributes, so the parsed cookie
+    // equals one built with the flag set.
+    var parsed = Cookie.fromResponseHeader("foo=bar; Secure");
+    assertTrue(parsed.secure);
+    assertFalse(parsed.hasAttribute("Secure"));
+
+    var built = new Cookie("foo", "bar");
+    built.secure = true;
+    assertEquals(parsed, built);
+  }
+
   @Test(dataProvider = "schemes")
   public void roundTripMultiple(String scheme) throws Exception {
     HTTPHandler handler = (req, res) -> {

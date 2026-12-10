@@ -13,6 +13,8 @@ import org.lattejava.http.server.internal.*;
 /**
  * HTTP/1.1 implementation of {@link HTTPOutputProtocol}. Writes the text response preamble, decides Content-Length vs.
  * chunked Transfer-Encoding framing, buffers body bytes to the socket, and emits the chunk terminator and any trailers.
+ * HTTP/1.0 clients don't understand chunked framing, so a response to them without a Content-Length is delimited by
+ * closing the connection instead, and any trailers are dropped.
  *
  * @author Brian Pontarelli
  */
@@ -74,7 +76,14 @@ public class HTTP1OutputProtocol implements HTTPOutputProtocol {
       } else {
         // Body framing (compression already applied by HTTPOutputStream: Content-Encoding/Vary set, Content-Length
         // removed when compressing).
-        if (response.hasTrailers()) {
+        if (request != null && HTTPValues.Protocols.HTTTP1_0.equals(request.getProtocol())) {
+          // RFC 9112 §6.1: HTTP/1.0 has no chunked coding. Without a Content-Length the body is delimited by closing the
+          // connection, and trailers can't be sent.
+          response.removeHeader(HTTPValues.Headers.TransferEncoding);
+          if (response.getContentLength() == null) {
+            response.setHeader(HTTPValues.Headers.Connection, HTTPValues.Connections.Close);
+          }
+        } else if (response.hasTrailers()) {
           if (response.getContentLength() != null) {
             response.removeHeader(HTTPValues.Headers.ContentLength);
           }
@@ -211,6 +220,8 @@ public class HTTP1OutputProtocol implements HTTPOutputProtocol {
       writeObserver.run();
 
       if (buffer == null) {
+        // Unbuffered: the bytes go straight to the socket, so the response is committed now.
+        wroteToClient = true;
         delegate.write(b, offset, length);
       } else {
         do {

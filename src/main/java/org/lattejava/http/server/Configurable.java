@@ -70,7 +70,7 @@ public interface Configurable<T extends Configurable<T>> {
    * but if a context path is set, it can assist the application with building URIs (in HTML for example). This value
    * will be accessible via the {@link HTTPRequest#getContextPath()} method.
    *
-   * @param contextPath The context path for the server.
+   * @param contextPath The context path for the server. Must not be null.
    * @return This.
    */
   default T withContextPath(String contextPath) {
@@ -241,6 +241,11 @@ public interface Configurable<T extends Configurable<T>> {
    * Sets the maximum size of the HTTP request header. The request header includes the HTTP request line, and all HTTP
    * request headers, essentially everything except the request body. If this maximum limit is exceeded, the connection
    * will be closed. Defaults to 128 Kilobytes.
+   * <p>
+   * The same limit also bounds the extra data a chunked request body can carry. The chunk extensions on every chunk and
+   * the trailer section share one budget of this size for the whole body, separate from the request header. A body
+   * that goes over it in a chunk extension is answered with a 413, and one that goes over it in the trailer section is
+   * answered with a 431.
    * <p>
    * Set this to -1 to disable this limitation.
    *

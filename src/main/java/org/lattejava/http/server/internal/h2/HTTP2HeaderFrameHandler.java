@@ -67,12 +67,14 @@ public class HTTP2HeaderFrameHandler {
 
   public HTTP2Result handleNewStream(HTTP2Stream stream, HTTP2Frame.HeadersFrame f) {
     if (draining.getAsBoolean()) {
-      // RFC 9113 §4.3 requires decoding every header block to keep the HPACK dynamic table synchronized, even for a
-      // refused stream. The stream must not be registered at all while draining, so this refusal precedes stream.open().
-      try {
-        decoder.decode(f.data());
-      } catch (IOException e) {
-        return new HTTP2Result.ConnectionError(HTTP2ErrorCode.COMPRESSION_ERROR);
+      // The stream must not be registered at all while draining, so this refusal precedes stream.open(). Its ID is
+      // still recorded as seen: the peer may already have sent the rest of the request (DATA, trailers), and RFC 9113
+      // §6.8 has those frames ignored. Left unrecorded, the ID would still read as idle and the first of them would be
+      // a connection error that takes the in-flight streams down with it.
+      stream.refuse();
+      HTTP2Result result = handleIgnoredStream(f);
+      if (!(result instanceof HTTP2Result.Ok)) {
+        return result;
       }
       logger.log(Level.DEBUG, "Refusing stream [{0}] — connection is draining", stream.streamId());
       return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.REFUSED_STREAM);
@@ -83,6 +85,10 @@ public class HTTP2HeaderFrameHandler {
     List<HPACKDynamicTable.HeaderField> fields;
     try {
       fields = decoder.decode(f.data());
+    } catch (HTTP2FrameReader.HeaderListSizeException e) {
+      // RFC 9113 §10.5.1 — decoding stopped early, so the dynamic table is out of sync and the connection must close.
+      logger.log(Level.DEBUG, "Decoded header list too large on stream [{0}]: [{1}]", stream.streamId(), e.getMessage());
+      return new HTTP2Result.ConnectionError(HTTP2ErrorCode.ENHANCE_YOUR_CALM);
     } catch (IOException e) {
       // RFC 7541 §2.1 / RFC 9113 §4.3 — HPACK decode failure is a connection error, refused stream or not.
       logger.log(Level.DEBUG, "HPACK decode failed on stream [{0}]: [{1}]", stream.streamId(), e.getMessage());
@@ -90,45 +96,48 @@ public class HTTP2HeaderFrameHandler {
     }
 
     if (!opened) {
-      // MAX_CONCURRENT_STREAMS refusal. The block was still HPACK-decoded above — RFC 9113 §4.3 requires processing
-      // every header block to keep the shared dynamic table synchronized — but the fields are discarded.
-      logger.log(Level.DEBUG, "Refusing stream [{0}] — MAX_CONCURRENT_STREAMS cap reached", stream.streamId());
+      // Refused at the MAX_CONCURRENT_STREAMS cap, or because a server shutdown sealed the roster. The block was still
+      // HPACK-decoded above — RFC 9113 §4.3 requires processing every header block to keep the shared dynamic table
+      // synchronized — but the fields are discarded.
+      logger.log(Level.DEBUG, "Refusing stream [{0}] — MAX_CONCURRENT_STREAMS cap reached or the connection is closing", stream.streamId());
+      // A request that hasn't ended may already have its trailers in flight, and RFC 9113 §5.1 has those ignored. One
+      // that ended with this frame owes nothing more, so another HEADERS on its ID stays a reused stream ID.
+      if ((f.flags() & HTTP2Frame.FLAG_END_STREAM) == 0) {
+        stream.rememberReset();
+      }
       return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.REFUSED_STREAM);
     }
 
     // RFC 9113 §5.3.1 — a stream cannot depend on itself. Checked after the HPACK decode so the dynamic table stays
     // synchronized even though the request is rejected.
     if (f.priorityDependency() == stream.streamId()) {
-      stream.deregister();
+      stream.deregisterReset();
       return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
     }
 
     if (!HTTP2Tools.validateHeaders(fields, false)) {
-      stream.deregister();
+      stream.deregisterReset();
       return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
     }
 
-    HTTPRequest request = HTTP2Tools.buildRequest(fields, context, configuration.getContextPath(),
+    // A header value the request can't decode (e.g. an unknown charset) is not a malformed message in the RFC 9113
+    // §8.1.1 sense, so the stream is answered with a 400 response by its handler thread instead of being reset.
+    HTTPRequest request = new HTTPRequest(context, configuration.getContextPath(),
         listener.getCertificate() != null ? "https" : "http", listener.getPort(),
         socket.getInetAddress().getHostAddress());
+    BadRequestException rejection = HTTP2Tools.populateRequest(request, fields);
     stream.setRequest(request);
 
     // §8.1.2.6: track declared content-length for DATA frame validation.
     for (var field : fields) {
       if (field.name().equals("content-length")) {
         try {
-          long cl = Long.parseLong(field.value());
-          if (cl < 0) {
-            // RFC 9113 §8.1.2.6 — negative content-length is malformed; stream error PROTOCOL_ERROR.
-            logger.log(Level.DEBUG, "Negative content-length [{0}] on stream [{1}]", cl, stream.streamId());
-            stream.deregister();
-            return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
-          }
-          stream.setDeclaredContentLength(cl);
+          stream.setDeclaredContentLength(HTTPTools.parseContentLength(field.value()));
         } catch (NumberFormatException e) {
-          // RFC 9113 §8.1.2.6 — unparseable content-length is a stream error of type PROTOCOL_ERROR.
+          // RFC 9113 §8.1.2.6 — a content-length that isn't all digits (signed, negative, or unparseable) is a stream
+          // error of type PROTOCOL_ERROR.
           logger.log(Level.DEBUG, "Malformed content-length [{0}] on stream [{1}]", field.value(), stream.streamId());
-          stream.deregister();
+          stream.deregisterReset();
           return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
         }
         break;
@@ -143,7 +152,7 @@ public class HTTP2HeaderFrameHandler {
       }
     } catch (IllegalStateException e) {
       // RFC 9113 §8.1 — HEADERS received in a state where the stream cannot accept them is a stream error.
-      stream.deregister();
+      stream.deregisterReset();
       return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.STREAM_CLOSED);
     }
 
@@ -169,8 +178,24 @@ public class HTTP2HeaderFrameHandler {
 
     HTTPResponse response = new HTTPResponse();
     Thread.ofVirtual().name("h2-handler-" + stream.streamId()).start(new HTTP2HandlerDelegate(configuration,
-        connectionSendWindow, encoder, handlerThreads, peerSettings, request, response, stream, writer));
+        connectionSendWindow, encoder, handlerThreads, peerSettings, rejection, request, response, stream, writer));
     handledRequests.incrementAndGet();
+    return HTTP2Result.OK;
+  }
+
+  /**
+   * Decodes and discards a header block on a stream whose frames are ignored: one refused while the connection drains,
+   * or one the server reset. RFC 9113 §4.3 requires decoding every header block to keep the HPACK dynamic table
+   * synchronized, even when the block is discarded.
+   */
+  public HTTP2Result handleIgnoredStream(HTTP2Frame.HeadersFrame f) {
+    try {
+      decoder.decode(f.data());
+    } catch (HTTP2FrameReader.HeaderListSizeException e) {
+      return new HTTP2Result.ConnectionError(HTTP2ErrorCode.ENHANCE_YOUR_CALM);
+    } catch (IOException e) {
+      return new HTTP2Result.ConnectionError(HTTP2ErrorCode.COMPRESSION_ERROR);
+    }
     return HTTP2Result.OK;
   }
 
@@ -178,6 +203,10 @@ public class HTTP2HeaderFrameHandler {
     List<HPACKDynamicTable.HeaderField> fields;
     try {
       fields = decoder.decode(f.data());
+    } catch (HTTP2FrameReader.HeaderListSizeException e) {
+      // RFC 9113 §10.5.1 — decoding stopped early, so the dynamic table is out of sync and the connection must close.
+      logger.log(Level.DEBUG, "Decoded header list too large on stream [{0}]: [{1}]", stream.streamId(), e.getMessage());
+      return new HTTP2Result.ConnectionError(HTTP2ErrorCode.ENHANCE_YOUR_CALM);
     } catch (IOException e) {
       // RFC 7541 §2.1 / RFC 9113 §4.3 — HPACK decode failure is a connection error.
       logger.log(Level.DEBUG, "HPACK decode failed on stream [{0}]: [{1}]", stream.streamId(), e.getMessage());

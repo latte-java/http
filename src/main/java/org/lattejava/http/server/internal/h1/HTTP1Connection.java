@@ -43,7 +43,13 @@ public class HTTP1Connection extends BaseHTTPConnection {
 
   private final HTTPListenerConfiguration listener;
 
+  // The current request's body stream, or null for a bodyless request. Used to tell a truncated request body apart from
+  // other IO failures.
+  private volatile HTTPInputStream bodyInputStream;
+
   private long handledRequests;
+
+  private volatile boolean shuttingDown;
 
   private volatile State state;
 
@@ -131,6 +137,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
         if (request.hasBody()) {
           httpInputStream = new HTTPInputStream(configuration, request, inputStream, maximumContentLength);
           request.setInputStream(httpInputStream);
+          bodyInputStream = httpInputStream;
         } else {
           // Bodyless requests (the GET/HEAD common case): give the handler a zero-allocation empty stream so
           // readAllBytes() returns a shared empty byte[] instead of the JDK default's 16 KB-allocate-then-discard pattern.
@@ -138,6 +145,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
           // is false), so skipping the wrapper here is behaviour-preserving.
           httpInputStream = null;
           request.setInputStream(EmptyHTTPInputStream.INSTANCE);
+          bodyInputStream = null;
         }
 
         // Set the Connection response header as soon as possible
@@ -158,7 +166,10 @@ public class HTTP1Connection extends BaseHTTPConnection {
         // Handle the Expect request header. RFC 9110 §10.1.1 — server MUST respond 417 to any expectation it does not support; we only support 100-continue.
         String expect = request.getHeader(HTTPValues.Headers.Expect);
         if (expect != null) {
-          if (expect.equalsIgnoreCase(HTTPValues.Status.ContinueRequest)) {
+          if (expect.equalsIgnoreCase(HTTPValues.Status.ContinueRequest) && HTTPValues.Protocols.HTTTP1_0.equals(request.getProtocol())) {
+            // RFC 9110 §10.1.1 — a 100-continue expectation on an HTTP/1.0 request MUST be ignored (and §15.2 forbids a 1xx to an
+            // HTTP/1.0 client), so process the request as if the header were absent.
+          } else if (expect.equalsIgnoreCase(HTTPValues.Status.ContinueRequest)) {
             enterWritePhase();
 
             boolean doContinue = handleExpectContinue(request);
@@ -184,6 +195,16 @@ public class HTTP1Connection extends BaseHTTPConnection {
 
         // Transition to processing
         state = State.Process;
+
+        // shutdown() sets the flag and then reads the state, and this reads the flag after setting the state, so one of
+        // the two always sees the other. A shutdown that found this connection still reading has closed the socket, and
+        // the request must not be handled when its response can't be sent. Closing here leaves the request unprocessed,
+        // which is the same to the client as losing a race with an idle close.
+        if (shuttingDown) {
+          closeSocketOnly(CloseSocketReason.Expected);
+          return;
+        }
+
         logger.log(Level.TRACE, "[{0}] Set state [{1}]. Call the request handler.", Thread.currentThread().threadId(), state);
         try {
           configuration.getHandler().handle(request, response);
@@ -192,23 +213,17 @@ public class HTTP1Connection extends BaseHTTPConnection {
           // Clean up temporary files if instructed to do so.
           // - Note that this is using the request scoped configuration. It is possible for the request handler to disable
           //   deletion of temporary files on a request basis.
-          var multiPartProcessor = request.getMultiPartStreamProcessor();
-          if (multiPartProcessor.getMultiPartConfiguration().isDeleteTemporaryFiles()) {
-            var fileManager = multiPartProcessor.getMultipartFileManager();
-            for (var file : fileManager.getTemporaryFiles()) {
-              try {
-                logger.log(Level.DEBUG, "Delete temporary file [{0}]", file);
-                Files.deleteIfExists(file);
-              } catch (Exception e) {
-                logger.log(Level.ERROR, MessageFormat.format("Unable to delete temporary file. [{0}]", file), e);
-              }
-            }
-          }
+          request.getMultiPartStreamProcessor().deleteTemporaryFiles();
         }
 
         // Do this before we write the response preamble. The normal Keep-Alive check below will handle closing the socket.
         if (handledRequests >= configuration.getMaxRequestsPerConnection()) {
           logger.log(Level.TRACE, "[{0}] Maximum requests per connection has been reached. Turn off Keep-Alive.", Thread.currentThread().threadId());
+          response.setHeader(HTTPValues.Headers.Connection, HTTPValues.Connections.Close);
+        }
+
+        // The server is shutting down: finish this request, but tell the client the connection won't be reused.
+        if (shuttingDown) {
           response.setHeader(HTTPValues.Headers.Connection, HTTPValues.Connections.Close);
         }
 
@@ -224,6 +239,14 @@ public class HTTP1Connection extends BaseHTTPConnection {
 
         // Transition to Keep-Alive state and reset the SO timeout
         state = State.KeepAlive;
+
+        // shutdown() sets the flag and then reads the state, and this reads the flag after setting the state, so one of
+        // the two always sees the other and an idle connection can't outlive a shutdown that raced this transition.
+        if (shuttingDown) {
+          closeSocketOnly(CloseSocketReason.Expected);
+          return;
+        }
+
         int soTimeout = (int) configuration.getKeepAliveTimeoutDuration().toMillis();
         logger.log(Level.TRACE, "[{0}] Enter Keep-Alive state [{1}] Reset socket timeout [{2}].", Thread.currentThread().threadId(), state, soTimeout);
         socket.setSoTimeout(soTimeout);
@@ -283,9 +306,20 @@ public class HTTP1Connection extends BaseHTTPConnection {
       }
       closeSocketOnly(CloseSocketReason.Expected);
     } catch (IOException e) {
-      logger.log(Level.DEBUG, MessageFormat.format("[{0}] Closing socket with status [{1}]. An IO exception was thrown during processing. These are pretty common.", Thread.currentThread().threadId(), HTTPValues.Status.InternalServerError), e);
-      closeSocketOnError(response, HTTPValues.Status.InternalServerError);
+      if (truncatedRequestBody(e)) {
+        closeSocketOnTruncatedRequestBody(e);
+      } else {
+        logger.log(Level.DEBUG, MessageFormat.format("[{0}] Closing socket with status [{1}]. An IO exception was thrown during processing. These are pretty common.", Thread.currentThread().threadId(), HTTPValues.Status.InternalServerError), e);
+        closeSocketOnError(response, HTTPValues.Status.InternalServerError);
+      }
     } catch (Throwable e) {
+      // HTTPRequest.getBodyBytes() and getFormData() wrap the failed read in a BodyException, and a handler may wrap it
+      // in an exception of its own, so a truncated body also arrives here.
+      if (truncatedRequestBody(e)) {
+        closeSocketOnTruncatedRequestBody(e);
+        return;
+      }
+
       ExceptionHandlerContext context = new ExceptionHandlerContext(request, HTTPValues.Status.InternalServerError, e);
       try {
         configuration.getUnexpectedExceptionHandler().handle(context);
@@ -302,11 +336,21 @@ public class HTTP1Connection extends BaseHTTPConnection {
   }
 
   /**
-   * HTTP/1.1 has no graceful in-band shutdown signal; the connection is torn down by the socket close and thread
-   * interrupt that {@link HTTPServerAcceptorThread} performs at server shutdown. Intentionally a no-op.
+   * HTTP/1.1 has no in-band shutdown signal. A connection that is idle between requests, or whose request has not
+   * reached the handler yet, is closed now and that request is never handled. A request that is being processed
+   * finishes, its response carries {@code Connection: close}, and the connection closes after it. {@link HTTPServerAcceptorThread} waits for that up to
+   * the configured shutdown duration before interrupting the thread.
    */
   @Override
   public void shutdown() {
+    shuttingDown = true;
+    State current = state;
+    if (current == State.KeepAlive || current == State.Read) {
+      try {
+        socket.close();
+      } catch (IOException ignore) {
+      }
+    }
   }
 
   @Override
@@ -356,6 +400,15 @@ public class HTTP1Connection extends BaseHTTPConnection {
       // It is plausible that calling response.close() could throw an exception. We must ensure we close the socket.
       closeSocketOnly(CloseSocketReason.Unexpected);
     }
+  }
+
+  /**
+   * The client closed the connection before sending the whole request body. There is no one to answer and it isn't a
+   * server error, so close without writing a response.
+   */
+  private void closeSocketOnTruncatedRequestBody(Throwable e) {
+    logger.log(Level.DEBUG, "[{0}] Closing socket. The client closed the connection before sending the entire request body. Reason [{1}].", Thread.currentThread().threadId(), e.getMessage());
+    closeSocketOnly(CloseSocketReason.Expected);
   }
 
   private void closeSocketOnly(CloseSocketReason reason) {
@@ -458,6 +511,34 @@ public class HTTP1Connection extends BaseHTTPConnection {
     return request.getProtocol().equals(HTTPValues.Protocols.HTTTP1_1)
         ? !HTTPValues.Connections.Close.equalsIgnoreCase(connectionHeader)
         : HTTPValues.Connections.KeepAlive.equalsIgnoreCase(connectionHeader);
+  }
+
+  /**
+   * Tells a client that stopped sending its request body apart from a server error. The body stream has to say it was
+   * truncated, because the handler's own I/O can throw an {@link EOFException} that is a server error. The failure
+   * must also be that read, or wrap it, because a handler can fail for its own reasons on a request whose body
+   * happened to be truncated, and that failure is still reported.
+   *
+   * @param e The failure that ended the request.
+   * @return True if the failure is the read of a request body the client did not finish sending.
+   */
+  private boolean truncatedRequestBody(Throwable e) {
+    HTTPInputStream body = bodyInputStream;
+    if (body == null || !body.isTruncated()) {
+      return false;
+    }
+
+    // The depth limit guards against a cause chain that loops.
+    Throwable cause = e;
+    for (int depth = 0; cause != null && depth < 16; depth++) {
+      if (cause instanceof EOFException) {
+        return true;
+      }
+
+      cause = cause.getCause();
+    }
+
+    return false;
   }
 
   private enum CloseSocketReason {

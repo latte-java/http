@@ -9,8 +9,9 @@ import module java.base;
 import static org.lattejava.http.server.internal.h2.HTTP2Frame.*;
 
 /**
- * Writes HTTP/2 frames to an OutputStream. Owns the frame-write buffer (passed in by the caller, sized to 9 +
- * MAX_FRAME_SIZE). Single-threaded — instance must not be shared across threads.
+ * Writes HTTP/2 frames to an OutputStream. Owns the frame-write buffer, which the caller sizes when the connection
+ * starts. A frame larger than the buffer, sent after the peer raised its MAX_FRAME_SIZE, is written straight from its
+ * source. Single-threaded — instance must not be shared across threads.
  *
  * @author Daniel DeGroff
  */
@@ -19,9 +20,23 @@ public class HTTP2FrameWriter {
 
   private final OutputStream out;
 
+  private final IntSupplier peerMaxFrameSize;
+
+  /**
+   * Creates a writer that splits header blocks at the buffer's payload capacity.
+   */
   public HTTP2FrameWriter(OutputStream out, byte[] buffer) {
+    this(out, buffer, () -> buffer.length - 9);
+  }
+
+  /**
+   * @param peerMaxFrameSize The peer's current SETTINGS_MAX_FRAME_SIZE, read for each header block so a later SETTINGS
+   *                         change applies.
+   */
+  public HTTP2FrameWriter(OutputStream out, byte[] buffer, IntSupplier peerMaxFrameSize) {
     this.out = out;
     this.buffer = buffer;
+    this.peerMaxFrameSize = peerMaxFrameSize;
   }
 
   private static void writeInt32(byte[] dst, int off, int v) {
@@ -90,6 +105,13 @@ public class HTTP2FrameWriter {
     buffer[3] = (byte) type;
     buffer[4] = (byte) flags;
     writeInt32(buffer, 5, streamId & 0x7FFFFFFF);
+    if (9 + len > buffer.length) {
+      // The buffer was sized during the handshake. A peer that raises SETTINGS_MAX_FRAME_SIZE afterwards can receive
+      // frames larger than the buffer, so write the payload straight from the source instead of copying it in.
+      out.write(buffer, 0, 9);
+      out.write(src, srcOff, len);
+      return;
+    }
     System.arraycopy(src, srcOff, buffer, 9, len);
     out.write(buffer, 0, 9 + len);
   }
@@ -101,7 +123,9 @@ public class HTTP2FrameWriter {
    * ride on the first frame so the receiver applies them to the stream as a whole.
    */
   private void writeHeaderBlock(int callerFlags, int streamId, byte[] block) throws IOException {
-    int maxPayload = buffer.length - 9;
+    // RFC 9113 §4.2 — no frame may exceed the peer's SETTINGS_MAX_FRAME_SIZE, which can be smaller than our buffer when
+    // our own advertised maximum is larger.
+    int maxPayload = Math.min(buffer.length - 9, peerMaxFrameSize.getAsInt());
     if (block.length <= maxPayload) {
       writeFromBlock(HTTP2Frame.FRAME_TYPE_HEADERS, callerFlags | FLAG_END_HEADERS, streamId, block, 0, block.length);
       return;

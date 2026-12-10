@@ -49,7 +49,7 @@ public class HTTP1ConfigurationTest extends BaseTest {
   public Object[][] acceptedValues() {
     return new Object[][]{
         // Setting, a value at the edge of its accepted range
-        {ChunkedBufferSize, 1025},
+        {ChunkedBufferSize, 1024},
         {MaxRequestChunkSize, 1},
         {MaxRequestChunkSize, 0x0FFFFFFF},
         {MaxResponseChunkSize, 128}

@@ -56,7 +56,6 @@ public class HTTP2DataFrameHandler {
             // its body at all (stuck or buggy), the per-stream pipe fills and blocking the reader thread would freeze
             // every other stream on this connection. Cancel the offending stream instead.
             logger.log(Level.DEBUG, "h2 handler on stream [{0}] did not consume body within [{1}ms]; sending RST_STREAM(CANCEL)", stream.streamId(), timeoutMs);
-            stream.deregister();
             return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.CANCEL);
           }
         } catch (InterruptedException e) {

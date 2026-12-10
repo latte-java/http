@@ -185,19 +185,43 @@ public final class HTTP2Tools {
   public static HTTPRequest buildRequest(List<HPACKDynamicTable.HeaderField> fields, HTTPContext context,
                                          String contextPath, String scheme, int port, String remoteAddress) {
     HTTPRequest req = new HTTPRequest(context, contextPath, scheme, port, remoteAddress);
+    BadRequestException rejection = populateRequest(req, fields);
+    if (rejection != null) {
+      throw rejection;
+    }
+    return req;
+  }
+
+  /**
+   * Applies decoded header fields to a request. A header value the request can't decode (e.g. a {@code Content-Type}
+   * with an unknown charset) does not stop the remaining fields from being applied, so the caller still has a complete
+   * request to answer with an error response.
+   *
+   * @param req    The request to populate.
+   * @param fields The decoded header fields.
+   * @return The first header decoding failure, or null if every field was applied cleanly.
+   */
+  public static BadRequestException populateRequest(HTTPRequest req, List<HPACKDynamicTable.HeaderField> fields) {
+    BadRequestException rejection = null;
     req.setProtocol("HTTP/2.0");
     for (var field : fields) {
       String name = field.name();
       String value = field.value();
-      switch (name) {
-        case ":method" -> req.setMethod(HTTPMethod.of(value));
-        case ":path" -> req.setPath(value); // setPath handles query-string splitting internally
-        case ":scheme" -> {
-        } // Scheme arrives as a parameter (derived by the caller from the listener's TLS state); pseudo-header recorded but not applied
-        case ":authority" -> req.addHeader("Host", value);
-        default -> req.addHeader(name, value);
+      try {
+        switch (name) {
+          case ":method" -> req.setMethod(HTTPMethod.of(value));
+          case ":path" -> req.setPath(value); // setPath handles query-string splitting internally
+          case ":scheme" -> {
+          } // Scheme arrives as a parameter (derived by the caller from the listener's TLS state); pseudo-header recorded but not applied
+          case ":authority" -> req.addHeader("Host", value);
+          default -> req.addHeader(name, value);
+        }
+      } catch (BadRequestException e) {
+        if (rejection == null) {
+          rejection = e;
+        }
       }
     }
-    return req;
+    return rejection;
   }
 }

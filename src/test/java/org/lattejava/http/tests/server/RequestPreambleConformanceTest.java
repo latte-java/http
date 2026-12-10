@@ -5,6 +5,7 @@
 package org.lattejava.http.tests.server;
 
 import module java.base;
+import module org.lattejava.http;
 import module org.testng;
 
 import static org.testng.Assert.*;
@@ -48,6 +49,52 @@ public class RequestPreambleConformanceTest extends BaseSocketTest {
         \r
         """
     ).expectResponseSubstring("HTTP/1.1 200 ");
+  }
+
+  @Test
+  public void method_is_case_sensitive() throws Exception {
+    // Use case: The method token reaches the handler exactly as sent, so a lowercase method isn't treated as the
+    // standard uppercase method.
+    // Spec: RFC 9110 §9.1.
+    var method = new AtomicReference<HTTPMethod>();
+    withRequest("""
+        get / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Length: 0\r
+        \r
+        """
+    ).withHandler((req, res) -> {
+      method.set(req.getMethod());
+      res.setStatus(200);
+    }).expectResponseSubstring("HTTP/1.1 200 ");
+    assertEquals(method.get().name(), "get");
+    assertFalse(method.get().is(HTTPMethod.GET));
+
+    // Standard names still resolve to the shared constants.
+    assertSame(HTTPMethod.of("GET"), HTTPMethod.GET);
+  }
+
+  @Test
+  public void empty_method_rejected() throws Exception {
+    // Use case: A request line that starts with a space has no method, so it is rejected with 400 before the handler
+    // runs.
+    var handlerCalled = new AtomicBoolean(false);
+    withRequest("""
+         / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Length: 0\r
+        \r
+        """
+    ).withHandler((_, res) -> {
+      handlerCalled.set(true);
+      res.setStatus(200);
+    }).expectResponse("""
+        HTTP/1.1 400 \r
+        connection: close\r
+        content-length: 0\r
+        \r
+        """);
+    assertFalse(handlerCalled.get());
   }
 
   @Test

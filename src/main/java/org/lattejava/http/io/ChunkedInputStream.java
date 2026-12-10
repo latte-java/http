@@ -32,6 +32,12 @@ public class ChunkedInputStream extends InputStream {
   // See docs/design/2026-04-20-audit.md Vuln 2.
   private static final int MaxHeaderSizeHexLength = 7;
 
+  private static final Set<ChunkedBodyState> ChunkExtensionStates = EnumSet.of(ChunkedBodyState.ChunkExtensionBWS,
+      ChunkedBodyState.ChunkExtensionStart, ChunkedBodyState.ChunkExtensionName, ChunkedBodyState.ChunkExtensionNameBWS,
+      ChunkedBodyState.ChunkExtensionValueSep, ChunkedBodyState.ChunkExtensionValue,
+      ChunkedBodyState.ChunkExtensionQuotedValue, ChunkedBodyState.ChunkExtensionQuotedPair,
+      ChunkedBodyState.ChunkExtensionQuotedValueEnd);
+
   private final byte[] b1 = new byte[1];
 
   private final byte[] buffer;
@@ -41,6 +47,8 @@ public class ChunkedInputStream extends InputStream {
   private final StringBuilder headerSizeHex = new StringBuilder();
 
   private final int maxChunkSize;
+
+  private final int maxMetadataSize;
 
   private int bufferIndex;
 
@@ -52,14 +60,41 @@ public class ChunkedInputStream extends InputStream {
 
   private int chunkSize;
 
+  private int metadataBytes;
+
   private ChunkedBodyState state = ChunkedBodyState.ChunkSize;
 
   private Map<String, List<String>> trailers;
 
+  /**
+   * Creates a chunked input stream with no limit on the size of chunk extensions and trailers.
+   *
+   * @param delegate     The stream to read the chunked body from.
+   * @param bufferSize   The size of the read buffer.
+   * @param maxChunkSize The maximum size of a single chunk.
+   */
   public ChunkedInputStream(PushbackInputStream delegate, int bufferSize, int maxChunkSize) {
+    this(delegate, bufferSize, maxChunkSize, -1);
+  }
+
+  /**
+   * Creates a chunked input stream.
+   *
+   * @param delegate        The stream to read the chunked body from.
+   * @param bufferSize      The size of the read buffer.
+   * @param maxChunkSize    The maximum size of a single chunk.
+   * @param maxMetadataSize The maximum number of bytes of chunk extensions and trailer section combined, across the
+   *                        whole body, or -1 for no limit. Neither counts toward the body size, so this keeps them from
+   *                        growing without bound. Exceeding it in a chunk extension throws a
+   *                        {@link ContentTooLargeException}, since extensions are part of the body, and exceeding it in
+   *                        the trailer section throws a {@link RequestHeadersTooLargeException}, since trailers are
+   *                        fields.
+   */
+  public ChunkedInputStream(PushbackInputStream delegate, int bufferSize, int maxChunkSize, int maxMetadataSize) {
     this.delegate = delegate;
     this.buffer = new byte[bufferSize];
     this.maxChunkSize = maxChunkSize;
+    this.maxMetadataSize = maxMetadataSize;
   }
 
   public Map<String, List<String>> getTrailers() {
@@ -158,7 +193,12 @@ public class ChunkedInputStream extends InputStream {
           int remainingInBuffer = bufferLength - bufferIndex;
           lengthToCopy = Math.min(Math.min(chunkBytesRemaining, remainingInBuffer), dEnd - dIndex);
         } else {
-          // Nothing to do, continue to the next state.
+          // Nothing to do, continue to the next state. Chunk extensions are parsed and discarded, but they still count
+          // toward the metadata limit so an endless extension can't hold the request open.
+          if (ChunkExtensionStates.contains(nextState)) {
+            countMetadataBytes(1, false);
+          }
+
           state = nextState;
           bufferIndex++;
           continue;
@@ -192,7 +232,7 @@ public class ChunkedInputStream extends InputStream {
     // The FSM guarantees a non-empty token name; case-fold for lookup and storage.
     String lower = HTTPTools.asciiLowerCase(name);
     if (HTTPValues.ForbiddenTrailers.Names.contains(lower)) {
-      // RFC 9110 §6.5.2 forbidden trailers are silently dropped.
+      // RFC 9110 §6.5.1 forbidden trailers are silently dropped.
       return;
     }
 
@@ -218,11 +258,24 @@ public class ChunkedInputStream extends InputStream {
         }
       }
 
-      bufferIndex += parser.feed(buffer, bufferIndex, bufferLength - bufferIndex, consumer);
+      int consumed = parser.feed(buffer, bufferIndex, bufferLength - bufferIndex, consumer);
+      bufferIndex += consumed;
+      countMetadataBytes(consumed, true);
     }
 
     // Anything past the trailer section's terminating CRLF belongs to the next message; push it back to the delegate.
     pushBackOverReadBytes();
+  }
+
+  private void countMetadataBytes(int count, boolean trailers) {
+    metadataBytes += count;
+    if (maxMetadataSize != -1 && metadataBytes > maxMetadataSize) {
+      String detailedMessage = "The maximum size of the chunk extensions and trailers in a chunked request body has been exceeded. The maximum size is [" + maxMetadataSize + "] bytes.";
+      if (trailers) {
+        throw new RequestHeadersTooLargeException(maxMetadataSize, detailedMessage);
+      }
+      throw new ContentTooLargeException(maxMetadataSize, detailedMessage);
+    }
   }
 
   private void pushBackOverReadBytes() {
@@ -236,12 +289,34 @@ public class ChunkedInputStream extends InputStream {
   }
 
 
+  /**
+   * Parser states for a chunked body. Chunk extensions follow RFC 9112 §7.1.1:
+   * {@code chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )} where
+   * {@code chunk-ext-val = token / quoted-string}. Extensions are validated and discarded.
+   */
   public enum ChunkedBodyState {
+    /**
+     * Whitespace (BWS) after the chunk size or an extension, which must be followed by {@code ;}.
+     */
+    ChunkExtensionBWS {
+      @Override
+      public ChunkedBodyState next(byte ch, long length, long bytesRead) {
+        if (ch == ';') {
+          return ChunkExtensionStart;
+        } else if (isWhitespace(ch)) {
+          return ChunkExtensionBWS;
+        }
+
+        throw HTTPTools.makeParseException(ch, this);
+      }
+    },
     ChunkExtensionStart {
       @Override
       public ChunkedBodyState next(byte ch, long length, long bytesRead) {
         if (ch == '\r') {
           return ChunkExtensionCR;
+        } else if (isWhitespace(ch)) {
+          return ChunkExtensionStart;
         } else if (HTTPTools.isTokenCharacter(ch)) {
           return ChunkExtensionName;
         }
@@ -258,8 +333,27 @@ public class ChunkedInputStream extends InputStream {
           return ChunkExtensionValueSep;
         } else if (ch == ';') {
           return ChunkExtensionStart;
+        } else if (isWhitespace(ch)) {
+          return ChunkExtensionNameBWS;
         } else if (HTTPTools.isTokenCharacter(ch)) {
           return ChunkExtensionName;
+        }
+
+        throw HTTPTools.makeParseException(ch, this);
+      }
+    },
+    /**
+     * Whitespace (BWS) after an extension name, which must be followed by {@code =} or {@code ;}.
+     */
+    ChunkExtensionNameBWS {
+      @Override
+      public ChunkedBodyState next(byte ch, long length, long bytesRead) {
+        if (ch == '=') {
+          return ChunkExtensionValueSep;
+        } else if (ch == ';') {
+          return ChunkExtensionStart;
+        } else if (isWhitespace(ch)) {
+          return ChunkExtensionNameBWS;
         }
 
         throw HTTPTools.makeParseException(ch, this);
@@ -272,6 +366,10 @@ public class ChunkedInputStream extends InputStream {
           return ChunkExtensionCR;
         } else if (ch == ';') {
           return ChunkExtensionStart;
+        } else if (ch == '"') {
+          return ChunkExtensionQuotedValue;
+        } else if (isWhitespace(ch)) {
+          return ChunkExtensionValueSep;
         } else if (HTTPTools.isTokenCharacter(ch)) {
           return ChunkExtensionValue;
         }
@@ -286,8 +384,56 @@ public class ChunkedInputStream extends InputStream {
           return ChunkExtensionCR;
         } else if (ch == ';') {
           return ChunkExtensionStart;
+        } else if (isWhitespace(ch)) {
+          return ChunkExtensionBWS;
         } else if (HTTPTools.isTokenCharacter(ch)) {
           return ChunkExtensionValue;
+        }
+
+        throw HTTPTools.makeParseException(ch, this);
+      }
+    },
+    /**
+     * Inside a quoted-string extension value: {@code qdtext = HTAB / SP / %x21 / %x23-5B / %x5D-7E / obs-text}.
+     */
+    ChunkExtensionQuotedValue {
+      @Override
+      public ChunkedBodyState next(byte ch, long length, long bytesRead) {
+        int b = ch & 0xFF;
+        if (b == '"') {
+          return ChunkExtensionQuotedValueEnd;
+        } else if (b == '\\') {
+          return ChunkExtensionQuotedPair;
+        } else if (b == '\t' || (b >= 0x20 && b != 0x7F)) {
+          return ChunkExtensionQuotedValue;
+        }
+
+        throw HTTPTools.makeParseException(ch, this);
+      }
+    },
+    /**
+     * The character after a backslash in a quoted-string: {@code quoted-pair = "\" ( HTAB / SP / VCHAR / obs-text )}.
+     */
+    ChunkExtensionQuotedPair {
+      @Override
+      public ChunkedBodyState next(byte ch, long length, long bytesRead) {
+        int b = ch & 0xFF;
+        if (b == '\t' || (b >= 0x20 && b != 0x7F)) {
+          return ChunkExtensionQuotedValue;
+        }
+
+        throw HTTPTools.makeParseException(ch, this);
+      }
+    },
+    ChunkExtensionQuotedValueEnd {
+      @Override
+      public ChunkedBodyState next(byte ch, long length, long bytesRead) {
+        if (ch == '\r') {
+          return ChunkExtensionCR;
+        } else if (ch == ';') {
+          return ChunkExtensionStart;
+        } else if (isWhitespace(ch)) {
+          return ChunkExtensionBWS;
         }
 
         throw HTTPTools.makeParseException(ch, this);
@@ -314,6 +460,8 @@ public class ChunkedInputStream extends InputStream {
           return ChunkSizeCR;
         } else if (ch == ';') {
           return ChunkExtensionStart;
+        } else if (isWhitespace(ch)) {
+          return ChunkExtensionBWS;
         } else if (HTTPTools.isHexadecimalCharacter(ch)) {
           return ChunkSize;
         }
@@ -418,6 +566,10 @@ public class ChunkedInputStream extends InputStream {
         }
       }
     };
+
+    private static boolean isWhitespace(byte ch) {
+      return ch == ' ' || ch == '\t';
+    }
 
     public abstract ChunkedInputStream.ChunkedBodyState next(byte ch, long length, long bytesRead);
   }

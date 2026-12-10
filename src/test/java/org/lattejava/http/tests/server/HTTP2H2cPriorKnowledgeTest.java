@@ -78,6 +78,32 @@ public class HTTP2H2cPriorKnowledgeTest extends BaseTest {
   }
 
   @Test
+  public void h2c_prior_knowledge_refused_when_http2_disabled() throws Exception {
+    // Use case: A sniffing cleartext listener with HTTP/2 disabled closes a connection that opens with the HTTP/2
+    // preface instead of answering with HTTP/2 SETTINGS.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0)
+        .withSniffProtocolVersion(true)
+        .withHTTP2Enabled(false);
+    try (var server = makeServer("http", (_, res) -> res.setStatus(200), listener).start();
+         var sock = new Socket("127.0.0.1", server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      out.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes());
+      out.write(new byte[]{0, 0, 0, 0x4, 0, 0, 0, 0, 0});
+      out.flush();
+
+      // The preface is not a parseable HTTP/1.1 request, so the HTTP/1.1 worker closes without writing anything.
+      var received = new ByteArrayOutputStream();
+      try {
+        sock.getInputStream().transferTo(received);
+      } catch (SocketException e) {
+        // A reset is also a close with nothing written.
+      }
+      assertEquals(received.size(), 0, "Expected the connection to close without a response but got [" + received + "]");
+    }
+  }
+
+  @Test
   public void h2_preface_on_non_sniff_cleartext_listener_is_dropped() throws Exception {
     // Use case: The HTTP/2 preface sent to a cleartext listener without protocol sniffing is closed without any
     // response bytes and the handler never runs.

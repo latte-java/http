@@ -97,10 +97,12 @@ public class HTTP11SocketTest extends BaseSocketTest {
     return new Object[][]{
         {";foo=bar"},          // Single extension
         {";foo"},              // Single extension, no value
-        {";foo="},             // Single extension, no value, with =
+        {";foo=\"\""},         // Single extension, empty quoted value
         {";foo=bar;bar=baz"},  // Two extensions
-        {";foo=bar;bar="},     // Two extensions, second no value
-        {";foo=bar;bar"},      // Two extensions, second no value, with =
+        {";foo=bar;bar"},      // Two extensions, second no value
+        {";"},                 // No name. Looser than RFC 9112 §7.1.1, pinned in ChunkedInputStreamTest.
+        {";foo="},             // Single extension, = with no value. Looser than the RFC as well.
+        {";foo=bar;bar="},     // Two extensions, second has = with no value. Looser than the RFC as well.
     };
   }
 
@@ -427,6 +429,26 @@ public class HTTP11SocketTest extends BaseSocketTest {
   }
 
   @Test
+  public void content_type_with_unknown_charset() throws Exception {
+    // Use case: A Content-Type with an unknown charset gets a 400 and the connection is closed.
+    // Other servers such as Jetty and Tomcat are more lenient: they accept the request and only fail or fall back when
+    // the body is decoded. No spec requires the 400, so this could be relaxed.
+    withRequest("""
+        POST / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Type: text/plain; charset=bogus\r
+        Content-Length: {contentLength}\r
+        \r
+        {body}"""
+    ).expectResponse("""
+        HTTP/1.1 400 \r
+        connection: close\r
+        content-length: 0\r
+        \r
+        """);
+  }
+
+  @Test
   public void duplicate_cookie_name_first_wins() throws Exception {
     // Use case: Two cookies with the same name in one Cookie header reach the handler in the order sent, and the first
     // is the one returned for that name.
@@ -488,6 +510,67 @@ public class HTTP11SocketTest extends BaseSocketTest {
     assertEquals(first.get(), "first");
     assertEquals(all.get(), List.of("first", "second"));
     assertEquals(headerValues.get(), List.of("session=first; theme=dark", "session=second"));
+  }
+
+  @Test
+  public void multipart_without_boundary_body_not_parsed() throws Exception {
+    // Use case: A multipart Content-Type with no boundary is served normally when the handler never parses the body as
+    // form data.
+    withRequest("""
+        POST / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Type: multipart/form-data\r
+        Content-Length: {contentLength}\r
+        \r
+        {body}"""
+    ).expectResponse("""
+        HTTP/1.1 200 \r
+        connection: keep-alive\r
+        content-length: 0\r
+        \r
+        """);
+  }
+
+  @Test
+  public void multipart_without_boundary_body_parsed() throws Exception {
+    // Use case: A multipart Content-Type with no boundary gets a 400 and the connection is closed when the handler
+    // parses the body as form data.
+    withRequest("""
+        POST / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Type: multipart/form-data\r
+        Content-Length: {contentLength}\r
+        \r
+        {body}"""
+    ).withHandler((req, res) -> {
+      req.getFormData();
+      res.setStatus(200);
+    }).expectResponse("""
+        HTTP/1.1 400 \r
+        connection: close\r
+        content-length: 0\r
+        \r
+        """);
+  }
+
+  @Test
+  public void signed_content_length() throws Exception {
+    // Use case: A Content-Length with a sign character isn't all digits, so the request is rejected with 400 and the
+    // connection is closed.
+    // Spec: RFC 9110 §8.6.
+    withRequest("""
+        GET / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Type: plain/text\r
+        Content-Length: +{contentLength}\r
+        \r
+        {body}"""
+    ).expectResponse("""
+        HTTP/1.1 400 \r
+        connection: close\r
+        content-length: 0\r
+        \r
+        """);
   }
 
   @Test(invocationCount = 100)

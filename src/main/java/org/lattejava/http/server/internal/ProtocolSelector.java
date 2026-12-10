@@ -63,9 +63,9 @@ public class ProtocolSelector {
       sslSocket.startHandshake();
       negotiated = "h2".equals(sslSocket.getApplicationProtocol()) ? Version.h2 : Version.h1;
     } else {
-      // Cleartext has no ALPN. An h2c prior-knowledge listener permits either protocol — the preface decides — while
-      // any other cleartext listener is HTTP/1.1 only.
-      negotiated = listener.isSniffProtocolVersion() ? Version.unknown : Version.h1;
+      // Cleartext has no ALPN. An h2c prior-knowledge listener with HTTP/2 enabled permits either protocol — the preface
+      // decides — while any other cleartext listener is HTTP/1.1 only.
+      negotiated = listener.isSniffProtocolVersion() && listener.isHTTP2Enabled() ? Version.unknown : Version.h1;
     }
 
     // 2. Sniff the first bytes for the HTTP/2 connection preface. Reading runs through throughput accounting (so a
