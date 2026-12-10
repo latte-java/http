@@ -232,7 +232,7 @@ public class ChunkedInputStream extends InputStream {
     // The FSM guarantees a non-empty token name; case-fold for lookup and storage.
     String lower = HTTPTools.asciiLowerCase(name);
     if (HTTPValues.ForbiddenTrailers.Names.contains(lower)) {
-      // RFC 9110 §6.5.2 forbidden trailers are silently dropped.
+      // RFC 9110 §6.5.1 forbidden trailers are silently dropped.
       return;
     }
 
@@ -310,12 +310,14 @@ public class ChunkedInputStream extends InputStream {
         throw HTTPTools.makeParseException(ch, this);
       }
     },
+    /**
+     * After the {@code ;} that starts an extension. The name is a token, so it can't be empty: only BWS and the first
+     * character of the name are allowed here.
+     */
     ChunkExtensionStart {
       @Override
       public ChunkedBodyState next(byte ch, long length, long bytesRead) {
-        if (ch == '\r') {
-          return ChunkExtensionCR;
-        } else if (isWhitespace(ch)) {
+        if (isWhitespace(ch)) {
           return ChunkExtensionStart;
         } else if (HTTPTools.isTokenCharacter(ch)) {
           return ChunkExtensionName;
@@ -359,14 +361,14 @@ public class ChunkedInputStream extends InputStream {
         throw HTTPTools.makeParseException(ch, this);
       }
     },
+    /**
+     * After the {@code =} of an extension. A value is a token or a quoted-string, so an unquoted value can't be empty:
+     * only BWS, an opening quote and the first character of a token are allowed here.
+     */
     ChunkExtensionValueSep {
       @Override
       public ChunkedBodyState next(byte ch, long length, long bytesRead) {
-        if (ch == '\r') {
-          return ChunkExtensionCR;
-        } else if (ch == ';') {
-          return ChunkExtensionStart;
-        } else if (ch == '"') {
+        if (ch == '"') {
           return ChunkExtensionQuotedValue;
         } else if (isWhitespace(ch)) {
           return ChunkExtensionValueSep;

@@ -79,13 +79,25 @@ public class ChunkedInputStreamTest {
         {"3;foo=\"a\"b", "ChunkExtensionQuotedValueEnd"},  // characters after the closing quote
         {"3 ", "ChunkExtensionBWS"},                   // whitespace after the size without an extension
         {"3;foo ", "ChunkExtensionNameBWS"},           // whitespace after a name without = or ;
+        {"3;", "ChunkExtensionStart"},                 // no name after the separator
+        {"3; ", "ChunkExtensionStart"},                // only whitespace after the separator
+        {"3;;foo", "ChunkExtensionStart"},             // an empty name before another extension
+        {"3;foo;", "ChunkExtensionStart"},             // an empty name after another extension
+        {"3;foo=bar;", "ChunkExtensionStart"},         // an empty name after an extension with a value
+        {"3;=bar", "ChunkExtensionStart"},             // a value without a name
+        {"3;foo=", "ChunkExtensionValueSep"},          // no value after the equals
+        {"3;foo= ", "ChunkExtensionValueSep"},         // only whitespace after the equals
+        {"3;foo=;bar", "ChunkExtensionValueSep"},      // an empty value before another extension
+        {"3;foo;bar=", "ChunkExtensionValueSep"},      // an empty value on a later extension
     };
   }
 
   @Test(dataProvider = "invalidChunkExtensions")
   public void invalidChunkExtension(String sizeLine, String expectedState) {
-    // Use case: A chunk extension containing a character the extension grammar does not allow is rejected as a parse
-    // error raised by the state that saw the character.
+    // Use case: A chunk extension the extension grammar does not allow, whether it holds a character that isn't
+    // allowed or has an empty name or an empty unquoted value, is rejected as a parse error raised by the state that
+    // saw the offending character.
+    // Spec: RFC 9112 §7.1.1.
     var e = expectThrows(ParseException.class, () -> newStream(sizeLine + "\r\nABC\r\n0\r\n\r\n").readAllBytes());
     assertEquals(e.getState(), expectedState);
   }
@@ -103,42 +115,28 @@ public class ChunkedInputStreamTest {
 
   @Test
   public void chunkExtensions() throws Exception {
-    // Test extensions
-    // - We do not support these, but we need to be able to ignore them w/out puking.
-    //
-    // ;foo=bar          Single extension
-    // ;foo=             Single extension, no value
-    // ;foo              Single extension, no value, no equals
-    // ;foo;bar          Two extensions, no values, no equals
-    // ;foo;bar=         Two extensions, no values
-    // ;foo;bar=baz      Two extensions, one value, one equals
-    // ;foo=;bar=baz     Two extensions, one value, one equals
-    // ;foo=bar;bar=baz  Two extensions, two values
-    // ;                 No extension, only a separator. Not sure if this is valid, but we should be able to ignore it.
-    // 0;foo=bar;bar     Extensions on the final 0 chunk
+    // Use case: Chunk extensions with and without token values, alone and in sequence, on data chunks and on the last
+    // chunk, are accepted and discarded so the body is read intact.
+    // Spec: RFC 9112 §7.1.1.
     withBody(
         """
             3;foo=bar\r
             Hi \r
-            4;foo=\r
+            4;foo\r
             mom!\r
-            3;foo\r
+            3;foo;bar\r
              Lo\r
-            2;foo;bar\r
+            2;foo;bar=baz\r
             ok\r
-            1;foo;bar=\r
-             \r
-            1;foo;bar=baz\r
-            n\r
             2;foo=bar;baz\r
-            o \r
-            3;foo=bar;bar=baz\r
-            ext\r
-            2;\r
+             n\r
+            5;foo=bar;bar=baz\r
+            o ext\r
+            2;a;b;c=d;e\r
             en\r
             4\r
             sion\r
-            2;\r
+            2;foo="";bar\r
             s!\r
             0;foo=bar;bar\r
             \r
