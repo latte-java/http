@@ -55,9 +55,16 @@ public class HTTPResponseTrailersAPITest extends BaseTest {
 
   @Test(dataProvider = "forbiddenNames")
   public void forbidden_name_throws(String name) {
+    // Use case: A field that must not be sent as a trailer is rejected by both setters, with a message that names the
+    // field and the section of the specification that limits trailers.
+    // Spec: RFC 9110 §6.5.1.
     HTTPResponse res = new HTTPResponse();
-    expectThrows(IllegalArgumentException.class, () -> res.setTrailer(name, "x"));
-    expectThrows(IllegalArgumentException.class, () -> res.addTrailer(name, "x"));
+    String message = "Header name [" + name + "] is forbidden as a trailer per RFC 9110 §6.5.1";
+    var e = expectThrows(IllegalArgumentException.class, () -> res.setTrailer(name, "x"));
+    assertEquals(e.getMessage(), message);
+    e = expectThrows(IllegalArgumentException.class, () -> res.addTrailer(name, "x"));
+    assertEquals(e.getMessage(), message);
+    assertFalse(res.hasTrailers());
   }
 
   @Test
@@ -93,5 +100,24 @@ public class HTTPResponseTrailersAPITest extends BaseTest {
     expectThrows(UnsupportedOperationException.class, () -> res.getTrailers().put("x-other", new ArrayList<>(List.of("a\r\nb"))));
     expectThrows(UnsupportedOperationException.class, () -> res.getTrailers().get("x-checksum").add("a\r\nb"));
     assertEquals(res.getTrailers(), Map.of("x-checksum", List.of("abc")));
+  }
+
+  @Test
+  public void trailers_are_a_snapshot() {
+    // Use case: The trailers returned to a caller are a copy taken at that moment. Trailers added or replaced
+    // afterward don't appear in it, and a new call returns them.
+    HTTPResponse res = new HTTPResponse();
+    res.addTrailer("X-Stat", "1");
+    res.setTrailer("X-Checksum", "abc");
+    Map<String, List<String>> before = res.getTrailers();
+
+    // Append a value, replace a value and add a new field.
+    res.addTrailer("X-Stat", "2");
+    res.setTrailer("X-Checksum", "def");
+    res.addTrailer("X-Other", "z");
+
+    assertEquals(before, Map.of("x-stat", List.of("1"), "x-checksum", List.of("abc")));
+    assertEquals(res.getTrailers(),
+        Map.of("x-stat", List.of("1", "2"), "x-checksum", List.of("def"), "x-other", List.of("z")));
   }
 }

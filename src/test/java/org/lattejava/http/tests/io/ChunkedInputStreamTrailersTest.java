@@ -40,7 +40,7 @@ public class ChunkedInputStreamTrailersTest {
 
   @Test
   public void forbidden_trailer_names_silently_dropped() throws Exception {
-    // RFC 9110 §6.5.2: framing/auth/etc. headers are forbidden as trailers. ChunkedInputStream silently drops them.
+    // RFC 9110 §6.5.1: framing/auth/etc. headers are forbidden as trailers. ChunkedInputStream silently drops them.
     String wire = "5\r\nhello\r\n0\r\n" +
         "Content-Length: 100\r\n" +     // forbidden — framing
         "Authorization: secret\r\n" +    // forbidden — auth

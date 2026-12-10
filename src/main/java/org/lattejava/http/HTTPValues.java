@@ -157,7 +157,7 @@ public final class HTTPValues {
 
   public static final class ForbiddenTrailers {
     /**
-     * RFC 9110 §6.5.2 forbids any trailer field that affects message framing, routing, authentication, request
+     * RFC 9110 §6.5.1 forbids any trailer field that affects message framing, routing, authentication, request
      * modifiers, response control, caching, payload processing, or connection management. Lowercased; lookups must
      * lowercase the candidate name.
      */

@@ -94,7 +94,7 @@ public class HTTPResponse {
   }
 
   /**
-   * Adds a single trailer field to be emitted after the response body. Forbidden trailers (per RFC 9110 §6.5), names
+   * Adds a single trailer field to be emitted after the response body. Forbidden trailers (per RFC 9110 §6.5.1), names
    * that aren't tokens, and values containing CR, LF, or NUL are rejected with {@link IllegalArgumentException}.
    * Trailers are emitted only if the client signaled support via {@code TE: trailers}
    * ({@link HTTPRequest#acceptsTrailers()}).
@@ -459,20 +459,26 @@ public class HTTPResponse {
   }
 
   /**
-   * @return An unmodifiable view of all response trailers added via {@link #addTrailer(String, String)}. Returns an
-   *     empty map if no trailers were added.
+   * Returns a copy of the response trailers as they are when this is called. The map and its lists are unmodifiable.
+   * Trailers added or replaced afterward with {@link #addTrailer(String, String)} or
+   * {@link #setTrailer(String, String)} are not reflected in a map that was already returned. Call this again to see
+   * them.
+   *
+   * @return An unmodifiable snapshot of the response trailers, keyed by lower-case field name. An empty map if no
+   *     trailers were added.
    */
   public Map<String, List<String>> getTrailers() {
     if (trailers == null) {
       return Map.of();
     }
 
-    // Trailer validation happens in addTrailer/setTrailer, so the view must not let callers add unvalidated values.
-    var view = new HashMap<String, List<String>>(trailers.size());
+    // Trailer validation happens in addTrailer/setTrailer, so callers must not be able to add unvalidated values. The
+    // lists are copied as well, so that a later addTrailer doesn't show up in a map that was already returned.
+    var snapshot = new HashMap<String, List<String>>(trailers.size());
     for (var entry : trailers.entrySet()) {
-      view.put(entry.getKey(), Collections.unmodifiableList(entry.getValue()));
+      snapshot.put(entry.getKey(), List.copyOf(entry.getValue()));
     }
-    return Collections.unmodifiableMap(view);
+    return Collections.unmodifiableMap(snapshot);
   }
 
   /**
@@ -730,7 +736,7 @@ public class HTTPResponse {
 
   private void validateTrailer(String name, String value) {
     if (HTTPValues.ForbiddenTrailers.Names.contains(name.toLowerCase(Locale.ROOT))) {
-      throw new IllegalArgumentException("Header name [" + name + "] is forbidden as a trailer per RFC 9110 §6.5.2");
+      throw new IllegalArgumentException("Header name [" + name + "] is forbidden as a trailer per RFC 9110 §6.5.1");
     }
 
     // Trailers bypass HTTPTools.validateResponse, so apply the same response-splitting checks here. getTrailers() only
