@@ -27,33 +27,41 @@ public interface Instrumenter {
   void acceptedConnection();
 
   /**
-   * Called when a new request is accepted by an HTTP worker.
+   * Called when a new request is accepted by an HTTP worker. On HTTP/2 this is called once for each stream that is
+   * handed to the handler.
    */
   void acceptedRequest();
 
   /**
    * Called when a client sends in a bad HTTP request. A bad request is one that cannot be handled by the HTTP server.
+   * On HTTP/2 this is called once for each stream whose request is malformed, or that the server answers itself with
+   * a 4xx status. A stream the client resets or the server refuses is not a bad request.
    */
   void badRequest();
 
   /**
-   * Called when a client sends in chunked request data.
+   * Called when a client sends in chunked request data. HTTP/2 has no chunked transfer coding, so this is never called
+   * for an HTTP/2 request.
    */
   void chunkedRequest();
 
   /**
-   * Called when a client sends in chunked request data.
+   * Called when the server sends chunked response data. HTTP/2 has no chunked transfer coding, so this is never called
+   * for an HTTP/2 response.
    */
   void chunkedResponse();
 
   /**
    * Called when a connection is closed due to an issue or a timeout. This should not count connections closed in
-   * expected conditions such as a keep-alive timeout.
+   * expected conditions such as a keep-alive timeout. On HTTP/2 this is called once for a connection the server ends
+   * with a GOAWAY that carries an error, or evicts. A stream that is reset does not close the connection and is not
+   * counted.
    */
   void connectionClosed();
 
   /**
-   * Called when bytes are read from a client.
+   * Called when bytes are read from a client. The bytes are counted as they come off the connection, so on HTTP/2 they
+   * include frame headers and control frames.
    *
    * @param bytes The number of bytes read.
    */
@@ -66,7 +74,8 @@ public interface Instrumenter {
   void serverStarted();
 
   /**
-   * Signals that an HTTP worker has been started.
+   * Signals that an HTTP worker has been started. There is one worker for each connection on HTTP/1.1 and on HTTP/2,
+   * however many requests or streams the connection carries.
    */
   void workerStarted();
 
@@ -76,7 +85,8 @@ public interface Instrumenter {
   void workerStopped();
 
   /**
-   * Called when bytes are written to a client.
+   * Called when bytes are written to a client. These are the bytes of the response body as the handler wrote them, on
+   * HTTP/1.1 and on HTTP/2. Headers, framing and compression are not reflected.
    *
    * @param bytes The number of bytes written.
    */

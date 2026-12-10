@@ -53,6 +53,8 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   // HTTP/2 connection preface, which ProtocolSelector read and validated before constructing this connection.
   private final InputStream inputStream;
 
+  private final Instrumenter instrumenter;
+
   private final HTTPListenerConfiguration listener;
 
   private final HTTP2Settings localSettings;
@@ -95,10 +97,11 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   // the SETTINGS exchange in run(); volatile because shutdown() reads it from the acceptor thread.
   private volatile HTTP2WriterThread writer;
 
-  public HTTP2Connection(Socket socket, HTTPServerConfiguration configuration, HTTPContext context,
+  public HTTP2Connection(Socket socket, HTTPServerConfiguration configuration, HTTPContext context, Instrumenter instrumenter,
                          HTTPListenerConfiguration listener, Throughput throughput, InputStream inputStream) throws IOException {
     super(configuration, socket, throughput);
     this.context = context;
+    this.instrumenter = instrumenter;
     this.listener = listener;
     this.inputStream = inputStream;
     this.buffers = new HTTPBuffers(configuration);
@@ -147,6 +150,13 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
     readerThread = Thread.currentThread();
 
     try {
+      // One worker per connection, the same as HTTP/1.1: the reader thread lives exactly as long as the connection. The
+      // writer thread and the per-stream handler threads are not workers of their own. Inside the try so that an
+      // instrumenter that throws still has the socket closed.
+      if (instrumenter != null) {
+        instrumenter.workerStarted();
+      }
+
       // 64 KiB userspace buffer between the frame writer and the socket. Without this, every writeFrame
       // hit the socket as a separate write syscall — JFR (2026-05-19) attributed ~13% of writer-thread
       // CPU to SocketDispatcher.write0. The BufferedOutputStream coalesces the frame-header + payload
@@ -171,6 +181,9 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
       if (negotiation instanceof HTTP2Result.ConnectionError(HTTP2ErrorCode code)) {
         // The writer thread does not exist yet, so the GOAWAY is written directly, then the output side is half-closed
         // so the kernel sends FIN — h2spec keeps writing preface bytes and a plain close would race into an OS RST.
+        if (instrumenter != null) {
+          instrumenter.connectionClosed();
+        }
         sendGoAwayDirect(frameWriter, out, code);
         try {
           socket.shutdownOutput();
@@ -199,7 +212,7 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
       HPACKEncoder encoder = new HPACKEncoder(new HPACKDynamicTable(peerSettings.headerTableSize()));
 
       var headerHandler = new HTTP2HeaderFrameHandler(configuration, connectionSendWindow, context, decoder, encoder,
-          handledRequests, handlerThreads, listener, peerSettings, socket, writer, () -> draining);
+          handledRequests, handlerThreads, instrumenter, listener, peerSettings, socket, writer, () -> draining);
       var handlers = new HTTP2StreamFrameHandlers(
           connectionFlowControl,
           new HTTP2DataFrameHandler(configuration.getHTTP2Configuration(), localSettings, writer),
@@ -289,6 +302,14 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
             case HTTP2Result.Ok ignored -> {
             }
             case HTTP2Result.StreamError(int id, HTTP2ErrorCode code) -> {
+              // RFC 9113 §8.1.1 — a malformed request is a stream error of type PROTOCOL_ERROR. Only HEADERS and DATA
+              // carry a request, so a refused stream, a flow-control violation or a bad PRIORITY or WINDOW_UPDATE is
+              // not a bad request.
+              boolean requestFrame = frame instanceof HTTP2Frame.HeadersFrame || frame instanceof HTTP2Frame.DataFrame;
+              if (instrumenter != null && code == HTTP2ErrorCode.PROTOCOL_ERROR && requestFrame) {
+                instrumenter.badRequest();
+              }
+
               if (!rstStream(id, code)) {
                 logger.log(Level.DEBUG, "Closing HTTP/2 connection: too many stream errors on streams being handled");
                 goAway(HTTP2ErrorCode.ENHANCE_YOUR_CALM);
@@ -374,6 +395,10 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
       try {
         socket.close();
       } catch (IOException ignore) {
+      }
+
+      if (instrumenter != null) {
+        instrumenter.workerStopped();
       }
     }
   }
@@ -506,6 +531,14 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   }
 
   private void goAway(HTTP2ErrorCode code) {
+    // An error code ends the connection because of a fault, which is what connectionClosed reports. NO_ERROR is an
+    // expected close: idle expiry or the request-count bound. Counted ahead of the idempotence check so a fault on a
+    // connection that is already draining still counts; every caller stops reading after an error, so this runs at
+    // most once per connection. Evictions never come through here; the acceptor counts those.
+    if (code != HTTP2ErrorCode.NO_ERROR && instrumenter != null) {
+      instrumenter.connectionClosed();
+    }
+
     synchronized (goawayLock) {
       if (goawaySent) {
         return; // Idempotent — only one GOAWAY per connection, apart from the shutdown announcement.

@@ -13,6 +13,7 @@ import java.text.MessageFormat;
 import org.lattejava.http.io.MultipartConfiguration;
 import org.lattejava.http.io.PushbackInputStream;
 import org.lattejava.http.server.HTTPContext;
+import org.lattejava.http.server.Instrumenter;
 import org.lattejava.http.util.HTTPTools;
 
 /**
@@ -38,6 +39,8 @@ public class HTTP2HeaderFrameHandler {
 
   private final Set<Thread> handlerThreads;
 
+  private final Instrumenter instrumenter;
+
   private final HTTPListenerConfiguration listener;
 
   private final HTTP2Settings peerSettings;
@@ -48,7 +51,7 @@ public class HTTP2HeaderFrameHandler {
 
   public HTTP2HeaderFrameHandler(HTTPServerConfiguration configuration, HTTP2Window connectionSendWindow,
                                  HTTPContext context, HPACKDecoder decoder, HPACKEncoder encoder,
-                                 AtomicLong handledRequests, Set<Thread> handlerThreads,
+                                 AtomicLong handledRequests, Set<Thread> handlerThreads, Instrumenter instrumenter,
                                  HTTPListenerConfiguration listener, HTTP2Settings peerSettings,
                                  Socket socket, HTTP2WriterThread writer, BooleanSupplier draining) {
     this.configuration = configuration;
@@ -59,6 +62,7 @@ public class HTTP2HeaderFrameHandler {
     this.encoder = encoder;
     this.handledRequests = handledRequests;
     this.handlerThreads = handlerThreads;
+    this.instrumenter = instrumenter;
     this.listener = listener;
     this.peerSettings = peerSettings;
     this.socket = socket;
@@ -176,9 +180,16 @@ public class HTTP2HeaderFrameHandler {
           new PushbackInputStream(inputStream, null), maximumContentLength));
     }
 
+    // One accepted request per stream handed to the handler. Counted before the handler starts so the count is never
+    // behind a response the client has already seen.
+    if (instrumenter != null) {
+      instrumenter.acceptedRequest();
+    }
+
     HTTPResponse response = new HTTPResponse();
     Thread.ofVirtual().name("h2-handler-" + stream.streamId()).start(new HTTP2HandlerDelegate(configuration,
-        connectionSendWindow, encoder, handlerThreads, peerSettings, rejection, request, response, stream, writer));
+        connectionSendWindow, encoder, handlerThreads, instrumenter, peerSettings, rejection, request, response, stream,
+        writer));
     handledRequests.incrementAndGet();
     return HTTP2Result.OK;
   }
