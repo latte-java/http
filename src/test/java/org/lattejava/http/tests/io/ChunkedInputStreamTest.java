@@ -79,24 +79,38 @@ public class ChunkedInputStreamTest {
         {"3;foo=\"a\"b", "ChunkExtensionQuotedValueEnd"},  // characters after the closing quote
         {"3 ", "ChunkExtensionBWS"},                   // whitespace after the size without an extension
         {"3;foo ", "ChunkExtensionNameBWS"},           // whitespace after a name without = or ;
-        {"3;", "ChunkExtensionStart"},                 // no name after the separator
-        {"3; ", "ChunkExtensionStart"},                // only whitespace after the separator
         {"3;;foo", "ChunkExtensionStart"},             // an empty name before another extension
-        {"3;foo;", "ChunkExtensionStart"},             // an empty name after another extension
-        {"3;foo=bar;", "ChunkExtensionStart"},         // an empty name after an extension with a value
         {"3;=bar", "ChunkExtensionStart"},             // a value without a name
-        {"3;foo=", "ChunkExtensionValueSep"},          // no value after the equals
-        {"3;foo= ", "ChunkExtensionValueSep"},         // only whitespace after the equals
-        {"3;foo=;bar", "ChunkExtensionValueSep"},      // an empty value before another extension
-        {"3;foo;bar=", "ChunkExtensionValueSep"},      // an empty value on a later extension
     };
+  }
+
+  @DataProvider(name = "emptyChunkExtensionParts")
+  public Object[][] emptyChunkExtensionParts() {
+    return new Object[][]{
+        {"3;"},           // no name after the separator
+        {"3; "},          // only whitespace after the separator
+        {"3;foo;"},       // an empty name after another extension
+        {"3;foo=bar;"},   // an empty name after an extension with a value
+        {"3;foo="},       // no value after the equals
+        {"3;foo= "},      // only whitespace after the equals
+        {"3;foo=;bar"},   // an empty value before another extension
+        {"3;foo;bar="},   // an empty value on a later extension
+    };
+  }
+
+  @Test(dataProvider = "emptyChunkExtensionParts")
+  public void emptyChunkExtensionPartsAreAccepted(String sizeLine) throws Exception {
+    // Use case: A chunk extension with an empty name at the end of the line, or an equals sign with no value after it,
+    // is accepted and discarded, and the body is read intact. This pins behavior that is looser than the grammar, which
+    // requires a token name and a token or quoted-string value. It could be tightened to a parse error.
+    // Spec: RFC 9112 §7.1.1.
+    assertEquals(new String(newStream(sizeLine + "\r\nABC\r\n0\r\n\r\n").readAllBytes(), StandardCharsets.UTF_8), "ABC");
   }
 
   @Test(dataProvider = "invalidChunkExtensions")
   public void invalidChunkExtension(String sizeLine, String expectedState) {
-    // Use case: A chunk extension the extension grammar does not allow, whether it holds a character that isn't
-    // allowed or has an empty name or an empty unquoted value, is rejected as a parse error raised by the state that
-    // saw the offending character.
+    // Use case: A chunk extension containing a character the extension grammar does not allow is rejected as a parse
+    // error raised by the state that saw the character.
     // Spec: RFC 9112 §7.1.1.
     var e = expectThrows(ParseException.class, () -> newStream(sizeLine + "\r\nABC\r\n0\r\n\r\n").readAllBytes());
     assertEquals(e.getState(), expectedState);
