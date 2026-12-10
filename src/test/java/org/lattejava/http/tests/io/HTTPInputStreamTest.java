@@ -470,6 +470,96 @@ public class HTTPInputStreamTest extends BaseTest {
     }
   }
 
+  @DataProvider
+  public Object[][] truncatedBodyReaders() {
+    HTTPHandler bodyBytes = (req, _) -> req.getBodyBytes();
+    HTTPHandler formData = (req, _) -> req.getFormData();
+    return new Object[][]{
+        // Content-Type, the part of the body that is sent, the handler that reads the body
+        {"application/octet-stream", "x".repeat(50), bodyBytes},
+        {"application/x-www-form-urlencoded", "foo=bar&baz=", formData},
+        {"multipart/form-data; boundary=----boundary", """
+            ------boundary\r
+            Content-Disposition: form-data; name="foo"\r
+            \r
+            bar""", formData}
+    };
+  }
+
+  @Test(dataProvider = "truncatedBodyReaders")
+  public void read_fixedLength_truncatedByClient_wrappedFailure_closesWithoutResponse(String contentType, String sent,
+                                                                                      HTTPHandler reader)
+      throws Exception {
+    // Use case: When the request methods that read the whole body fail on a truncated fixed length body, the failure
+    // they wrap is still treated as a client disconnect: the server closes the connection without writing a response
+    // and doesn't report an unexpected exception.
+    // Spec: RFC 9112 §8.
+    var thrown = new AtomicReference<Throwable>();
+    HTTPHandler handler = (req, res) -> {
+      try {
+        reader.handle(req, res);
+      } catch (Throwable t) {
+        thrown.set(t);
+        throw t;
+      }
+      res.setStatus(200);
+    };
+
+    var unexpected = new AtomicReference<Throwable>();
+    try (var server = makeServer("http", handler)
+        .withUnexpectedExceptionHandler(context -> unexpected.set(context.getThrowable()))
+        .start(); var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      // Send part of the declared body, then close the write side.
+      socket.setSoTimeout(5_000);
+      String preamble = """
+          POST / HTTP/1.1\r
+          Host: localhost\r
+          Content-Type: {contentType}\r
+          Content-Length: {length}\r
+          \r
+          """.replace("{contentType}", contentType).replace("{length}", (sent.length() + 50) + "");
+      socket.getOutputStream().write((preamble + sent).getBytes(StandardCharsets.US_ASCII));
+      socket.getOutputStream().flush();
+      socket.shutdownOutput();
+
+      // The connection is closed with nothing written, after the handler failed on the wrapped read.
+      assertEquals(socket.getInputStream().readAllBytes().length, 0);
+      assertTrue(thrown.get() instanceof BodyException, String.valueOf(thrown.get()));
+      assertTrue(thrown.get().getCause() instanceof EOFException, String.valueOf(thrown.get().getCause()));
+      assertNull(unexpected.get());
+    }
+  }
+
+  @Test
+  public void handlerFailure_afterTruncatedBody_returns500() throws Exception {
+    // Use case: A handler that fails for its own reasons after it saw the truncated body is still a server error. The
+    // unexpected exception handler receives the failure and a 500 is written.
+    var failure = new IllegalStateException("The handler's own failure.");
+    HTTPHandler handler = (req, _) -> {
+      try {
+        req.getBodyBytes();
+      } catch (BodyException ignore) {
+      }
+
+      throw failure;
+    };
+
+    var unexpected = new AtomicReference<Throwable>();
+    try (var server = makeServer("http", handler)
+        .withUnexpectedExceptionHandler(context -> unexpected.set(context.getThrowable()))
+        .start(); var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      // Send half of the declared body, then close the write side.
+      socket.setSoTimeout(5_000);
+      socket.getOutputStream().write(("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n" + "x".repeat(50)).getBytes(StandardCharsets.US_ASCII));
+      socket.getOutputStream().flush();
+      socket.shutdownOutput();
+
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+      assertTrue(response.startsWith("HTTP/1.1 500 "), response);
+      assertSame(unexpected.get(), failure);
+    }
+  }
+
   @Test
   public void handlerEOFException_withUnreadBody_returns500() throws Exception {
     // Use case: An EOFException from the handler's own I/O, thrown while the request body is still unread, is a server

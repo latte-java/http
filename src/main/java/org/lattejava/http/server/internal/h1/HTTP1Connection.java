@@ -306,18 +306,20 @@ public class HTTP1Connection extends BaseHTTPConnection {
       }
       closeSocketOnly(CloseSocketReason.Expected);
     } catch (IOException e) {
-      HTTPInputStream body = bodyInputStream;
-      if (e instanceof EOFException && body != null && body.isTruncated()) {
-        // The client closed the connection before sending the whole request body. There is no one to answer and it isn't
-        // a server error, so close without writing a response. The body stream says so itself, because the handler's
-        // own I/O can throw an EOFException that is a server error.
-        logger.log(Level.DEBUG, "[{0}] Closing socket. The client closed the connection before sending the entire request body. Reason [{1}].", Thread.currentThread().threadId(), e.getMessage());
-        closeSocketOnly(CloseSocketReason.Expected);
+      if (truncatedRequestBody(e)) {
+        closeSocketOnTruncatedRequestBody(e);
       } else {
         logger.log(Level.DEBUG, MessageFormat.format("[{0}] Closing socket with status [{1}]. An IO exception was thrown during processing. These are pretty common.", Thread.currentThread().threadId(), HTTPValues.Status.InternalServerError), e);
         closeSocketOnError(response, HTTPValues.Status.InternalServerError);
       }
     } catch (Throwable e) {
+      // HTTPRequest.getBodyBytes() and getFormData() wrap the failed read in a BodyException, and a handler may wrap it
+      // in an exception of its own, so a truncated body also arrives here.
+      if (truncatedRequestBody(e)) {
+        closeSocketOnTruncatedRequestBody(e);
+        return;
+      }
+
       ExceptionHandlerContext context = new ExceptionHandlerContext(request, HTTPValues.Status.InternalServerError, e);
       try {
         configuration.getUnexpectedExceptionHandler().handle(context);
@@ -398,6 +400,15 @@ public class HTTP1Connection extends BaseHTTPConnection {
       // It is plausible that calling response.close() could throw an exception. We must ensure we close the socket.
       closeSocketOnly(CloseSocketReason.Unexpected);
     }
+  }
+
+  /**
+   * The client closed the connection before sending the whole request body. There is no one to answer and it isn't a
+   * server error, so close without writing a response.
+   */
+  private void closeSocketOnTruncatedRequestBody(Throwable e) {
+    logger.log(Level.DEBUG, "[{0}] Closing socket. The client closed the connection before sending the entire request body. Reason [{1}].", Thread.currentThread().threadId(), e.getMessage());
+    closeSocketOnly(CloseSocketReason.Expected);
   }
 
   private void closeSocketOnly(CloseSocketReason reason) {
@@ -500,6 +511,34 @@ public class HTTP1Connection extends BaseHTTPConnection {
     return request.getProtocol().equals(HTTPValues.Protocols.HTTTP1_1)
         ? !HTTPValues.Connections.Close.equalsIgnoreCase(connectionHeader)
         : HTTPValues.Connections.KeepAlive.equalsIgnoreCase(connectionHeader);
+  }
+
+  /**
+   * Tells a client that stopped sending its request body apart from a server error. The body stream has to say it was
+   * truncated, because the handler's own I/O can throw an {@link EOFException} that is a server error. The failure
+   * must also be that read, or wrap it, because a handler can fail for its own reasons on a request whose body
+   * happened to be truncated, and that failure is still reported.
+   *
+   * @param e The failure that ended the request.
+   * @return True if the failure is the read of a request body the client did not finish sending.
+   */
+  private boolean truncatedRequestBody(Throwable e) {
+    HTTPInputStream body = bodyInputStream;
+    if (body == null || !body.isTruncated()) {
+      return false;
+    }
+
+    // The depth limit guards against a cause chain that loops.
+    Throwable cause = e;
+    for (int depth = 0; cause != null && depth < 16; depth++) {
+      if (cause instanceof EOFException) {
+        return true;
+      }
+
+      cause = cause.getCause();
+    }
+
+    return false;
   }
 
   private enum CloseSocketReason {
