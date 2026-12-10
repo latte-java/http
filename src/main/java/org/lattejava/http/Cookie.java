@@ -80,7 +80,14 @@ public class Cookie implements Buildable<Cookie> {
   }
 
   /**
-   * Parses cookies from a request header (cookie).
+   * Parses cookies from a request header (cookie). Every pair that has a name and an {@code =} becomes a cookie, in the
+   * order sent. A cookie sent with an empty value is legal (RFC 6265 section 4.1.1) and is returned with an
+   * empty-string value, never a {@code null} one. A pair with an empty name, or with no {@code =} at all, is skipped.
+   * Values are returned as sent: whitespace and double quotes inside a pair are part of the value.
+   *
+   * <pre>{@code
+   * Cookie.fromRequestHeader("session=; theme=dark"); // => [session="", theme="dark"]
+   * }</pre>
    *
    * @param header The header value.
    * @return The list of cookies.
@@ -107,7 +114,8 @@ public class Cookie implements Buildable<Cookie> {
         start = i + 1;
       } else if (c == ';' && inValue) {
         value = new String(chars, start, i - start);
-        if (!name.trim().isEmpty() && !value.trim().isEmpty()) {
+        // An empty value is legal (RFC 6265 section 4.1.1), only a pair without a name is skipped
+        if (!name.trim().isEmpty()) {
           cookies.add(new Cookie(name, value));
         }
 
@@ -134,7 +142,7 @@ public class Cookie implements Buildable<Cookie> {
       value = header.substring(start);
     }
 
-    if (name != null && value != null && !name.trim().isEmpty() && !value.trim().isEmpty()) {
+    if (name != null && value != null && !name.trim().isEmpty()) {
       cookies.add(new Cookie(name, value));
     }
 

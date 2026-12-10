@@ -13,7 +13,6 @@ import java.text.MessageFormat;
 import org.lattejava.http.io.MultipartConfiguration;
 import org.lattejava.http.io.PushbackInputStream;
 import org.lattejava.http.server.HTTPContext;
-import org.lattejava.http.server.Instrumenter;
 import org.lattejava.http.util.HTTPTools;
 
 /**
@@ -39,8 +38,6 @@ public class HTTP2HeaderFrameHandler {
 
   private final Set<Thread> handlerThreads;
 
-  private final Instrumenter instrumenter;
-
   private final HTTPListenerConfiguration listener;
 
   private final HTTP2Settings peerSettings;
@@ -51,7 +48,7 @@ public class HTTP2HeaderFrameHandler {
 
   public HTTP2HeaderFrameHandler(HTTPServerConfiguration configuration, HTTP2Window connectionSendWindow,
                                  HTTPContext context, HPACKDecoder decoder, HPACKEncoder encoder,
-                                 AtomicLong handledRequests, Set<Thread> handlerThreads, Instrumenter instrumenter,
+                                 AtomicLong handledRequests, Set<Thread> handlerThreads,
                                  HTTPListenerConfiguration listener, HTTP2Settings peerSettings,
                                  Socket socket, HTTP2WriterThread writer, BooleanSupplier draining) {
     this.configuration = configuration;
@@ -62,7 +59,6 @@ public class HTTP2HeaderFrameHandler {
     this.encoder = encoder;
     this.handledRequests = handledRequests;
     this.handlerThreads = handlerThreads;
-    this.instrumenter = instrumenter;
     this.listener = listener;
     this.peerSettings = peerSettings;
     this.socket = socket;
@@ -174,8 +170,10 @@ public class HTTP2HeaderFrameHandler {
       stream.setPipe(pipe);
       HTTP2InputStream inputStream = new HTTP2InputStream(pipe);
       long maximumContentLength = HTTPTools.getMaxRequestBodySize(request.getContentType(), configuration.getMaxRequestBodySize());
+      // Nothing is pushed back on an HTTP/2 stream. The wrapper only satisfies the HTTPInputStream constructor, and it
+      // has no instrumenter because the connection counted these bytes when it read the frames.
       request.setInputStream(new HTTPInputStream(configuration, request,
-          new PushbackInputStream(inputStream, instrumenter), maximumContentLength));
+          new PushbackInputStream(inputStream, null), maximumContentLength));
     }
 
     HTTPResponse response = new HTTPResponse();

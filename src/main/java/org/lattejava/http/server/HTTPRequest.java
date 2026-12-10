@@ -658,6 +658,9 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    * client sent more than one cookie with this name, this is the first one in the {@code Cookie} header. Browsers put
    * cookies with longer paths first and, among equal paths, older cookies first (RFC 6265 section 5.4), so the first
    * one is the most specific. Use {@link #getCookies(String)} to see all of them.
+   * <p>
+   * A cookie the client sent with an empty value (e.g. {@code session=}) is returned with an empty-string value, so
+   * {@code null} always means the cookie wasn't sent.
    *
    * <pre>{@code
    * HTTPRequest request = ...;
@@ -676,7 +679,8 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   /**
    * Returns a snapshot list of the cookies sent with the request, one per name, in the order the names first appeared.
    * When the client sent more than one cookie with the same name, the list holds the first, as {@link #getCookie}
-   * returns it. The returned list is a copy, so modifying it does not affect the request.
+   * returns it. A cookie sent with an empty value is included, with an empty-string value. The returned list is a copy,
+   * so modifying it does not affect the request.
    *
    * @return The cookies, never {@code null}.
    */
@@ -691,8 +695,9 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
 
   /**
    * Returns a snapshot list of every cookie sent with the given name, in the order they appeared in the {@code Cookie}
-   * header. A client sends more than one when cookies with the same name are set for different paths or domains. The
-   * returned list is a copy, so modifying it does not affect the request.
+   * header. A client sends more than one when cookies with the same name are set for different paths or domains. A
+   * cookie sent with an empty value is included, with an empty-string value. The returned list is a copy, so modifying
+   * it does not affect the request.
    *
    * <pre>{@code
    * HTTPRequest request = ...;

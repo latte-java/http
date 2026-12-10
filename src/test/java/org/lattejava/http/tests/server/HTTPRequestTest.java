@@ -570,6 +570,44 @@ public class HTTPRequestTest {
     assertEquals(request.getCookies(), List.of(new Cookie("session", "first"), new Cookie("theme", "dark")));
   }
 
+  /**
+   * RFC 6265 section 4.1.1 allows an empty cookie-value, so a cookie sent as {@code name=} was sent and is not the
+   * same as a missing cookie.
+   */
+  @Test
+  public void cookies_emptyValue() {
+    // Use case: A cookie sent with an empty value is returned with an empty-string value, so the handler can tell it
+    // apart from a cookie that wasn't sent.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.Cookie, "theme=dark; session=");
+    assertNotNull(request.getCookie("session"));
+    assertEquals(request.getCookie("session").value, "");
+    assertEquals(request.getCookies("session"), List.of(new Cookie("session", "")));
+    assertEquals(request.getCookies(), List.of(new Cookie("theme", "dark"), new Cookie("session", "")));
+    assertNull(request.getCookie("missing"));
+  }
+
+  @Test
+  public void cookies_emptyValueDuplicateNameAcrossHeaders() {
+    // Use case: An empty-valued cookie in an earlier Cookie header stays first when a later header repeats its name.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.Cookie, "session=");
+    request.addHeader(HTTPValues.Headers.Cookie, "session=other");
+    assertEquals(request.getCookie("session").value, "");
+    assertEquals(request.getCookies("session"), List.of(new Cookie("session", ""), new Cookie("session", "other")));
+  }
+
+  @Test
+  public void cookies_emptyValueDuplicateNameFirstWins() {
+    // Use case: When the first of two cookies with the same name has an empty value, it is still the one returned for
+    // that name, and both are returned in the order sent.
+    HTTPRequest request = new HTTPRequest();
+    request.addHeader(HTTPValues.Headers.Cookie, "session=; session=other");
+    assertEquals(request.getCookie("session").value, "");
+    assertEquals(request.getCookies("session"), List.of(new Cookie("session", ""), new Cookie("session", "other")));
+    assertEquals(request.getCookies(), List.of(new Cookie("session", "")));
+  }
+
   @Test
   public void cookies_headerNameIsCaseInsensitive() {
     // Use case: Setting or removing values of the Cookie header keeps the cookies in sync whatever the case of the

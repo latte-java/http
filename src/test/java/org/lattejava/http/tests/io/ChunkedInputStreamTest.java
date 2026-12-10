@@ -275,6 +275,35 @@ public class ChunkedInputStreamTest {
   }
 
   @Test
+  public void nextRequestLargerThanTheChunkedBuffer() throws IOException {
+    // Use case: When the bytes pushed back ahead of a chunked body hold the whole body and more of the next request
+    // than the chunked buffer can take, the body is read in full and the next request is still read intact and in
+    // order.
+    byte[] body = "5\r\nhello\r\n0\r\n\r\n".getBytes(StandardCharsets.UTF_8);
+    byte[] nextRequest = new byte[6000];
+    for (int i = 0; i < nextRequest.length; i++) {
+      nextRequest[i] = (byte) ('a' + (i % 26));
+    }
+
+    // The preamble parser pushes back everything it read past the headers.
+    byte[] leftOver = Arrays.copyOf(body, body.length + nextRequest.length);
+    System.arraycopy(nextRequest, 0, leftOver, body.length, nextRequest.length);
+    var pushback = new PushbackInputStream(new ByteArrayInputStream(new byte[0]), null);
+    pushback.push(leftOver, 0, leftOver.length);
+
+    // The chunked buffer is smaller than the pushed-back bytes, so some are still unread when the body ends.
+    var inputStream = new ChunkedInputStream(pushback, 2048, 1024 * 1024);
+    var destination = new byte[1024];
+    assertEquals(inputStream.read(destination), 5);
+    assertEquals(new String(destination, 0, 5, StandardCharsets.UTF_8), "hello");
+    assertEquals(inputStream.read(destination), -1);
+
+    // Every byte of the next request is still there.
+    assertEquals(pushback.getAvailableBufferedBytesRemaining(), nextRequest.length);
+    assertEquals(pushback.readNBytes(nextRequest.length), nextRequest);
+  }
+
+  @Test
   public void nonZeroOffset() throws IOException {
     // Two chunks of 10 and 5 bytes. The offset only moves where the bytes land in the destination; it must not reduce how
     // many bytes are read.
