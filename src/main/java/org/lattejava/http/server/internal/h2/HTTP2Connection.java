@@ -382,8 +382,9 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   }
 
   /**
-   * Starts a graceful shutdown (RFC 9113 §6.8) and returns without blocking. New streams are refused with
-   * REFUSED_STREAM, and a {@code GOAWAY(NO_ERROR)} with the maximum stream-id announces the shutdown at once. Streams
+   * Starts a graceful shutdown (RFC 9113 §6.8) and returns without blocking, even when the peer has stopped reading and
+   * the writer queue is full. New streams are refused with REFUSED_STREAM from this call on, and a drain thread
+   * announces the shutdown with a {@code GOAWAY(NO_ERROR)} carrying the maximum stream-id. Streams
    * already open keep running until their responses finish; then a final {@code GOAWAY(NO_ERROR)} carrying the highest
    * stream-id the server processed is sent, the writer flushes, and the connection closes. The maximum-id announcement
    * comes first because a HEADERS frame may be in the reader between its draining check and opening the stream; the
@@ -408,13 +409,24 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
 
     draining = true;
     shuttingDown = true;
+    Thread.ofVirtual().name("h2-drain").start(() -> {
+      announceShutdown(w);
+      drainAndClose(w);
+    });
+  }
+
+  // The announcement GOAWAY of a server shutdown, carrying the maximum stream-id. It is queued from the drain thread
+  // and not from shutdown(), because the enqueue waits when the writer queue is full (a peer that stopped reading) and
+  // the acceptor thread has every other connection still to shut down. The drain thread queues the final GOAWAY only
+  // after this returns, so the announcement always comes first. The reader's own exit may queue the final GOAWAY
+  // before this runs; goawaySent is then set and the announcement is skipped.
+  private void announceShutdown(HTTP2WriterThread w) {
     synchronized (goawayLock) {
       // A connection that already sent its GOAWAY has named its last stream, and announcing 2^31-1 would raise it.
       if (!goawaySent) {
         w.enqueueOrCloseWriter(new HTTP2Frame.GoawayFrame(Integer.MAX_VALUE, HTTP2ErrorCode.NO_ERROR.value, new byte[0]));
       }
     }
-    Thread.ofVirtual().name("h2-drain").start(() -> drainAndClose(w));
   }
 
   /**

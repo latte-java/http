@@ -205,6 +205,62 @@ public class HTTP2GoawayTest extends BaseHTTP2RawTest {
     }
   }
 
+  @Test
+  public void close_announces_to_idle_connection_while_another_is_stuck() throws Exception {
+    // Use case: A connection whose client stopped reading, so its writer queue is full, doesn't delay the shutdown of
+    // the other connections. An idle connection accepted after it receives the announcement and the final GOAWAY
+    // promptly once the server closes.
+    // Spec: RFC 9113 §6.8.
+    var handlerThread = new AtomicReference<Thread>();
+    var written = new AtomicLong();
+    HTTPHandler handler = (req, res) -> {
+      handlerThread.set(Thread.currentThread());
+      res.setStatus(200);
+      var os = res.getOutputStream();
+      byte[] chunk = new byte[16_384];
+      while (true) {
+        os.write(chunk);
+        os.flush();
+        written.addAndGet(chunk.length);
+      }
+    };
+    // The throughput check is off so the reaper doesn't evict the stuck connection before the server closes.
+    var server = makeServer("http", handler, sniffListener()).withMinimumWriteThroughput(-1)
+                                                             .withShutdownDuration(Duration.ofSeconds(2))
+                                                             .start();
+    try (var stuck = new Socket("127.0.0.1", server.getActualPort())) {
+      // Open the first connection with send windows so large that only the transport limits the response.
+      var out = stuck.getOutputStream();
+      out.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes());
+      writeFrameHeader(out, 6, 0x4 /* SETTINGS */, 0, 0);
+      out.write(new byte[]{0x00, 0x04, 0x7F, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF}); // INITIAL_WINDOW_SIZE
+      writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 0);
+      out.write(ByteBuffer.allocate(4).putInt(Integer.MAX_VALUE - 65_535).array());
+
+      // Request a response and never read it: the socket buffers fill, then the writer queue, then the handler waits.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+      awaitStalled(handlerThread, written);
+
+      // Open the idle connection second, so the server shuts it down after the stuck one.
+      try (var idle = openH2CConnection(server.getActualPort())) {
+        idle.setSoTimeout(15_000);
+        long start = System.nanoTime();
+        Thread.ofVirtual().start(server::close);
+
+        // The idle connection gets both GOAWAYs without waiting on the stuck connection's writer queue.
+        var in = idle.getInputStream();
+        assertEquals(readGoaway(in), new int[]{Integer.MAX_VALUE, 0x0});
+        assertEquals(readGoaway(in), new int[]{0, 0x0});
+        long millis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        assertTrue(millis < 3_000, "The idle connection got its GOAWAYs after [" + millis + "] ms");
+      }
+    } finally {
+      server.close();
+    }
+  }
+
   @DataProvider
   public Object[][] refusedStreamEndings() {
     return new Object[][]{
@@ -547,5 +603,24 @@ public class HTTP2GoawayTest extends BaseHTTP2RawTest {
 
     assertEquals(rstStreamCode, 0x7 /* REFUSED_STREAM */);
     assertEquals(credit, (long) frames * frameSize);
+  }
+
+  /**
+   * Waits until a handler that writes without pause has stopped making progress and its thread is parked, which is the
+   * handler waiting on a full writer queue because the client isn't reading.
+   */
+  private void awaitStalled(AtomicReference<Thread> handlerThread, AtomicLong written) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    long last = -1;
+    while (true) {
+      assertTrue(System.nanoTime() < deadline, "The handler never stalled, it wrote [" + written.get() + "] bytes");
+      long current = written.get();
+      Thread thread = handlerThread.get();
+      if (current > 0 && current == last && thread.getState() == Thread.State.WAITING) {
+        return;
+      }
+      last = current;
+      Thread.sleep(500);
+    }
   }
 }
