@@ -1652,6 +1652,96 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     }
   }
 
+  @DataProvider
+  public Object[][] rejectedHeaderBlocks() {
+    // The state the stream is in, the flags of the request that opens it, and the RST_STREAM code the server sends for
+    // a second header block.
+    return new Object[][]{
+        {"open", 0x4 /* END_HEADERS */, 0x1 /* PROTOCOL_ERROR */},
+        {"half-closed (remote)", 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 0x5 /* STREAM_CLOSED */}
+    };
+  }
+
+  @Test(dataProvider = "rejectedHeaderBlocks")
+  public void rejected_header_block_still_updates_hpack_state(String state, int requestFlags, int expectedCode)
+      throws Exception {
+    // Use case: A header block that is rejected with a stream error because of the stream's state is still decoded, so
+    // a later request that refers to a dynamic table entry the rejected block added is decoded correctly.
+    // Spec: RFC 9113 §4.3.
+    var release = new CountDownLatch(1);
+    var customHeader = new AtomicReference<String>();
+    HTTPHandler handler = (req, res) -> {
+      String value = req.getHeader("x-a");
+      if (value != null) {
+        customHeader.set(value);
+      } else {
+        release.await(10, TimeUnit.SECONDS); // keeps the first stream in its state until the test is done
+      }
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+      sock.setSoTimeout(5000);
+
+      // The first request puts the stream in the state under test and adds its authority to the dynamic table.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, requestFlags, 1);
+      out.write(MINIMAL_HPACK_GET);
+
+      // A second header block without END_STREAM on the same stream adds one more field to the dynamic table.
+      byte[] rejectedBlock = {(byte) 0x40, 0x03, 'x', '-', 'a', 0x01, '1'};
+      writeFrameHeader(out, rejectedBlock.length, 0x1, 0x4 /* END_HEADERS */, 1);
+      out.write(rejectedBlock);
+      out.flush();
+      assertEquals(readUntilRstStream(in), expectedCode, "Unexpected RST_STREAM code for the [" + state + "] stream");
+
+      // A new request refers to both dynamic table entries by index: the authority, then the newest entry.
+      byte[] indexedBlock = {(byte) 0x82, (byte) 0x84, (byte) 0x86, (byte) 0xBF, (byte) 0xBE};
+      writeFrameHeader(out, indexedBlock.length, 0x1, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3);
+      out.write(indexedBlock);
+      out.flush();
+
+      // The handler saw the field from the rejected block.
+      assertEquals(readUntilResponseHeaders(in), 3, "Expected a response on the new stream");
+      assertEquals(customHeader.get(), "1");
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test(dataProvider = "rejectedHeaderBlocks")
+  public void rejected_header_block_that_fails_to_decode_fails_connection(String state, int requestFlags,
+                                                                          int ignoredCode) throws Exception {
+    // Use case: A header block that would be rejected with a stream error because of the stream's state, and that also
+    // can't be decoded, fails the whole connection with a compression error instead.
+    // Spec: RFC 9113 §4.3.
+    var release = new CountDownLatch(1);
+    HTTPHandler handler = (req, res) -> {
+      release.await(10, TimeUnit.SECONDS); // keeps the stream in its state until the test is done
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      sock.setSoTimeout(5000);
+
+      // The request puts the stream in the state under test.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, requestFlags, 1);
+      out.write(MINIMAL_HPACK_GET);
+
+      // A second header block on the same stream is a literal with an indexed name and no value string.
+      writeFrameHeader(out, 1, 0x1, 0x4 /* END_HEADERS */, 1);
+      out.write(0x41);
+      out.flush();
+
+      assertEquals(readGoaway(sock.getInputStream())[1], 0x9 /* COMPRESSION_ERROR */,
+          "Unexpected GOAWAY code for the [" + state + "] stream");
+    } finally {
+      release.countDown();
+    }
+  }
+
   /** Design §2.1 bug 3 — padding is flow-controlled but not data; using flowControlledLength for debit ensures padded
    * uploads do not exhaust the connection window. */
   @Test

@@ -90,8 +90,9 @@ public class HTTP2Stream implements HTTP2FrameHandler {
   }
 
   /**
-   * Applies a SEND_*_END_STREAM {@code event} at the moment the END_STREAM-bearing frame is handed to the writer, and
-   * releases this stream's MAX_CONCURRENT_STREAMS slot when that send closes the stream entirely. RFC 9113 §5.1.2 —
+   * Applies a SEND_*_END_STREAM {@code event} right after the END_STREAM-bearing frame is queued to the writer, so a
+   * stream that has left the roster always has its final frame queued, and releases this stream's
+   * MAX_CONCURRENT_STREAMS slot when that send closes the stream entirely. RFC 9113 §5.1.2 —
    * the peer counts the stream as closed as soon as the frame arrives and may immediately open a replacement, so
    * delaying the roster release until handler-thread cleanup causes spurious REFUSED_STREAM at the cap. A no-op when
    * the stream is already closed (e.g. reset by the client) — the RST path owns that cleanup.
@@ -127,8 +128,13 @@ public class HTTP2Stream implements HTTP2FrameHandler {
       if (state != State.CLOSED) {
         state = transition(state, Event.SEND_RST_STREAM);
       }
+
+      // The roster removal shares the monitor with the state change. A handler that finishes now can't observe CLOSED
+      // and close the stream as an ordinary one before it is remembered as reset, which would turn frames the peer
+      // already had in flight into a connection error. The lock order is stream, then registry, as in
+      // applySendEndStream.
+      deregisterReset();
     }
-    deregisterReset();
     sendWindow.close();
     abortBody();
   }
@@ -300,8 +306,8 @@ public class HTTP2Stream implements HTTP2FrameHandler {
       }
       case OPEN, HALF_CLOSED_LOCAL -> (f.flags() & HTTP2Frame.FLAG_END_STREAM) != 0
           ? handlers.headerHandler().handleTrailers(this, f)
-          : new HTTP2Result.StreamError(streamId, HTTP2ErrorCode.PROTOCOL_ERROR); // §8.1 — trailers without END_STREAM are malformed
-      case HALF_CLOSED_REMOTE -> new HTTP2Result.StreamError(streamId, HTTP2ErrorCode.STREAM_CLOSED); // §5.1
+          : rejectHeaders(f, HTTP2ErrorCode.PROTOCOL_ERROR); // §8.1 — trailers without END_STREAM are malformed
+      case HALF_CLOSED_REMOTE -> rejectHeaders(f, HTTP2ErrorCode.STREAM_CLOSED); // §5.1
     };
   }
 
@@ -329,6 +335,16 @@ public class HTTP2Stream implements HTTP2FrameHandler {
       case CLOSED -> HTTP2Result.OK;                                        // §6.9 — tolerated after close
       default -> handlers.windowUpdateHandler().handle(this, f);
     };
+  }
+
+  /**
+   * Rejects a header block this stream's state does not allow with a stream error of {@code code}. The block is decoded
+   * first and its fields discarded: RFC 9113 §4.3 requires every header block to be decoded so the connection's HPACK
+   * dynamic table stays synchronized. A block that fails to decode is a connection error instead.
+   */
+  private HTTP2Result rejectHeaders(HTTP2Frame.HeadersFrame f, HTTP2ErrorCode code) {
+    HTTP2Result result = handlers.headerHandler().handleIgnoredStream(f);
+    return result instanceof HTTP2Result.Ok ? new HTTP2Result.StreamError(streamId, code) : result;
   }
 
   public enum Event {
