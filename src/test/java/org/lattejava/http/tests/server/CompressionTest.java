@@ -167,6 +167,49 @@ public class CompressionTest extends BaseTest {
     }
   }
 
+  @DataProvider
+  public Object[][] handlerEncodedBodyCompressSettings() {
+    // setCompress, or null to leave the server default of on
+    return new Object[][]{
+        {null},
+        {true}
+    };
+  }
+
+  @Test(dataProvider = "handlerEncodedBodyCompressSettings")
+  public void compress_handlerEncodedBody(Boolean compress) throws Exception {
+    // Use case: compression is on, by default or by the handler, and the handler writes a body it has already encoded
+    // and sets its Content-Encoding. The body isn't compressed again: it and its headers reach the client as written.
+    byte[] encoded = "pretend this is brotli".getBytes(StandardCharsets.UTF_8);
+    var willCompress = new AtomicReference<Boolean>();
+    HTTPHandler handler = (_, res) -> {
+      res.setHeader(HTTPValues.Headers.ContentEncoding, "br");
+      res.setHeader(HTTPValues.Headers.ContentType, "text/plain");
+      res.setContentLength(encoded.length);
+      res.setStatus(200);
+      if (compress != null) {
+        res.setCompress(compress);
+      }
+
+      willCompress.set(res.willCompress());
+      res.getOutputStream().write(encoded);
+    };
+
+    try (var client = makeClient("http", null); var ignore = makeServer("http", handler).withCompressByDefault(true).start()) {
+      var response = client.send(
+          HttpRequest.newBuilder().uri(makeURI("http", "")).header(HTTPValues.Headers.AcceptEncoding, "br, gzip, deflate").GET().build(),
+          HttpResponse.BodyHandlers.ofByteArray()
+      );
+
+      assertEquals(response.statusCode(), 200);
+      assertEquals(response.headers().allValues(HTTPValues.Headers.ContentEncoding), List.of("br"));
+      assertEquals(response.headers().allValues(HTTPValues.Headers.ContentLength), List.of(String.valueOf(encoded.length)));
+      assertEquals(response.headers().allValues(HTTPValues.Headers.Vary), List.of());
+      assertEquals(response.body(), encoded);
+      assertEquals(willCompress.get(), Boolean.FALSE);
+    }
+  }
+
   @Test
   public void acceptEncoding_identityNotAcceptable_resetClearsHandlerSetting() throws Exception {
     // Use case: the handler turns compression off and then resets the response, which discards that setting, so a client

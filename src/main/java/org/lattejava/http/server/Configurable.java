@@ -55,7 +55,8 @@ public interface Configurable<T extends Configurable<T>> {
    * per-response basis as an override.
    * <p>
    * When the request does not contain an Accept-Encoding the response will not be compressed regardless of this
-   * configuration.
+   * configuration. A response the handler gave a Content-Encoding header is not compressed either, because its body is
+   * already encoded.
    *
    * @param compressByDefault true if you want to compress by default, or false to not compress by default.
    * @return This.
