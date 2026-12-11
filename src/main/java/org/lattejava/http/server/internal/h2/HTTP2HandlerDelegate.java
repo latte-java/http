@@ -126,6 +126,14 @@ public class HTTP2HandlerDelegate implements Runnable {
         return;
       }
 
+      // IO exceptions are pretty common and expected, so as on HTTP/1.1 they aren't given to the unexpected exception
+      // handler.
+      if (e instanceof IOException) {
+        logger.log(Level.DEBUG, MessageFormat.format("h2 handler IO exception on stream [{0}]", stream.streamId()), e);
+        sendError(HTTPValues.Status.InternalServerError, suppressBody);
+        return;
+      }
+
       // The unexpected exception handler does the logging and picks the status, as it does on HTTP/1.1.
       logger.log(Level.DEBUG, "h2 handler exception on stream [{0}]: [{1}]", stream.streamId(), e.toString());
       var context = new ExceptionHandlerContext(request, HTTPValues.Status.InternalServerError, e);

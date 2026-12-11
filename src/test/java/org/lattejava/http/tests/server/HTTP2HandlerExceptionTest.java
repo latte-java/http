@@ -74,6 +74,52 @@ public class HTTP2HandlerExceptionTest extends BaseHTTP2RawTest {
   }
 
   @Test
+  public void ioException_afterResponseCommitted_resetsStreamWithoutExceptionHandler() throws Exception {
+    // Use case: A handler that flushes part of its response and then throws an IO exception gets its stream reset.
+    // IO exceptions are expected, so the unexpected exception handler isn't called, as on HTTP/1.1.
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(200);
+      res.getOutputStream().write("partial".getBytes(StandardCharsets.UTF_8));
+      res.getOutputStream().flush();
+      throw new IOException("Bad read");
+    };
+
+    var called = new AtomicBoolean();
+    try (var server = makeH2CServer(handler).withUnexpectedExceptionHandler(_ -> called.set(true)).start();
+         var socket = openH2CConnection(server.getActualPort())) {
+      Response response = get(socket, new HPACKDecoder(new HPACKDynamicTable(4096)), 1);
+
+      assertEquals(response.headerBlocks.size(), 1);
+      assertEquals(response.header(":status"), "200");
+      assertEquals(response.resetCode, INTERNAL_ERROR);
+      assertFalse(called.get());
+    }
+  }
+
+  @Test
+  public void ioException_respondsWithoutExceptionHandler() throws Exception {
+    // Use case: A handler that throws an IO exception is answered with a server error. IO exceptions are expected, so
+    // the unexpected exception handler isn't called and can't change the status, as on HTTP/1.1.
+    HTTPHandler handler = (_, _) -> {
+      throw new IOException("Bad read");
+    };
+
+    var called = new AtomicBoolean();
+    try (var server = makeH2CServer(handler).withUnexpectedExceptionHandler(context -> {
+      called.set(true);
+      context.setStatusCode(503);
+    }).start(); var socket = openH2CConnection(server.getActualPort())) {
+      Response response = get(socket, new HPACKDecoder(new HPACKDynamicTable(4096)), 1);
+
+      assertEquals(response.header(":status"), "500");
+      assertEquals(response.dataLength, 0);
+      assertTrue(response.endStream);
+      assertEquals(response.resetCode, -1);
+      assertFalse(called.get());
+    }
+  }
+
+  @Test
   public void unexpectedException_afterResponseCommitted_resetsStream() throws Exception {
     // Use case: A handler that flushes part of its response and then throws has the exception reported to the
     // unexpected exception handler, and its stream is reset because the status can no longer change.
