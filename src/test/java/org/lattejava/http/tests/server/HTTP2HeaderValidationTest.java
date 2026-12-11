@@ -582,7 +582,15 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
   @Test
   public void content_length_over_delivery_triggers_rst_stream() throws Exception {
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
-    HTTPHandler handler = (_, res) -> res.setStatus(200);
+    // The handler reads the body so that it can't answer before the DATA frame arrives. An early response would end
+    // with RST_STREAM(NO_ERROR) and the DATA frame would be ignored.
+    HTTPHandler handler = (req, res) -> {
+      try {
+        req.getInputStream().readAllBytes();
+      } catch (Exception ignore) {
+      }
+      res.setStatus(200);
+    };
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
         var out = sock.getOutputStream();
