@@ -96,13 +96,16 @@ public class HTTP2HandlerDelegate implements Runnable {
       }
 
       // Fallback roster cleanup. Normally the output path already released the slot when END_STREAM was enqueued;
-      // registry.close() is idempotent so re-closing is harmless. This pass matters for the paths the output side
-      // cannot see: a client half still open when we responded early (forgotten, so late client DATA is ignored)
-      // and a client END_STREAM that arrived after our response closed the local half (remembered).
+      // registry.close() is idempotent so re-closing is harmless. This pass matters for a client END_STREAM that
+      // arrived after our response closed the local half (remembered).
       if (stream.state() == HTTP2Stream.State.CLOSED) {
         stream.close();
       } else {
-        stream.deregister();
+        // RFC 9113 §8.1 — the response is complete and the client is still sending the request. RST_STREAM(NO_ERROR)
+        // tells it to stop, so an upload doesn't wait on a stream window nobody will open. The stream is remembered
+        // as reset, so DATA and trailers the client already had in flight are ignored.
+        writer.enqueueOrCloseWriter(new HTTP2Frame.RSTStreamFrame(stream.streamId(), HTTP2ErrorCode.NO_ERROR.value));
+        stream.deregisterReset();
       }
     } catch (HTTPProcessingException e) {
       // Expected processing errors (e.g. ContentTooLargeException → 413). Send a proper HTTP error response
