@@ -70,11 +70,14 @@ public class HTTP2DataFrameHandler {
       if (!stream.dataLengthMatches()) {
         return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
       }
-      try {
-        pipe.put(HTTP2InputStream.eofSentinel());
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
+
+      // The handler has the same time to make room for the end of the body as it has for a DATA frame.
+      long timeoutMs = http2Configuration.getHandlerReadTimeout().toMillis();
+      if (!stream.endBody(timeoutMs)) {
+        logger.log(Level.DEBUG, "h2 handler on stream [{0}] did not consume body within [{1}ms]; sending RST_STREAM(CANCEL)", stream.streamId(), timeoutMs);
+        return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.CANCEL);
       }
+
       stream.applyEvent(HTTP2Stream.Event.RECV_DATA_END_STREAM);
     }
 

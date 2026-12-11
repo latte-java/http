@@ -177,6 +177,28 @@ public class HTTP2Stream implements HTTP2FrameHandler {
   }
 
   /**
+   * Hands the end of the request body to the handler, waiting up to {@code timeoutMillis} for room in the body pipe.
+   * The wait is bounded because the caller is the connection's reader thread: a handler that never reads its body must
+   * not hold up every other stream on the connection.
+   *
+   * @param timeoutMillis How long to wait for the handler to make room, in milliseconds.
+   * @return False when the handler made no room in time, and the caller must reset the stream.
+   */
+  public boolean endBody(long timeoutMillis) {
+    BlockingQueue<byte[]> pipe = this.pipe;
+    if (pipe == null) {
+      return true;
+    }
+
+    try {
+      return pipe.offer(HTTP2InputStream.eofSentinel(), timeoutMillis, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return true;
+    }
+  }
+
+  /**
    * Validates {@code frame} against this stream's RFC 9113 §5.1 state (the design §5 matrix) and delegates legal frames
    * to the per-connection handlers. Frame-type rate limits run before state validation, preserving today's check
    * ordering (flood frames aimed at dead streams still count).
