@@ -659,10 +659,11 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
 
   @DataProvider
   public Object[][] handlerResets() {
-    // Whether the handler fails on its own, and the RST_STREAM code the server sends.
+    // Whether the handler fails on its own, and the RST_STREAM code the server sends. Either way the server answers
+    // first, with a content-too-large or a server error status, so the reset only stops the upload.
     return new Object[][]{
         {false, 0x0 /* NO_ERROR */},
-        {true, 0x2 /* INTERNAL_ERROR */}
+        {true, 0x0 /* NO_ERROR */}
     };
   }
 
