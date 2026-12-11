@@ -16,7 +16,7 @@ import module java.base;
  * ({@link HTTPTools#isValueCharacter}). The OWS (any mix of SP and HTAB) surrounding the value is not part of the
  * value and is stripped before emission. A field is emitted to the {@link FieldConsumer} once per non-empty value, at
  * the value-to-CR transition; a field whose value is empty (or nothing but OWS) never enters the {@code Value} state
- * and is therefore dropped, mirroring the request-preamble parser.
+ * and is reported by name to {@link FieldConsumer#emptyField} instead, which drops it unless the consumer overrides it.
  *
  * <p>The parser is fed buffer slices via {@link #feed}; its state and partial name/value accumulators persist across
  * calls, so a field — or the whole block — may span any number of feeds. The caller owns the buffer and the read loop.
@@ -70,6 +70,9 @@ public final class HTTPFieldParser {
               new String(nameBuffer, 0, nameLength, StandardCharsets.UTF_8),
               new String(valueBuffer, 0, trimmedLength, StandardCharsets.UTF_8)
           );
+        } else if (current == FieldState.Colon && next == FieldState.FieldCR) {
+          // The value is empty or nothing but OWS, so there is nothing to emit. Report the name and let the consumer decide.
+          consumer.emptyField(new String(nameBuffer, 0, nameLength, StandardCharsets.UTF_8));
         }
 
         // Seed the destination buffer when entering a storing state. The buffers are never zero-length, so the first
