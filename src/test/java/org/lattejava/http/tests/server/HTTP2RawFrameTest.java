@@ -1771,7 +1771,12 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
   @Test
   public void mid_stream_headers_without_end_stream_triggers_rst_stream_protocol_error() throws Exception {
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
-    HTTPHandler handler = (req, res) -> res.setStatus(200);
+    // The handler waits, so it can't answer and reset the stream before the second HEADERS frame is processed.
+    var release = new CountDownLatch(1);
+    HTTPHandler handler = (req, res) -> {
+      release.await(10, TimeUnit.SECONDS);
+      res.setStatus(200);
+    };
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
         var out = sock.getOutputStream();
@@ -1786,6 +1791,8 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
         sock.setSoTimeout(5000);
         int errorCode = readUntilRstStream(sock.getInputStream());
         assertEquals(errorCode, 0x1, "Expected RST_STREAM(PROTOCOL_ERROR=0x1) for mid-stream HEADERS; got: " + errorCode);
+      } finally {
+        release.countDown();
       }
     }
   }
