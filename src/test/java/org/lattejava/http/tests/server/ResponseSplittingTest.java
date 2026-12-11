@@ -9,6 +9,7 @@ import module org.lattejava.http;
 import module org.testng;
 
 import org.lattejava.http.Cookie;
+import org.lattejava.http.server.internal.h2.*;
 
 import static org.testng.Assert.*;
 
@@ -56,7 +57,7 @@ public class ResponseSplittingTest extends BaseHTTP2RawTest {
       res.setStatus(200);
     };
 
-    assertH2StreamResetBeforeHeaders(handler);
+    assertH2ServerErrorWithoutHandlerFields(handler);
   }
 
   @Test
@@ -66,7 +67,7 @@ public class ResponseSplittingTest extends BaseHTTP2RawTest {
       res.setStatus(200);
     };
 
-    assertH2StreamResetBeforeHeaders(handler);
+    assertH2ServerErrorWithoutHandlerFields(handler);
   }
 
   @Test
@@ -300,39 +301,24 @@ public class ResponseSplittingTest extends BaseHTTP2RawTest {
   }
 
   /**
-   * Runs one h2c request against the handler and asserts that the server resets the stream with
-   * RST_STREAM(INTERNAL_ERROR) before emitting any response HEADERS frame — i.e. validation fired before anything was
-   * HPACK-encoded and nothing splittable reached the wire.
+   * Runs one h2c request against the handler and asserts that the server answers with a server error that carries
+   * nothing the handler set — i.e. validation fired before anything was HPACK-encoded and nothing splittable reached
+   * the wire.
    */
-  private void assertH2StreamResetBeforeHeaders(HTTPHandler handler) throws Exception {
+  private void assertH2ServerErrorWithoutHandlerFields(HTTPHandler handler) throws Exception {
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
-    try (HTTPServer server = makeServer("http", handler, listener).start();
+    try (HTTPServer server = makeServer("http", handler, listener).withSendDateHeader(false).start();
          Socket sock = openH2CConnection(server.getActualPort())) {
       var out = sock.getOutputStream();
       writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 | 0x1, 1); // HEADERS, END_HEADERS | END_STREAM
       out.write(MINIMAL_HPACK_GET);
       out.flush();
 
+      // The first response HEADERS frame is the whole header block.
       sock.setSoTimeout(5000);
-      var in = sock.getInputStream();
-      // Drain frames until the first HEADERS (0x1) or RST_STREAM (0x3): whichever arrives first decides the test.
-      while (true) {
-        int b0 = in.read();
-        assertNotEquals(b0, -1, "Connection closed before HEADERS or RST_STREAM arrived");
-        byte[] rest = new byte[8];
-        assertEquals(in.readNBytes(rest, 0, 8), 8, "EOF while reading a frame header");
-        int length = ((b0 & 0xFF) << 16) | ((rest[0] & 0xFF) << 8) | (rest[1] & 0xFF);
-        int type = rest[2] & 0xFF;
-        byte[] payload = in.readNBytes(length);
-        if (type == 0x1) {
-          fail("Server emitted a response HEADERS frame — the invalid value was not rejected before emission.");
-        }
-        if (type == 0x3) {
-          int code = ((payload[0] & 0xFF) << 24) | ((payload[1] & 0xFF) << 16) | ((payload[2] & 0xFF) << 8) | (payload[3] & 0xFF);
-          assertEquals(code, 0x2, "Expected RST_STREAM error code INTERNAL_ERROR (0x2); got: [" + code + "]");
-          return;
-        }
-      }
+      byte[] block = awaitFrame(sock.getInputStream(), 0x1, 0x4);
+      var fields = new HPACKDecoder(new HPACKDynamicTable(4096)).decode(block);
+      assertEquals(fields, List.of(new HPACKDynamicTable.HeaderField(":status", "500")));
     }
   }
 }

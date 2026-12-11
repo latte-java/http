@@ -9,8 +9,9 @@ import module org.lattejava.http;
 
 import java.time.Duration;
 
+import org.lattejava.http.Cookie;
 import org.lattejava.http.server.internal.h2.*;
-import org.testng.annotations.Test;
+import org.testng.annotations.*;
 
 import static org.testng.Assert.*;
 
@@ -40,25 +41,36 @@ public class HTTP2HandlerExceptionTest extends BaseHTTP2RawTest {
     }
   }
 
-  @Test
-  public void processingException_dropsHandlerContentLength() throws Exception {
-    // Use case: A handler that sets a content length and then throws a processing exception gets an empty error
-    // response with the exception's status and no content length.
+  @Test(dataProvider = "failures")
+  public void errorResponse_dropsWhatTheHandlerSet(RuntimeException failure, String status) throws Exception {
+    // Use case: A handler that sets headers, a cookie, a content length and a trailer and then throws gets an empty
+    // error response that carries only the status, as on HTTP/1.1.
     HTTPHandler handler = (_, res) -> {
+      res.setHeader("X-Custom", "value");
+      res.setHeader(HTTPValues.Headers.ContentEncoding, HTTPValues.ContentEncodings.Gzip);
       res.setContentLength(100);
-      throw new UnprocessableContentException("Bad content");
+      res.addCookie(new Cookie("session", "abc"));
+      res.addTrailer("x-checksum", "abc");
+      throw failure;
     };
 
     try (var server = makeH2CServer(handler).start(); var socket = openH2CConnection(server.getActualPort())) {
       Response response = get(socket, new HPACKDecoder(new HPACKDynamicTable(4096)), 1);
 
-      assertEquals(response.headerBlocks.size(), 1);
-      assertEquals(response.header(":status"), "422");
-      assertNull(response.header("content-length"));
+      assertEquals(response.headerBlocks, List.of(Map.of(":status", status)));
       assertEquals(response.dataLength, 0);
       assertTrue(response.endStream);
       assertEquals(response.resetCode, -1);
     }
+  }
+
+  @DataProvider
+  public Object[][] failures() {
+    // A processing exception that carries its own status, and an unexpected exception.
+    return new Object[][]{
+        {new UnprocessableContentException("Bad content"), "422"},
+        {new IllegalStateException("Bad state"), "500"}
+    };
   }
 
   @Test
@@ -223,7 +235,8 @@ public class HTTP2HandlerExceptionTest extends BaseHTTP2RawTest {
   private HTTPServer makeH2CServer(HTTPHandler handler) {
     return new HTTPServer().withHandler(handler)
                            .withProcessingTimeoutDuration(Duration.ofSeconds(10))
-                           .withListener(sniffListener());
+                           .withListener(sniffListener())
+                           .withSendDateHeader(false);
   }
 
   private static class Response {

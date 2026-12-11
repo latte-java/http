@@ -144,7 +144,7 @@ public class HTTP2HandlerDelegate implements Runnable {
 
   /**
    * Answers a request whose handler failed. A response that isn't committed is replaced by an empty one with the given
-   * status. A committed response can't be changed, and neither can one that fails to be written, so the stream is reset
+   * status and none of the headers, cookies or trailers the handler set. A committed response can't be changed, and neither can one that fails to be written, so the stream is reset
    * with RST_STREAM(INTERNAL_ERROR) to tell the client the response is incomplete.
    *
    * @param status       The status of the error response.
@@ -158,8 +158,9 @@ public class HTTP2HandlerDelegate implements Runnable {
     boolean sent = false;
     if (!response.isCommitted()) {
       try {
-        // The error response has no content, so a length the handler set would be wrong (RFC 9113 §8.1.1).
-        response.removeHeader(HTTPValues.Headers.ContentLength);
+        // Drop everything the handler set, as HTTP/1.1 does. The error response has no content, so a length or an
+        // encoding the handler set would be wrong (RFC 9113 §8.1.1), and a header it set for a success has no place here.
+        response.reset();
         response.setStatus(status);
         var errorProtocol = new HTTP2OutputProtocol(response, stream, encoder, writer, connectionSendWindow, peerSettings);
         var errorOutputStream = new HTTPOutputStream(configuration, request, response, errorProtocol);
