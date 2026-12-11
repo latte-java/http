@@ -111,28 +111,7 @@ public class HTTP2HandlerDelegate implements Runnable {
       // Expected processing errors (e.g. ContentTooLargeException → 413). Send a proper HTTP error response
       // so the client receives the status code rather than a RST_STREAM(INTERNAL_ERROR).
       logger.log(Level.DEBUG, "h2 handler processing exception on stream [{0}]: [{1}]", stream.streamId(), e.getMessage());
-      if (e.getStatus() >= 400 && e.getStatus() <= 499 && instrumenter != null) {
-        instrumenter.badRequest();
-      }
-
-      try {
-        response.setStatus(e.getStatus());
-        var errorProtocol = new HTTP2OutputProtocol(response, stream, encoder, writer, connectionSendWindow, peerSettings);
-        var errorOutputStream = new HTTPOutputStream(configuration, request, response, errorProtocol);
-        errorOutputStream.setSuppressBody(suppressBody);
-        response.setOutputStream(errorOutputStream);
-        response.close();
-      } catch (Exception writeEx) {
-        logger.log(Level.DEBUG, MessageFormat.format("Failed to write error response for stream [{0}]", stream.streamId()), writeEx);
-      }
-      // RFC 9113 §8.1: after a complete response, the server MAY send RST_STREAM(NO_ERROR) to ask the client to
-      // stop uploading the rest of the request body. Without this, the client keeps sending DATA frames that we
-      // would silently drain (or the connection-level flow window would stall). Skip when the client has already
-      // reset the stream (RFC 9113 §5.4.2 forbids RST_STREAM in response to RST_STREAM).
-      if (stream.state() != HTTP2Stream.State.CLOSED) {
-        writer.enqueueOrCloseWriter(new HTTP2Frame.RSTStreamFrame(stream.streamId(), HTTP2ErrorCode.NO_ERROR.value));
-      }
-      stream.deregisterReset();
+      sendError(e.getStatus(), suppressBody);
     } catch (Exception e) {
       if (stream.sendWindow().isClosed()) {
         // The stream was reset by either side, and RFC 9113 §5.4.2 forbids answering a reset with another RST_STREAM.
@@ -147,7 +126,61 @@ public class HTTP2HandlerDelegate implements Runnable {
         return;
       }
 
-      logger.log(Level.ERROR, MessageFormat.format("h2 handler exception on stream [{0}]", stream.streamId()), e);
+      // The unexpected exception handler does the logging and picks the status, as it does on HTTP/1.1.
+      logger.log(Level.DEBUG, "h2 handler exception on stream [{0}]: [{1}]", stream.streamId(), e.toString());
+      var context = new ExceptionHandlerContext(request, HTTPValues.Status.InternalServerError, e);
+      try {
+        configuration.getUnexpectedExceptionHandler().handle(context);
+      } catch (Throwable ignore) {
+      }
+
+      sendError(context.getStatusCode(), suppressBody);
+    } finally {
+      // Clean up temporary files if instructed to do so, using the request-scoped configuration as HTTP/1.1 does.
+      request.getMultiPartStreamProcessor().deleteTemporaryFiles();
+      handlerThreads.remove(self);
+    }
+  }
+
+  /**
+   * Answers a request whose handler failed. A response that isn't committed is replaced by an empty one with the given
+   * status. A committed response can't be changed, and neither can one that fails to be written, so the stream is reset
+   * with RST_STREAM(INTERNAL_ERROR) to tell the client the response is incomplete.
+   *
+   * @param status       The status of the error response.
+   * @param suppressBody Whether the request was a HEAD request.
+   */
+  private void sendError(int status, boolean suppressBody) {
+    if (status >= 400 && status <= 499 && instrumenter != null) {
+      instrumenter.badRequest();
+    }
+
+    boolean sent = false;
+    if (!response.isCommitted()) {
+      try {
+        // The error response has no content, so a length the handler set would be wrong (RFC 9113 §8.1.1).
+        response.removeHeader(HTTPValues.Headers.ContentLength);
+        response.setStatus(status);
+        var errorProtocol = new HTTP2OutputProtocol(response, stream, encoder, writer, connectionSendWindow, peerSettings);
+        var errorOutputStream = new HTTPOutputStream(configuration, request, response, errorProtocol);
+        errorOutputStream.setSuppressBody(suppressBody);
+        response.setOutputStream(errorOutputStream);
+        response.close();
+        sent = true;
+      } catch (Exception e) {
+        logger.log(Level.DEBUG, MessageFormat.format("Failed to write error response for stream [{0}]", stream.streamId()), e);
+      }
+    }
+
+    if (sent) {
+      // RFC 9113 §8.1: after a complete response, the server MAY send RST_STREAM(NO_ERROR) to ask the client to
+      // stop uploading the rest of the request body. Without this, the client keeps sending DATA frames that we
+      // would silently drain (or the connection-level flow window would stall). Skip when the client has already
+      // reset the stream (RFC 9113 §5.4.2 forbids RST_STREAM in response to RST_STREAM).
+      if (stream.state() != HTTP2Stream.State.CLOSED) {
+        writer.enqueueOrCloseWriter(new HTTP2Frame.RSTStreamFrame(stream.streamId(), HTTP2ErrorCode.NO_ERROR.value));
+      }
+    } else if (!stream.sendWindow().isClosed()) {
       // offer with short timeout — the writer may already be dead and the queue full during connection teardown.
       // We don't want this cleanup path to block, but a silently dropped RST_STREAM is worth a debug log so that
       // backed-up writer-queue scenarios are visible.
@@ -159,11 +192,8 @@ public class HTTP2HandlerDelegate implements Runnable {
       } catch (InterruptedException ie) {
         Thread.currentThread().interrupt();
       }
-      stream.deregisterReset();
-    } finally {
-      // Clean up temporary files if instructed to do so, using the request-scoped configuration as HTTP/1.1 does.
-      request.getMultiPartStreamProcessor().deleteTemporaryFiles();
-      handlerThreads.remove(self);
     }
+
+    stream.deregisterReset();
   }
 }
