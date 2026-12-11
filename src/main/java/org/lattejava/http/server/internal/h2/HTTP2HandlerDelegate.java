@@ -27,6 +27,8 @@ public class HTTP2HandlerDelegate implements Runnable {
 
   private final Set<Thread> handlerThreads;
 
+  private final Instrumenter instrumenter;
+
   private final HTTP2Settings peerSettings;
 
   // Set when the request headers couldn't be decoded. The handler is skipped and this is answered as a response.
@@ -41,13 +43,14 @@ public class HTTP2HandlerDelegate implements Runnable {
   private final HTTP2WriterThread writer;
 
   public HTTP2HandlerDelegate(HTTPServerConfiguration configuration, HTTP2Window connectionSendWindow,
-                              HPACKEncoder encoder, Set<Thread> handlerThreads, HTTP2Settings peerSettings,
-                              HTTPProcessingException rejection, HTTPRequest request, HTTPResponse response,
-                              HTTP2Stream stream, HTTP2WriterThread writer) {
+                              HPACKEncoder encoder, Set<Thread> handlerThreads, Instrumenter instrumenter,
+                              HTTP2Settings peerSettings, HTTPProcessingException rejection, HTTPRequest request,
+                              HTTPResponse response, HTTP2Stream stream, HTTP2WriterThread writer) {
     this.configuration = configuration;
     this.connectionSendWindow = connectionSendWindow;
     this.encoder = encoder;
     this.handlerThreads = handlerThreads;
+    this.instrumenter = instrumenter;
     this.peerSettings = peerSettings;
     this.rejection = rejection;
     this.request = request;
@@ -105,6 +108,10 @@ public class HTTP2HandlerDelegate implements Runnable {
       // Expected processing errors (e.g. ContentTooLargeException → 413). Send a proper HTTP error response
       // so the client receives the status code rather than a RST_STREAM(INTERNAL_ERROR).
       logger.log(Level.DEBUG, "h2 handler processing exception on stream [{0}]: [{1}]", stream.streamId(), e.getMessage());
+      if (e.getStatus() >= 400 && e.getStatus() <= 499 && instrumenter != null) {
+        instrumenter.badRequest();
+      }
+
       try {
         response.setStatus(e.getStatus());
         var errorProtocol = new HTTP2OutputProtocol(response, stream, encoder, writer, connectionSendWindow, peerSettings);
