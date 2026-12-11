@@ -18,14 +18,104 @@ import static org.testng.Assert.*;
  * reaper to evict a healthy, slowly-dribbled follow-up request.
  * <p>
  * The follow-up request's <em>preamble</em> is dribbled (not its body): {@code HTTP1Connection} holds
- * {@code State.Read} for the entire header parse but transitions to {@code State.Process} before the body is read, so
- * the slow-reader floor applies to the header dribble. The dribble rate (~2 KB/s) sits above the 1 KB/s floor, yet the
+ * {@code State.Read} for the entire header parse, so the slow-reader floor applies to the header dribble as one read
+ * phase. The dribble rate (~2 KB/s) sits above the 1 KB/s floor, yet the
  * un-reset lifetime average — tiny bytes divided by the 10+ s that includes the idle gap — falls below it, so the old
  * reaper evicts mid-preamble. The phase epoch reset must let the new request survive.
  *
  * @author Brian Pontarelli
  */
 public class HTTP1LifecycleTest extends BaseTest {
+  @Test(groups = "timeouts")
+  public void busyHandlerAfterSlowStartOfRequestBodyIsNotEvicted() throws Exception {
+    // Use case: A handler that stops reading after a slow start to the body is not evicted while it works, because the
+    // minimum read throughput only applies while a read is waiting on the client.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var received = new AtomicInteger(-1);
+    byte[] slowStart = new byte[20];
+    byte[] rest = new byte[8192];
+    HTTPHandler handler = (req, res) -> {
+      // Read the slow start of the body, work past the calculation delay without reading, then read the rest.
+      var in = req.getInputStream();
+      int total = in.readNBytes(slowStart.length).length;
+      sleep(5_000);
+      total += in.readAllBytes().length;
+      received.set(total);
+      res.setStatus(200);
+    };
+
+    try (var server = lifecycleServer(instrumenter).withHandler(handler)
+                                                   .withMinimumReadThroughput(1024)
+                                                   .withProcessingTimeoutDuration(Duration.ofSeconds(30))
+                                                   .withReadThroughputCalculationDelayDuration(Duration.ofSeconds(2))
+                                                   .start();
+         var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      socket.setSoTimeout(15_000);
+      var out = socket.getOutputStream();
+
+      // Trickle the start of the body within the calculation delay, leaving a measured rate far below the minimum.
+      out.write(("POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " + (slowStart.length + rest.length) + "\r\n\r\n").getBytes());
+      out.flush();
+      trickle(out, slowStart);
+
+      // Send the rest at full speed while the handler is still busy.
+      out.write(rest);
+      out.flush();
+
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+      assertTrue(response.startsWith("HTTP/1.1 200 "), response);
+      assertEquals(received.get(), slowStart.length + rest.length);
+      assertEquals(instrumenter.getClosedConnections(), 0);
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void keepAliveFollowUpAfterRequestBodyIsNotEvicted() throws Exception {
+    // Use case: After a request with a body, a connection that idles longer than the processing timeout still serves a
+    // follow-up request with a slow handler, because the idle wait is charged to neither request.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var requests = new AtomicInteger();
+    HTTPHandler handler = (req, res) -> {
+      req.getInputStream().readAllBytes();
+      // Only the follow-up request is slow.
+      if (requests.incrementAndGet() > 1) {
+        sleep(3_000);
+      }
+      res.setStatus(200);
+    };
+
+    try (var server = lifecycleServer(instrumenter).withHandler(handler)
+                                                   .withProcessingTimeoutDuration(Duration.ofSeconds(5))
+                                                   .withReadThroughputCalculationDelayDuration(Duration.ofMillis(100))
+                                                   .start();
+         var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      socket.setSoTimeout(15_000);
+      var out = socket.getOutputStream();
+      var in = socket.getInputStream();
+      byte[] headers = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 400\r\n\r\n".getBytes();
+      byte[] body = new byte[400];
+
+      // The first request sends its body after the headers, so the handler reads it from the socket.
+      out.write(headers);
+      out.flush();
+      Thread.sleep(200);
+      out.write(body);
+      out.flush();
+      assertTrue(readFullResponse(in).startsWith("HTTP/1.1 200"));
+
+      // Idle past the processing timeout and several reaper cycles with the finished body still attached.
+      Thread.sleep(6_000);
+
+      // The follow-up request arrives in one piece and its handler outlasts a reaper cycle.
+      out.write(headers);
+      out.write(body);
+      out.flush();
+      assertTrue(readFullResponse(in).startsWith("HTTP/1.1 200"));
+      assertEquals(requests.get(), 2);
+      assertEquals(instrumenter.getClosedConnections(), 0);
+    }
+  }
+
   @Test(groups = "timeouts")
   public void keepAliveIdleGapDoesNotPoisonTheNextRequest() throws Exception {
     try (var server = new HTTPServer().withHandler((req, res) -> {
@@ -125,6 +215,134 @@ public class HTTP1LifecycleTest extends BaseTest {
   }
 
   @Test(groups = "timeouts")
+  public void minimumReadThroughputDisabledAllowsSlowHeadersAndBody() throws Exception {
+    // Use case: With the minimum read throughput disabled, a request whose headers and body are both trickled is
+    // never evicted and the handler receives the whole body.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var received = new AtomicInteger(-1);
+    try (var server = bodyServer(instrumenter, received).withMinimumReadThroughput(-1).start();
+         var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      socket.setSoTimeout(15_000);
+      var out = socket.getOutputStream();
+
+      // Trickle the headers and then the body, each across more than one reaper cycle.
+      int bodyLength = 50;
+      trickle(out, ("POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " + bodyLength + "\r\n\r\n").getBytes());
+      trickle(out, new byte[bodyLength]);
+
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+      assertTrue(response.startsWith("HTTP/1.1 200 "), response);
+      assertEquals(received.get(), bodyLength);
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void pauseBeforeRequestBodyIsNotEvicted() throws Exception {
+    // Use case: A client that waits before sending its body and then sends it above the minimum read throughput is not
+    // evicted, because the wait before the first body byte is not measured.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var received = new AtomicInteger(-1);
+    try (var server = bodyServer(instrumenter, received).start();
+         var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      socket.setSoTimeout(15_000);
+      var out = socket.getOutputStream();
+
+      // Send the headers, then nothing for longer than a reaper cycle.
+      int pieces = 25;
+      byte[] piece = new byte[4096];
+      out.write(("POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " + (pieces * piece.length) + "\r\n\r\n").getBytes());
+      out.flush();
+      Thread.sleep(3_000);
+
+      // Send the body above the minimum, slowly enough that the pause would sink the rate if it counted.
+      for (int i = 0; i < pieces; i++) {
+        out.write(piece);
+        out.flush();
+        Thread.sleep(100);
+      }
+
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+      assertTrue(response.startsWith("HTTP/1.1 200 "), response);
+      assertEquals(received.get(), pieces * piece.length);
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void slowChunkedRequestBodyIsEvicted() throws Exception {
+    // Use case: A chunked body trickled below the minimum read throughput is evicted while the handler is still
+    // reading it, and the handler never answers.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var received = new AtomicInteger(-1);
+    try (var server = bodyServer(instrumenter, received).start();
+         var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      socket.setSoTimeout(15_000);
+      var out = socket.getOutputStream();
+
+      // Send the headers at full speed, then trickle one chunk and the terminating chunk.
+      out.write("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n".getBytes());
+      out.flush();
+      byte[] data = new byte[400];
+      var chunked = new ByteArrayOutputStream();
+      chunked.write((Integer.toHexString(data.length) + "\r\n").getBytes());
+      chunked.write(data);
+      chunked.write("\r\n0\r\n\r\n".getBytes());
+      long start = System.currentTimeMillis();
+      Thread trickler = Thread.ofVirtual().start(() -> trickle(out, chunked.toByteArray()));
+
+      assertServerClosed(socket.getInputStream());
+      long elapsed = System.currentTimeMillis() - start;
+      trickler.interrupt();
+
+      assertTrue(elapsed < 8_000, "Slow-body eviction landed at [" + elapsed + "] ms");
+      assertEquals(received.get(), -1);
+      assertEquals(instrumenter.getAcceptedRequests(), 1);
+      assertEquals(instrumenter.getClosedConnections(), 1);
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void slowHandlerReadingFastRequestBodyIsNotEvicted() throws Exception {
+    // Use case: A handler that consumes a quickly sent body far below the minimum read throughput is not evicted,
+    // because the time the handler spends between reads is not measured.
+    var received = new AtomicInteger(-1);
+    HTTPHandler handler = (req, res) -> {
+      // Consume the body in small pieces with a pause between them.
+      var in = req.getInputStream();
+      byte[] piece = new byte[100];
+      int total = 0;
+      int read;
+      while ((read = in.readNBytes(piece, 0, piece.length)) > 0) {
+        total += read;
+        sleep(250);
+      }
+      received.set(total);
+      res.setStatus(200);
+    };
+
+    try (var server = new HTTPServer().withHandler(handler)
+                                      .withProcessingTimeoutDuration(Duration.ofSeconds(30))
+                                      .withReadThroughputCalculationDelayDuration(Duration.ofMillis(100))
+                                      .withListener(new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0))
+                                      .start();
+         var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      socket.setSoTimeout(15_000);
+      var out = socket.getOutputStream();
+
+      // Send the headers on their own so the handler reads the body from the socket, then the whole body at once.
+      byte[] body = new byte[1200];
+      out.write(("POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " + body.length + "\r\n\r\n").getBytes());
+      out.flush();
+      Thread.sleep(200);
+      out.write(body);
+      out.flush();
+
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+      assertTrue(response.startsWith("HTTP/1.1 200 "), response);
+      assertEquals(received.get(), body.length);
+    }
+  }
+
+  @Test(groups = "timeouts")
   public void slowPreambleIsEvicted() throws Exception {
     // Use case: A follow-up request whose preamble is trickled below the minimum read throughput is evicted by the
     // reaper before the handler runs, and the eviction is counted once.
@@ -176,6 +394,128 @@ public class HTTP1LifecycleTest extends BaseTest {
     }
   }
 
+  @Test(groups = "timeouts")
+  public void slowRequestBodyAfterExpectContinueIsEvicted() throws Exception {
+    // Use case: A client that is told to continue and then trickles its body below the minimum read throughput is
+    // evicted while the handler is still reading it, and the handler never answers.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var received = new AtomicInteger(-1);
+    try (var server = bodyServer(instrumenter, received).start();
+         var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      socket.setSoTimeout(15_000);
+      var out = socket.getOutputStream();
+      var in = socket.getInputStream();
+
+      // Send the headers and wait for the interim response.
+      out.write("POST / HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 400\r\n\r\n".getBytes());
+      out.flush();
+      assertTrue(readFullResponse(in).startsWith("HTTP/1.1 100 "));
+
+      // Trickle the body.
+      long start = System.currentTimeMillis();
+      Thread trickler = Thread.ofVirtual().start(() -> trickle(out, new byte[400]));
+
+      assertServerClosed(in);
+      long elapsed = System.currentTimeMillis() - start;
+      trickler.interrupt();
+
+      assertTrue(elapsed < 8_000, "Slow-body eviction landed at [" + elapsed + "] ms");
+      assertEquals(received.get(), -1);
+      assertEquals(instrumenter.getAcceptedRequests(), 1);
+      assertEquals(instrumenter.getClosedConnections(), 1);
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void slowRequestBodyIsEvicted() throws Exception {
+    // Use case: Under the default minimum read throughput, a body trickled below it is evicted while the handler is
+    // still reading it, and the handler never answers.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var received = new AtomicInteger(-1);
+    try (var server = bodyServer(instrumenter, received).start();
+         var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      socket.setSoTimeout(15_000);
+      var out = socket.getOutputStream();
+
+      // Send the headers at full speed, then trickle the body.
+      out.write("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 400\r\n\r\n".getBytes());
+      out.flush();
+      long start = System.currentTimeMillis();
+      Thread trickler = Thread.ofVirtual().start(() -> trickle(out, new byte[400]));
+
+      assertServerClosed(socket.getInputStream());
+      long elapsed = System.currentTimeMillis() - start;
+      trickler.interrupt();
+
+      assertTrue(elapsed < 8_000, "Slow-body eviction landed at [" + elapsed + "] ms");
+      assertEquals(received.get(), -1);
+      assertEquals(instrumenter.getAcceptedRequests(), 1);
+      assertEquals(instrumenter.getClosedConnections(), 1);
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void slowUnreadRequestBodyIsEvictedWhileDraining() throws Exception {
+    // Use case: When the handler answers without reading the body, a body trickled below the minimum read throughput
+    // is evicted while the server drains it, after the response was sent.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    try (var server = lifecycleServer(instrumenter).withReadThroughputCalculationDelayDuration(Duration.ofMillis(100)).start();
+         var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      socket.setSoTimeout(15_000);
+      var out = socket.getOutputStream();
+      var in = socket.getInputStream();
+
+      // Send the headers at full speed, then trickle the body.
+      out.write("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 400\r\n\r\n".getBytes());
+      out.flush();
+      long start = System.currentTimeMillis();
+      Thread trickler = Thread.ofVirtual().start(() -> trickle(out, new byte[400]));
+
+      // The handler's response arrives, then the server closes the connection instead of waiting for the body.
+      assertTrue(readFullResponse(in).startsWith("HTTP/1.1 200"));
+      assertServerClosed(in);
+      long elapsed = System.currentTimeMillis() - start;
+      trickler.interrupt();
+
+      assertTrue(elapsed < 8_000, "Slow-body eviction landed at [" + elapsed + "] ms");
+      assertEquals(instrumenter.getClosedConnections(), 1);
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void stalledRequestBodyIsClosedByTheProcessingTimeout() throws Exception {
+    // Use case: A client that sends part of its body quickly and then goes silent is not evicted for slow reading,
+    // since only completed reads are measured. The processing timeout closes it and the handler never answers.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var received = new AtomicInteger(-1);
+    Duration processingTimeout = Duration.ofSeconds(3);
+    try (var server = bodyServer(instrumenter, received).withProcessingTimeoutDuration(processingTimeout).start();
+         var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      socket.setSoTimeout(15_000);
+      var out = socket.getOutputStream();
+
+      // Send the headers, then the start of the body in two quick pieces so a healthy rate is measured.
+      byte[] piece = new byte[4096];
+      out.write(("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + (piece.length * 4) + "\r\n\r\n").getBytes());
+      out.flush();
+      for (int i = 0; i < 2; i++) {
+        Thread.sleep(50);
+        out.write(piece);
+        out.flush();
+      }
+
+      // Send nothing more. The close comes from the processing timeout, so it can't land before that has passed.
+      long start = System.currentTimeMillis();
+      assertServerClosed(socket.getInputStream());
+      long elapsed = System.currentTimeMillis() - start;
+
+      assertTrue(elapsed >= processingTimeout.toMillis() - 500 && elapsed < 10_000, "Stalled-body close landed at [" + elapsed + "] ms");
+      assertEquals(received.get(), -1);
+      assertEquals(instrumenter.getAcceptedRequests(), 1);
+      assertEquals(instrumenter.getClosedConnections(), 1);
+    }
+  }
+
   private void assertServerClosed(InputStream in) throws IOException {
     // The server's close shows up as EOF, or as a reset when it closed with our unread bytes still queued.
     try {
@@ -184,6 +524,15 @@ public class HTTP1LifecycleTest extends BaseTest {
     } catch (SocketException e) {
       assertTrue(e.getMessage().contains("reset"), "Unexpected socket failure: " + e);
     }
+  }
+
+  private HTTPServer bodyServer(Instrumenter instrumenter, AtomicInteger received) {
+    // The handler reads the whole body and records its length. The read throughput is measured almost at once.
+    return lifecycleServer(instrumenter).withHandler((req, res) -> {
+                                          received.set(req.getInputStream().readAllBytes().length);
+                                          res.setStatus(200);
+                                        })
+                                        .withReadThroughputCalculationDelayDuration(Duration.ofMillis(100));
   }
 
   private HTTPServer lifecycleServer(Instrumenter instrumenter) {
@@ -207,5 +556,18 @@ public class HTTP1LifecycleTest extends BaseTest {
       buf.append(new String(chunk, 0, n));
     }
     return buf.toString();
+  }
+
+  private void trickle(OutputStream out, byte[] bytes) {
+    // Two bytes at a time with a pause between them, far below any minimum read throughput.
+    try {
+      for (int i = 0; i < bytes.length; i += 2) {
+        out.write(bytes, i, Math.min(2, bytes.length - i));
+        out.flush();
+        Thread.sleep(100);
+      }
+    } catch (IOException | InterruptedException ignore) {
+      // The server closed the connection, or the test is done with the trickle.
+    }
   }
 }

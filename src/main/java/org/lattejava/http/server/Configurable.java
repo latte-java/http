@@ -286,6 +286,10 @@ public interface Configurable<T extends Configurable<T>> {
   /**
    * This configures the minimum number of bytes per second that a client must send a request to the server before the
    * server closes the connection. Set this to -1 to disable this check.
+   * <p>
+   * The minimum applies to the request headers and to the request body, each measured from its own first byte. The
+   * rate is the bytes read divided by the time the server spent waiting on the client for them, so the time a handler
+   * spends between reads of a request body does not count against the client.
    *
    * @param bytesPerSecond The bytes per second throughput.
    * @return This.

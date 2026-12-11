@@ -54,29 +54,31 @@ public class ThroughputInputStream extends InputStream {
 
   @Override
   public int read() throws IOException {
-    int read = delegate.read();
-    if (read != -1) {
-      throughput.read(1);
+    long start = throughput.readStarted();
+    int read = -1;
+    try {
+      read = delegate.read();
+      return read;
+    } finally {
+      throughput.readFinished(read == -1 ? -1 : 1, start);
     }
-    return read;
   }
 
   @Override
   public int read(byte[] b) throws IOException {
-    int read = delegate.read(b);
-    if (read != -1) {
-      throughput.read(read);
-    }
-    return read;
+    return read(b, 0, b.length);
   }
 
   @Override
   public int read(byte[] b, int off, int len) throws IOException {
-    int read = delegate.read(b, off, len);
-    if (read != -1) {
-      throughput.read(read);
+    long start = throughput.readStarted();
+    int read = -1;
+    try {
+      read = delegate.read(b, off, len);
+      return read;
+    } finally {
+      throughput.readFinished(read, start);
     }
-    return read;
   }
 
   @Override
@@ -86,8 +88,13 @@ public class ThroughputInputStream extends InputStream {
 
   @Override
   public long skip(long n) throws IOException {
-    long skipped = delegate.skip(n);
-    throughput.read(skipped);
-    return skipped;
+    long start = throughput.readStarted();
+    long skipped = -1;
+    try {
+      skipped = delegate.skip(n);
+      return skipped;
+    } finally {
+      throughput.readFinished(skipped, start);
+    }
   }
 }

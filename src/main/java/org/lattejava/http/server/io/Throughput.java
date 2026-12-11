@@ -40,6 +40,10 @@ public class Throughput {
 
   private long numberOfBytesWritten;
 
+  private volatile boolean readInProgress;
+
+  private long readWaitNanos;
+
   public Throughput(long readThroughputDelay, long writeThroughputDelay) {
     this.readThroughputDelay = readThroughputDelay;
     this.writeThroughputDelay = writeThroughputDelay;
@@ -61,23 +65,64 @@ public class Throughput {
   }
 
   /**
-   * Signals that some number of bytes were read from a client.
+   * Signals that a read from the client has returned.
    *
-   * @param numberOfBytes The number of bytes.
+   * @param numberOfBytes  The number of bytes read, or a negative number when the read hit the end of the stream or
+   *                       failed. Nothing is recorded for a negative number.
+   * @param readStartNanos The value {@link #readStarted()} returned for this read.
    */
-  public synchronized void read(long numberOfBytes) {
-    long now = System.currentTimeMillis();
-    if (firstReadInstant == 0) {
-      firstReadInstant = now;
-    }
+  public void readFinished(long numberOfBytes, long readStartNanos) {
+    // Take the end of the read before the lock, in a synchronized block rather than a synchronized method, so that time
+    // spent waiting for the lock is not counted as time spent waiting on the client.
+    long readEndNanos = System.nanoTime();
+    synchronized (this) {
+      readInProgress = false;
+      if (numberOfBytes < 0) {
+        return;
+      }
 
-    numberOfBytesRead += numberOfBytes;
-    lastReadInstant = now;
+      long now = System.currentTimeMillis();
+      if (firstReadInstant == 0) {
+        // The clock starts at the first byte of the epoch, so the wait for that byte does not count.
+        firstReadInstant = now;
+      } else {
+        readWaitNanos += readEndNanos - readStartNanos;
+      }
+
+      numberOfBytesRead += numberOfBytes;
+      lastReadInstant = now;
+    }
   }
 
+  /**
+   * @return True while a read is waiting on the client. Safe to call from another thread.
+   */
+  public boolean readInProgress() {
+    return readInProgress;
+  }
+
+  /**
+   * Signals that a read from the client is about to start.
+   *
+   * @return The instant the read started, to pass to {@link #readFinished(long, long)}.
+   */
+  public long readStarted() {
+    readInProgress = true;
+    return System.nanoTime();
+  }
+
+  /**
+   * The read throughput of the current epoch: the bytes read divided by the time spent waiting on the client for them.
+   * The time the server spends between reads, such as a handler working on what it has read so far, does not count
+   * against the client.
+   *
+   * @param now The current instant.
+   * @return The bytes per second, or {@link Long#MAX_VALUE} when there is nothing to measure yet or the read delay has
+   *     not passed since the first byte of the epoch.
+   */
   public synchronized long readThroughput(long now) {
-    // Haven't read anything yet, or we read everything in the first read (instants are equal)
-    if (firstReadInstant == 0 || numberOfBytesRead == 0 || lastReadInstant == firstReadInstant) {
+    // Haven't read anything yet, or we read everything without waiting after the first byte.
+    if (firstReadInstant == 0 || numberOfBytesRead == 0 || readWaitNanos <= 0) {
       return Long.MAX_VALUE;
     }
 
@@ -86,21 +131,21 @@ public class Throughput {
       return Long.MAX_VALUE;
     }
 
-    // The number of bytes read in seconds. Only read data counts: whether anything has been written has no bearing on
-    // how fast the client is sending.
-    double result = ((double) numberOfBytesRead / (double) (lastReadInstant - firstReadInstant)) * 1_000;
+    // Only read data counts: whether anything has been written has no bearing on how fast the client is sending.
+    double result = ((double) numberOfBytesRead / (double) readWaitNanos) * 1_000_000_000;
     return Math.round(result);
   }
 
   /**
    * Starts a fresh read-side measurement epoch. Called when a connection enters a read phase so the throughput sample
-   * measures the current request rather than the connection's lifetime (an idle gap would otherwise poison the
-   * denominator and evict a healthy client).
+   * measures the current phase rather than the connection's lifetime (an idle gap would otherwise poison the
+   * denominator and evict a healthy client). The instant of the last read is kept, since it records activity on the
+   * connection and is not part of the measurement.
    */
   public synchronized void resetRead() {
     firstReadInstant = 0;
-    lastReadInstant = 0;
     numberOfBytesRead = 0;
+    readWaitNanos = 0;
   }
 
   /**
