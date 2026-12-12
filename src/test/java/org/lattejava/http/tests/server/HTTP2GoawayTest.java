@@ -228,16 +228,10 @@ public class HTTP2GoawayTest extends BaseHTTP2RawTest {
     var server = makeServer("http", handler, sniffListener()).withMinimumWriteThroughput(-1)
                                                              .withShutdownDuration(Duration.ofSeconds(2))
                                                              .start();
-    try (var stuck = new Socket("127.0.0.1", server.getActualPort())) {
-      // Open the first connection with send windows so large that only the transport limits the response.
-      var out = stuck.getOutputStream();
-      out.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes());
-      writeFrameHeader(out, 6, 0x4 /* SETTINGS */, 0, 0);
-      out.write(new byte[]{0x00, 0x04, 0x7F, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF}); // INITIAL_WINDOW_SIZE
-      writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 0);
-      out.write(ByteBuffer.allocate(4).putInt(Integer.MAX_VALUE - 65_535).array());
-
+    // The first connection has send windows so large that only the transport limits the response.
+    try (var stuck = openUnreadConnection(server.getActualPort())) {
       // Request a response and never read it: the socket buffers fill, then the writer queue, then the handler waits.
+      var out = stuck.getOutputStream();
       writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
       out.write(MINIMAL_HPACK_GET);
       out.flush();

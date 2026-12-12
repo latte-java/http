@@ -29,6 +29,9 @@ public class HTTP2Stream implements HTTP2FrameHandler {
 
   private final boolean remembered;
 
+  // Orders this stream's response header blocks against a reset by the server. See sendLock().
+  private final Object sendLock = new Object();
+
   private final HTTP2Window sendWindow;
 
   private final int streamId;
@@ -127,18 +130,23 @@ public class HTTP2Stream implements HTTP2FrameHandler {
    * is suppressed, removes it from the roster as recently reset so frames the peer already had in flight are ignored
    * (§5.1), fails a handler's read of the body (see {@link #abortBody}), and closes the send window so a handler
    * waiting for send credit fails its write. Called from the reader thread.
+   *
+   * <p>This waits for a handler that is queueing a response header block on this stream, so that the block is in the
+   * writer queue before the RST_STREAM the caller queues next (see {@link #sendLock()}).
    */
   public void reset() {
-    synchronized (this) {
-      if (state != State.CLOSED) {
-        state = transition(state, Event.SEND_RST_STREAM);
-      }
+    synchronized (sendLock) {
+      synchronized (this) {
+        if (state != State.CLOSED) {
+          state = transition(state, Event.SEND_RST_STREAM);
+        }
 
-      // The roster removal shares the monitor with the state change. A handler that finishes now can't observe CLOSED
-      // and close the stream as an ordinary one before it is remembered as reset, which would turn frames the peer
-      // already had in flight into a connection error. The lock order is stream, then registry, as in
-      // applySendEndStream.
-      deregisterReset();
+        // The roster removal shares the monitor with the state change. A handler that finishes now can't observe
+        // CLOSED and close the stream as an ordinary one before it is remembered as reset, which would turn frames the
+        // peer already had in flight into a connection error. The lock order is stream, then registry, as in
+        // applySendEndStream.
+        deregisterReset();
+      }
     }
     sendWindow.close();
     abortBody();
@@ -261,6 +269,26 @@ public class HTTP2Stream implements HTTP2FrameHandler {
 
   public HTTPRequest request() {
     return request;
+  }
+
+  /**
+   * The lock that orders this stream's response header blocks against a reset by the server. A handler holds it from
+   * the state change that allows a header block until that block is in the writer queue, and {@link #reset()} holds it
+   * around its own state change. A header block is therefore either queued before the reset, and so ahead of the
+   * RST_STREAM that follows the reset, or not sent at all (RFC 9113 §5.1).
+   *
+   * <p>Only the senders of a header block and {@link #reset()} take this lock. The wait for room in the writer queue
+   * happens under it and never under this stream's monitor, so reading the state, or changing it for a frame from the
+   * peer, never waits on a full queue. {@link #reset()} does wait, for as long as it takes to queue this stream's
+   * header block. That includes the header blocks of other streams that are queued ahead of it.
+   *
+   * <p>Lock order: this lock, then this stream's monitor, then the registry's memory of closed and reset streams. And:
+   * this lock, then the encoder's monitor, then the writer queue. Nothing takes this lock while it holds another lock.
+   *
+   * @return The lock to hold while a response header block is sent on this stream.
+   */
+  public Object sendLock() {
+    return sendLock;
   }
 
   public HTTP2Window sendWindow() {
