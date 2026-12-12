@@ -137,16 +137,19 @@ public class HTTP2WriterThread implements Runnable {
    * Swallows an interrupt (re-setting the calling thread's interrupt status) so teardown call sites stay terse.
    *
    * @param timeout the maximum time to wait.
+   * @return {@code true} if the writer thread has finished or was never started, {@code false} if it is still running:
+   *     the wait timed out or was interrupted.
    */
-  public void join(Duration timeout) {
+  public boolean join(Duration timeout) {
     Thread t = thread;
     if (t == null) {
-      return;
+      return true;
     }
     try {
-      t.join(timeout);
+      return t.join(timeout);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
+      return false;
     }
   }
 

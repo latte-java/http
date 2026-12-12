@@ -436,7 +436,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
       try {
         socket.shutdownOutput();
       } catch (Exception ignore) {
-        // Already closed, or an SSLSocket (shutdownOutput unsupported) — proceed to close.
+        // Already closed or already half-closed — proceed to close.
       }
       try {
         socket.setSoTimeout(50);
