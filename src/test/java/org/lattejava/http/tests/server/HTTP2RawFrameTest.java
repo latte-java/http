@@ -1770,6 +1770,8 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
    */
   @Test
   public void mid_stream_headers_without_end_stream_triggers_rst_stream_protocol_error() throws Exception {
+    // Use case: A second header block on an open stream that doesn't end the stream isn't trailers, so the stream is
+    // reset with PROTOCOL_ERROR and the connection stays open.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     // The handler waits, so it can't answer and reset the stream before the second HEADERS frame is processed.
     var release = new CountDownLatch(1);

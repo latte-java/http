@@ -257,6 +257,37 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
   }
 
   @Test
+  public void post_h2_early_response_does_not_stall_upload() throws Exception {
+    // Use case: A handler answers without reading a request body larger than the stream's flow-control window. The
+    // client gets the response instead of waiting for window that never comes, and the connection serves another request.
+    HTTPHandler handler = (_, res) -> res.setStatus(401);
+
+    var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
+
+    try (var server = makeServer("https", handler, listener).start();
+         var client = HttpClient.newBuilder()
+                                .sslContext(SecurityTools.clientContext(rootCertificate))
+                                .version(HttpClient.Version.HTTP_2)
+                                .build()) {
+      var request = HttpRequest.newBuilder(URI.create("https://local.lattejava.org:" + server.getActualPort() + "/"))
+                               .timeout(Duration.ofSeconds(10))
+                               .POST(HttpRequest.BodyPublishers.ofByteArray(new byte[1024 * 1024]))
+                               .build();
+
+      // The upload is cut short by the response.
+      var resp = client.send(request, HttpResponse.BodyHandlers.discarding());
+      assertEquals(resp.statusCode(), 401);
+      assertEquals(resp.version(), HttpClient.Version.HTTP_2);
+
+      // The connection is still usable.
+      resp = client.send(request, HttpResponse.BodyHandlers.discarding());
+      assertEquals(resp.statusCode(), 401);
+      assertEquals(resp.version(), HttpClient.Version.HTTP_2);
+    }
+  }
+
+  @Test
   public void post_h2_enforces_maxRequestBodySize() throws Exception {
     HTTPHandler handler = (req, res) -> {
       byte[] body = req.getInputStream().readAllBytes();
