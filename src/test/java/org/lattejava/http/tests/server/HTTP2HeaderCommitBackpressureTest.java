@@ -9,6 +9,7 @@ import module org.lattejava.http;
 import module org.testng;
 
 import java.time.Duration;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Predicate;
 
 import org.lattejava.http.server.internal.h2.HPACKDecoder;
@@ -32,13 +33,13 @@ import static org.testng.Assert.*;
  *
  * <p>The tests with a real client fill the queue with many endless responses instead of one. A response the transport
  * has stopped can still move a little when the client sends something, and the writer then takes a batch of frames off
- * the queue. With more handlers waiting for room than a batch holds, all of them ahead of the header block, that room
- * goes to them and the header block keeps waiting.
+ * the queue. With more handlers waiting for room than two batches hold, all of them ahead of the header block, that
+ * room goes to them and the header block keeps waiting.
  */
 public class HTTP2HeaderCommitBackpressureTest extends BaseHTTP2RawTest {
   private static final List<String> EMPTY_RESPONSE = List.of("HEADERS :status=200", "DATA 0 END_STREAM");
 
-  // More than twice the frames the writer takes off its queue at a time.
+  // More than twice HTTP2WriterThread.BATCH_SIZE, the frames the writer takes off its queue at a time.
   private static final int FLOODS = 70;
 
   // The first stream sends the header block that waits, and the endless responses are on the streams after it.
@@ -190,8 +191,7 @@ public class HTTP2HeaderCommitBackpressureTest extends BaseHTTP2RawTest {
         assertEquals(thread.getState(), Thread.State.BLOCKED);
       }
 
-      // The client reads again, which makes room in the writer queue, until every response has arrived and the
-      // handlers that queued behind the first have finished.
+      // The client reads again until every response has arrived and the queued handlers have finished.
       var log = new FrameLog();
       Predicate<FrameLog> complete = l -> l.ended(1) && !l.on(NEXT_STREAM).isEmpty() && l.ended(NEXT_STREAM + 2)
           && l.ended(NEXT_STREAM + 4) && l.ended(NEXT_STREAM + 6) && handler.queued.stream().noneMatch(Thread::isAlive);
@@ -245,8 +245,7 @@ public class HTTP2HeaderCommitBackpressureTest extends BaseHTTP2RawTest {
       var in = sock.getInputStream();
       var out = sock.getOutputStream();
 
-      // Fill the writer queue, then have the first stream send the header block that has to wait for room. The request
-      // stays open, so the stream isn't closed by its own trailers and can still be reset.
+      // The first stream's request stays open so the server can still reset it, and its header block waits for room.
       fillWriterQueue(out, handler, false);
       commitHeaderBlock(handler);
 
@@ -259,8 +258,7 @@ public class HTTP2HeaderCommitBackpressureTest extends BaseHTTP2RawTest {
       var log = new FrameLog();
       assertTrue(log.readUntil(in, l -> l.on(1).contains("RST_STREAM 1")), "The connection ended without a RST_STREAM");
 
-      // The handler finishes. The client keeps reading meanwhile, because a frame the handler still sends needs room
-      // in the queue too. A PING after that shows what the stream got in the end.
+      // The handler finishes while the client keeps reading, and a PING shows what the stream got in the end.
       handler.finish.countDown();
       assertTrue(log.readUntil(in, l -> !handler.committer.get().isAlive()),
           "The connection ended with the handler still running");
@@ -431,9 +429,14 @@ public class HTTP2HeaderCommitBackpressureTest extends BaseHTTP2RawTest {
     try {
       awaitState(sender, Thread.State.TIMED_WAITING);
 
-      Thread reader = Thread.ofVirtual().start(() -> action.accept(queued));
-      assertTrue(reader.join(Duration.ofSeconds(2)),
-          "The reader could not [" + step + "] while the header block waited");
+      // The step returns without waiting for the header block, and a step that throws fails the test.
+      var reader = new FutureTask<Void>(() -> action.accept(queued), null);
+      Thread.ofVirtual().start(reader);
+      try {
+        reader.get(2, TimeUnit.SECONDS);
+      } catch (TimeoutException e) {
+        fail("The reader could not [" + step + "] while the header block waited");
+      }
       assertEquals(sender.getState(), Thread.State.TIMED_WAITING);
     } finally {
       // Room in the queue ends the wait.
@@ -458,14 +461,23 @@ public class HTTP2HeaderCommitBackpressureTest extends BaseHTTP2RawTest {
   }
 
   /**
-   * Asserts that the header block is still in its wait for room in the writer queue. The message tells a wait that the
-   * server ended from one that ended because the transport took more of the endless response and so made room.
+   * Asserts that the header block is still in its wait for room in the writer queue. The handler's thread has to be
+   * inside the send of the header block, because a frame the response sends after it can wait for room in the same
+   * way. The message tells a wait that the server ended from one that ended because the transport took more of the
+   * endless responses and so made room.
    */
   private void assertStillWaiting(BackedUpHandler handler) {
-    Thread.State state = handler.committer.get().getState();
+    Thread committer = handler.committer.get();
+    String send = handler.trailers ? "commitTrailers" : "commitHeaders";
+    StackTraceElement[] stack = committer.getStackTrace();
+    boolean sending = Arrays.stream(stack)
+                            .anyMatch(frame -> frame.getClassName().equals(HTTP2OutputProtocol.class.getName())
+                                && frame.getMethodName().equals(send));
     long moved = handler.written.get() - handler.writtenWhenStalled;
-    assertEquals(state, Thread.State.TIMED_WAITING, "The header block is no longer waiting for room. The endless"
-        + " responses wrote [" + moved + "] bytes more after they had stalled.");
+    String message = "The header block is no longer waiting for room. The endless responses wrote [" + moved
+        + "] bytes more after they had stalled, and the handler's thread is at " + Arrays.toString(stack);
+    assertTrue(sending, message);
+    assertEquals(committer.getState(), Thread.State.TIMED_WAITING, message);
   }
 
   /**
@@ -476,9 +488,9 @@ public class HTTP2HeaderCommitBackpressureTest extends BaseHTTP2RawTest {
     handler.release.countDown();
     assertTrue(handler.committing.await(30, TimeUnit.SECONDS), "The handler was never released");
 
-    // The wait for room has a time limit. A wait without one would be the wait of a later frame of the response, which
-    // means the header block found room.
+    // The wait for room has a time limit, and so can the wait of a later frame, so the send itself is checked too.
     awaitState(handler.committer.get(), Thread.State.TIMED_WAITING);
+    assertStillWaiting(handler);
   }
 
   /**
@@ -506,9 +518,13 @@ public class HTTP2HeaderCommitBackpressureTest extends BaseHTTP2RawTest {
     handler.writtenWhenStalled = handler.written.get();
   }
 
-  /** Starts a server whose reaper doesn't evict a connection for a response that the client isn't reading. */
+  /**
+   * Starts a server whose reaper doesn't evict a connection for a response that the client isn't reading, or for a
+   * request that the client leaves open and sends nothing more of while the test goes on.
+   */
   private HTTPServer startServer(HTTPHandler handler) {
-    return makeServer("http", handler, sniffListener()).withMinimumWriteThroughput(-1)
+    return makeServer("http", handler, sniffListener()).withMinimumReadThroughput(-1)
+                                                       .withMinimumWriteThroughput(-1)
                                                        .withShutdownDuration(Duration.ofSeconds(2))
                                                        .start();
   }

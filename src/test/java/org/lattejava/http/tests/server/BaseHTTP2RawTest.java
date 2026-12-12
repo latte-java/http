@@ -47,24 +47,6 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
   }
 
   /**
-   * Waits until {@code thread} is in {@code expected}, for a test that depends on which kind of wait a thread is in: a
-   * wait with a time limit, one without, or a wait for a monitor. Fails if the thread ends or never gets there.
-   */
-  protected static void awaitState(Thread thread, Thread.State expected) throws InterruptedException {
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-    while (true) {
-      Thread.State state = thread.getState();
-      if (state == expected) {
-        return;
-      }
-      assertNotEquals(state, Thread.State.TERMINATED, "The thread ended before its state was [" + expected + "]");
-      assertTrue(System.nanoTime() < deadline,
-          "The thread's state is [" + state + "] and never was [" + expected + "]");
-      Thread.sleep(1);
-    }
-  }
-
-  /**
    * Waits until a handler that writes without pause has stopped making progress and its thread is parked, which is the
    * handler waiting on a full writer queue because the client isn't reading.
    */
@@ -88,6 +70,24 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
       }
       last = current;
       Thread.sleep(500);
+    }
+  }
+
+  /**
+   * Waits until {@code thread} is in {@code expected}, for a test that depends on which kind of wait a thread is in: a
+   * wait with a time limit, one without, or a wait for a monitor. Fails if the thread ends or never gets there.
+   */
+  protected static void awaitState(Thread thread, Thread.State expected) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    while (true) {
+      Thread.State state = thread.getState();
+      if (state == expected) {
+        return;
+      }
+      assertNotEquals(state, Thread.State.TERMINATED, "The thread ended before its state was [" + expected + "]");
+      assertTrue(System.nanoTime() < deadline,
+          "The thread's state is [" + state + "] and never was [" + expected + "]");
+      Thread.sleep(1);
     }
   }
 
