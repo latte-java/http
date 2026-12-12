@@ -659,15 +659,16 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
 
   @DataProvider
   public Object[][] handlerResets() {
-    // Whether the handler fails on its own, and the RST_STREAM code the server sends.
+    // Whether the handler fails on its own. Either way the server answers first, with a content-too-large or a server
+    // error status, so the reset only stops the upload.
     return new Object[][]{
-        {false, 0x0 /* NO_ERROR */},
-        {true, 0x2 /* INTERNAL_ERROR */}
+        {false},
+        {true}
     };
   }
 
   @Test(dataProvider = "handlerResets")
-  public void trailers_after_handler_reset_are_ignored(boolean handlerFails, int expectedCode) throws Exception {
+  public void trailers_after_handler_reset_are_ignored(boolean handlerFails) throws Exception {
     // Use case: A stream reset after its handler ended early, on a body over the size limit or on the handler's own
     // failure, may still have trailers in flight. They are ignored and the connection serves the next request.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
@@ -694,7 +695,7 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
       out.flush();
 
       // The server resets the stream. Wait for it to finish cleaning up after the handler.
-      assertEquals(readUntilRstStream(in), expectedCode);
+      assertEquals(readUntilRstStream(in), 0x0 /* NO_ERROR */);
       assertTrue(handlerThread.get().join(Duration.ofSeconds(30)), "The handler never completed");
 
       // Trailers the client sent before it saw the reset.

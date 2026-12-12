@@ -11,9 +11,9 @@ import module java.base;
  * highest one opened, and the MAX_CONCURRENT_STREAMS bound. The registry classifies stream IDs and materializes stream objects — it never
  * interprets frames; all frame policy lives in {@link HTTP2Stream}.
  *
- * <p>Threading: {@link #lookup}, {@link #open} and {@link #refuse} are reader-thread-only. {@link #remove},
- * {@link #close} and {@link #reset} may be called from handler virtual-threads (completion cleanup), so the
- * recently-closed and recently-reset memories are each guarded by their own lock.
+ * <p>Threading: {@link #lookup}, {@link #open} and {@link #refuse} are reader-thread-only. {@link #close} and
+ * {@link #reset} may be called from handler virtual-threads (completion cleanup), so the recently-closed and
+ * recently-reset memories are each guarded by their own lock.
  * {@link #highestOpenedStreamId()} is read by the acceptor thread during shutdown.
  */
 public class HTTP2StreamRegistry {
@@ -85,12 +85,11 @@ public class HTTP2StreamRegistry {
 
   /**
    * Removes {@code streamId} from the roster and records it in recently-closed memory (the RST_STREAM path and
-   * fully-closed handler completion). A no-op when the stream is no longer in the roster. Contrast with
-   * {@link #remove}, which leaves no memory.
+   * fully-closed handler completion). A no-op when the stream is no longer in the roster.
    */
   public void close(int streamId) {
-    // Only a live stream gains closed-stream memory. A stream already removed without memory (deregistered after the
-    // server reset it) stays forgotten when its handler finishes, so the peer's in-flight frames are ignored.
+    // Only a live stream gains closed-stream memory. A stream the server already reset stays out of it when its handler
+    // finishes, so the peer's in-flight frames are ignored.
     if (openStreams.remove(streamId) == null) {
       return;
     }
@@ -228,17 +227,6 @@ public class HTTP2StreamRegistry {
       if (recentlyReset.size() > MAX_RECENTLY_RESET) {
         recentlyReset.removeFirst();
       }
-    }
-  }
-
-  /**
-   * Removes {@code streamId} without closed-stream memory — the path of a handler that fails on a stream that was
-   * already reset.
-   */
-  public void remove(int streamId) {
-    openStreams.remove(streamId);
-    if (openStreams.isEmpty()) {
-      emptySince = System.currentTimeMillis();
     }
   }
 
