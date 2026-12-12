@@ -388,25 +388,6 @@ public class HTTP1Connection extends BaseHTTPConnection {
   }
 
   /**
-   * @param e    The failure that ended the request.
-   * @param type The type of failure to look for.
-   * @return True if the failure is of the given type or wraps one.
-   */
-  private boolean causedBy(Throwable e, Class<? extends Throwable> type) {
-    // The depth limit guards against a cause chain that loops.
-    Throwable cause = e;
-    for (int depth = 0; cause != null && depth < 16; depth++) {
-      if (type.isInstance(cause)) {
-        return true;
-      }
-
-      cause = cause.getCause();
-    }
-
-    return false;
-  }
-
-  /**
    * Tells a failed read or write on this connection, which is what a client that has left causes, apart from a failure
    * of the handler's own. The body stream or the output protocol has to have recorded the failure, because the
    * handler's own I/O throws the same exceptions while the client is still waiting for an answer. The failure may
@@ -418,7 +399,8 @@ public class HTTP1Connection extends BaseHTTPConnection {
    * @return True if the failure is a read or write that failed because the connection was reset or closed.
    */
   private boolean clientGone(HTTP1OutputProtocol protocol, Throwable e) {
-    return truncatedRequestBody(e) || (protocol != null && protocol.writeFailed() && causedBy(e, IOException.class));
+    return truncatedRequestBody(e) ||
+        (protocol != null && protocol.writeFailed() && ExceptionTools.causedBy(e, IOException.class));
   }
 
   /**
@@ -574,7 +556,8 @@ public class HTTP1Connection extends BaseHTTPConnection {
    */
   private boolean truncatedRequestBody(Throwable e) {
     HTTPInputStream body = bodyInputStream;
-    return body != null && body.isTruncated() && (causedBy(e, EOFException.class) || causedBy(e, SocketException.class));
+    return body != null && body.isTruncated() &&
+        (ExceptionTools.causedBy(e, EOFException.class) || ExceptionTools.causedBy(e, SocketException.class));
   }
 
   private enum CloseSocketReason {

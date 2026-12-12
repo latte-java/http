@@ -455,6 +455,52 @@ public class HTTP1LifecycleTest extends BaseTest {
   }
 
   @Test(groups = "timeouts")
+  public void slowRequestBodyIsEvictedWithoutReportingTheFailedRead() throws Exception {
+    // Use case: When a body trickled below the minimum read throughput is evicted while the handler reads the whole
+    // body through the request, the read the eviction fails reaches the server wrapped. It isn't reported as an
+    // unexpected exception, and the closed connection is counted once, by the eviction.
+    var handlerThread = new CompletableFuture<Thread>();
+    var thrown = new AtomicReference<Throwable>();
+    HTTPHandler handler = (req, res) -> {
+      handlerThread.complete(Thread.currentThread());
+      try {
+        req.getBodyBytes();
+      } catch (BodyException e) {
+        thrown.set(e);
+        throw e;
+      }
+      res.setStatus(200);
+    };
+
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var reported = new CopyOnWriteArrayList<Throwable>();
+    try (var server = lifecycleServer(instrumenter)
+        .withHandler(handler)
+        .withReadThroughputCalculationDelayDuration(Duration.ofMillis(100))
+        .withUnexpectedExceptionHandler(context -> reported.add(context.getThrowable()))
+        .start();
+         var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      socket.setSoTimeout(15_000);
+      var out = socket.getOutputStream();
+
+      // Send the headers at full speed, then trickle the body until the server closes the connection.
+      out.write("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 400\r\n\r\n".getBytes());
+      out.flush();
+      Thread trickler = Thread.ofVirtual().start(() -> trickle(out, new byte[400]));
+
+      assertServerClosed(socket.getInputStream());
+      trickler.interrupt();
+
+      // The handler failed on the read the eviction ended, and the server finished with the connection.
+      assertTrue(handlerThread.get(5, TimeUnit.SECONDS).join(Duration.ofSeconds(5)), "The handler never completed");
+      assertTrue(thrown.get() instanceof BodyException, String.valueOf(thrown.get()));
+      assertTrue(thrown.get().getCause() instanceof SocketException, String.valueOf(thrown.get().getCause()));
+      assertEquals(reported, List.of(), "Reported " + reported);
+      assertEquals(instrumenter.getClosedConnections(), 1);
+    }
+  }
+
+  @Test(groups = "timeouts")
   public void slowUnreadRequestBodyIsEvictedWhileDraining() throws Exception {
     // Use case: When the handler answers without reading the body, a body trickled below the minimum read throughput
     // is evicted while the server drains it, after the response was sent.

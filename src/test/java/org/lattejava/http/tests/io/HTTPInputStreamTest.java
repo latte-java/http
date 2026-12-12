@@ -19,8 +19,6 @@ import module java.base;
 import module org.lattejava.http;
 import module org.testng;
 
-import java.time.Duration;
-
 import org.lattejava.http.io.PushbackInputStream;
 import org.lattejava.http.tests.server.*;
 
@@ -657,20 +655,13 @@ public class HTTPInputStreamTest extends BaseTest {
 
     var instrumenter = new ThreadSafeCountingInstrumenter();
     var unexpected = new AtomicReference<Throwable>();
-    try (var server = makeServer("http", handler, instrumenter)
+    try (var ignore = makeServer("http", handler, instrumenter)
         .withUnexpectedExceptionHandler(context -> unexpected.set(context.getThrowable()))
         .start()) {
       // Send part of the declared body, and reset the connection once the handler is running.
-      Thread thread;
-      try (var socket = new Socket("127.0.0.1", server.getActualPort())) {
-        socket.getOutputStream().write(postWithUnfinishedBody(contentType, sent));
-        socket.getOutputStream().flush();
-        thread = handlerThread.get(5, TimeUnit.SECONDS);
-        socket.setSoLinger(true, 0);
-      }
+      leaveWhileHandling("http", postWithUnfinishedBody(contentType, sent), handlerThread, new CountDownLatch(1));
 
       // The handler failed on the wrapped read, and the server finished with the connection without reporting it.
-      assertTrue(thread.join(Duration.ofSeconds(10)), "The server never finished with the connection");
       assertTrue(thrown.get() instanceof BodyException, String.valueOf(thrown.get()));
       assertTrue(thrown.get().getCause() instanceof SocketException, String.valueOf(thrown.get().getCause()));
       assertNull(unexpected.get());

@@ -9,6 +9,7 @@ import module org.lattejava.http;
 import module org.testng;
 
 import java.time.Duration;
+import java.util.function.Function;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 
@@ -50,32 +51,60 @@ public class HTTP1HandlerExceptionTest extends BaseTest {
       \r
       """ + "x".repeat(50);
 
-  @Test
-  public void cyclicCauseChain_afterClientLeft_callsExceptionHandler() throws Exception {
-    // Use case: A handler that fails with exceptions that are each other's cause, after its write to a client that has
-    // left failed, is still reported. The search for an IO failure among the causes ends.
+  @DataProvider
+  public Object[][] failuresAfterFailedWrite() {
+    // What the handler throws once its write to the client has failed, built from that failed write, and whether it is
+    // reported. The last two wrap the failed write in the deepest chain the server looks through and in one deeper.
+    Function<IOException, RuntimeException> ownFailure = _ -> new IllegalStateException("Bad state");
+    Function<IOException, RuntimeException> cyclicCauseChain = _ -> {
+      var failure = new IllegalStateException("Bad state");
+      failure.initCause(new IllegalArgumentException("Bad argument", failure));
+      return failure;
+    };
+    Function<IOException, RuntimeException> ownWrappedIOFailure =
+        _ -> new UncheckedIOException(new IOException("Bad read"));
+    return new Object[][]{
+        {"ownFailure", ownFailure, true},
+        {"cyclicCauseChain", cyclicCauseChain, true},
+        {"ownWrappedIOFailure", ownWrappedIOFailure, false},
+        {"wrappedInsideTheDepthLimit", (Function<IOException, RuntimeException>) e -> wrap(e, 15), false},
+        {"wrappedAtTheDepthLimit", (Function<IOException, RuntimeException>) e -> wrap(e, 16), true}
+    };
+  }
+
+  @Test(dataProvider = "failuresAfterFailedWrite")
+  public void failure_afterFailedWrite_reportsOnlyTheHandlersOwnFailure(
+      String name, Function<IOException, RuntimeException> failure, boolean expectReported) throws Exception {
+    // Use case: A handler that fails after its write to a client that has left failed has nobody to answer. A failure
+    // that is or wraps an IO failure is what the client leaving causes and isn't reported, even when it is IO of the
+    // handler's own, which the server can't tell apart. Anything else is reported: a failure with no IO failure in it,
+    // one wrapped deeper than the server looks, and a cause chain that loops, where the search still ends.
     var clientLeft = new CountDownLatch(1);
     var handlerThread = new CompletableFuture<Thread>();
-    var thrown = new IllegalStateException("Bad state");
-    thrown.initCause(new IllegalArgumentException("Bad argument", thrown));
+    var thrown = new AtomicReference<Throwable>();
     HTTPHandler handler = (_, res) -> {
       handlerThread.complete(Thread.currentThread());
       try {
         writeUntilFailure("write", res, clientLeft);
       } catch (IOException e) {
-        throw thrown;
+        RuntimeException own = failure.apply(e);
+        thrown.set(own);
+        throw own;
       }
     };
 
+    var instrumenter = new ThreadSafeCountingInstrumenter();
     var reported = new CopyOnWriteArrayList<Throwable>();
-    try (var ignore = makeServer("http", handler)
+    try (var ignore = makeServer("http", handler, instrumenter)
         .withUnexpectedExceptionHandler(context -> reported.add(context.getThrowable()))
         .start()) {
       // Send the request, and reset the connection once the handler is running.
-      leaveWhileHandling("http", GetRequest, handlerThread, clientLeft);
+      leaveWhileHandling("http", GetRequest.getBytes(StandardCharsets.US_ASCII), handlerThread, clientLeft);
 
-      assertEquals(reported.size(), 1);
-      assertSame(reported.getFirst(), thrown);
+      // A reported failure closes the connection as an unexpected close. An expected one isn't counted.
+      assertNotNull(thrown.get(), "The handler's write never failed");
+      assertEquals(reported, expectReported ? List.of(thrown.get()) : List.of(), "Reported " + reported);
+      assertEquals(instrumenter.getClosedConnections(), expectReported ? 1 : 0);
     }
   }
 
@@ -95,7 +124,8 @@ public class HTTP1HandlerExceptionTest extends BaseTest {
         {"http", "read", "unchecked"},
         {"http", "read", "checked"},
         {"http", "readChunked", "unchecked"},
-        {"http", "closeBody", "unchecked"}
+        {"http", "closeBody", "unchecked"},
+        {"https", "read", "unchecked"}
     };
   }
 
@@ -105,6 +135,7 @@ public class HTTP1HandlerExceptionTest extends BaseTest {
     // failure is expected however it leaves the handler: the unexpected exception handler isn't called and the close
     // isn't counted as an unexpected one.
     var clientLeft = new CountDownLatch(1);
+    var contentEncoding = new AtomicReference<String>();
     var handlerThread = new CompletableFuture<Thread>();
     var thrown = new AtomicReference<Throwable>();
     HTTPHandler handler = (req, res) -> {
@@ -116,6 +147,7 @@ public class HTTP1HandlerExceptionTest extends BaseTest {
           default -> writeUntilFailure(action, res, clientLeft);
         }
       } catch (IOException e) {
+        contentEncoding.set(res.getHeader(HTTPValues.Headers.ContentEncoding));
         Exception failure = switch (passedOn) {
           case "checked" -> new IOException("Unable to handle the request.", e);
           case "unchecked" -> new UncheckedIOException(e);
@@ -142,80 +174,23 @@ public class HTTP1HandlerExceptionTest extends BaseTest {
         case "writeCompressed" -> CompressedGetRequest;
         default -> GetRequest;
       };
-      leaveWhileHandling(scheme, request, handlerThread, clientLeft);
+      leaveWhileHandling(scheme, request.getBytes(StandardCharsets.US_ASCII), handlerThread, clientLeft);
 
-      // The handler failed on this connection's socket and passed the failure on in the expected shape. TLS decides the
-      // type of the failure, so only the plain connection's is asserted.
+      // The handler failed on this connection's socket and passed the failure on in the expected shape. The reset
+      // reaches a handler on a TLS connection as the same socket failure, since no close alert came first.
       Throwable failure = thrown.get();
       assertNotNull(failure, "The handler's read or write never failed");
-      if (scheme.equals("http")) {
-        Throwable socketFailure = passedOn.equals("bare") ? failure : failure.getCause();
-        assertTrue(socketFailure instanceof SocketException, String.valueOf(failure));
-      }
+      Throwable socketFailure = passedOn.equals("bare") ? failure : failure.getCause();
+      assertTrue(socketFailure instanceof SocketException, String.valueOf(failure));
 
       if (!passedOn.equals("bare")) {
         assertSame(failure.getClass(), passedOn.equals("checked") ? IOException.class : UncheckedIOException.class);
       }
 
+      // Only the compressed response was written through the compressor.
+      assertEquals(contentEncoding.get(), action.equals("writeCompressed") ? HTTPValues.ContentEncodings.Gzip : null);
+
       // Nothing is reported, and the close is an expected one.
-      assertEquals(reported, List.of(), "Reported " + reported);
-      assertEquals(instrumenter.getClosedConnections(), 0);
-    }
-  }
-
-  @Test
-  public void ownFailure_afterClientLeft_callsExceptionHandler() throws Exception {
-    // Use case: A handler that notices the client has left and then fails for a reason of its own is still reported to
-    // the unexpected exception handler, so that a client that left doesn't hide the handler's failure.
-    var clientLeft = new CountDownLatch(1);
-    var handlerThread = new CompletableFuture<Thread>();
-    var thrown = new IllegalStateException("Bad state");
-    HTTPHandler handler = (_, res) -> {
-      handlerThread.complete(Thread.currentThread());
-      try {
-        writeUntilFailure("write", res, clientLeft);
-      } catch (IOException e) {
-        throw thrown;
-      }
-    };
-
-    var reported = new CopyOnWriteArrayList<Throwable>();
-    try (var ignore = makeServer("http", handler)
-        .withUnexpectedExceptionHandler(context -> reported.add(context.getThrowable()))
-        .start()) {
-      // Send the request, and reset the connection once the handler is running.
-      leaveWhileHandling("http", GetRequest, handlerThread, clientLeft);
-
-      assertEquals(reported.size(), 1);
-      assertSame(reported.getFirst(), thrown);
-    }
-  }
-
-  @Test
-  public void ownWrappedIOFailure_afterFailedWrite_isNotReported() throws Exception {
-    // Use case: A handler that swallows the failed write to a client that has left, and then fails on IO of its own
-    // and wraps that, is not reported. The server can't tell that failure from the failed write passed on, and there
-    // is nobody to answer either way.
-    var clientLeft = new CountDownLatch(1);
-    var handlerThread = new CompletableFuture<Thread>();
-    HTTPHandler handler = (_, res) -> {
-      handlerThread.complete(Thread.currentThread());
-      try {
-        writeUntilFailure("write", res, clientLeft);
-      } catch (IOException ignore) {
-      }
-
-      throw new UncheckedIOException(new IOException("Bad read"));
-    };
-
-    var instrumenter = new ThreadSafeCountingInstrumenter();
-    var reported = new CopyOnWriteArrayList<Throwable>();
-    try (var ignore = makeServer("http", handler, instrumenter)
-        .withUnexpectedExceptionHandler(context -> reported.add(context.getThrowable()))
-        .start()) {
-      // Send the request, and reset the connection once the handler is running.
-      leaveWhileHandling("http", GetRequest, handlerThread, clientLeft);
-
       assertEquals(reported, List.of(), "Reported " + reported);
       assertEquals(instrumenter.getClosedConnections(), 0);
     }
@@ -306,55 +281,11 @@ public class HTTP1HandlerExceptionTest extends BaseTest {
     serverLogger.addHandler(capture);
     try (var ignore = makeServer("http", handler).start()) {
       // Send the request, and reset the connection once the handler is running.
-      leaveWhileHandling("http", GetRequest, handlerThread, clientLeft);
+      leaveWhileHandling("http", GetRequest.getBytes(StandardCharsets.US_ASCII), handlerThread, clientLeft);
 
       assertEquals(errors, List.of(), "Logged " + errors);
     } finally {
       serverLogger.removeHandler(capture);
-    }
-  }
-
-  @DataProvider
-  public Object[][] wrapperDepths() {
-    // The number of exceptions wrapped around the failed write, and whether the failure is reported: the deepest
-    // wrapping the server still looks through, and one past it.
-    return new Object[][]{
-        {15, false},
-        {16, true}
-    };
-  }
-
-  @Test(dataProvider = "wrapperDepths")
-  public void wrappedIOException_afterClientLeft_wrapperDepth(int wrappers, boolean expectReported) throws Exception {
-    // Use case: The failed write to a client that has left is recognized through several wrapping exceptions. The
-    // search has a limit, and a failure wrapped deeper than the limit is reported as the handler's own.
-    var clientLeft = new CountDownLatch(1);
-    var handlerThread = new CompletableFuture<Thread>();
-    var thrown = new AtomicReference<Throwable>();
-    HTTPHandler handler = (_, res) -> {
-      handlerThread.complete(Thread.currentThread());
-      try {
-        writeUntilFailure("write", res, clientLeft);
-      } catch (IOException e) {
-        RuntimeException failure = new UncheckedIOException(e);
-        for (int i = 1; i < wrappers; i++) {
-          failure = new IllegalStateException("Bad state", failure);
-        }
-
-        thrown.set(failure);
-        throw failure;
-      }
-    };
-
-    var reported = new CopyOnWriteArrayList<Throwable>();
-    try (var ignore = makeServer("http", handler)
-        .withUnexpectedExceptionHandler(context -> reported.add(context.getThrowable()))
-        .start()) {
-      // Send the request, and reset the connection once the handler is running.
-      leaveWhileHandling("http", GetRequest, handlerThread, clientLeft);
-
-      assertNotNull(thrown.get(), "The handler's write never failed");
-      assertEquals(reported, expectReported ? List.of(thrown.get()) : List.of(), "Reported " + reported);
     }
   }
 
@@ -402,7 +333,7 @@ public class HTTP1HandlerExceptionTest extends BaseTest {
     }
   }
 
-  @Test
+  @Test(groups = "timeouts")
   public void wrappedReadTimeout_whileClientIsConnected_callsExceptionHandler() throws Exception {
     // Use case: A handler whose read of the body times out on a client that stopped sending but is still connected has
     // somebody to answer. The wrapped timeout is reported, and the client gets the status the unexpected exception
@@ -443,36 +374,25 @@ public class HTTP1HandlerExceptionTest extends BaseTest {
   }
 
   /**
-   * Sends a request, resets the connection once the handler is running, and waits for the server to finish with the
-   * connection.
-   *
-   * @param scheme        The scheme to connect with.
-   * @param request       The request to send.
-   * @param handlerThread Completed by the handler with the thread it runs on.
-   * @param clientLeft    Counted down once the connection is reset.
+   * @param e        The failure to wrap.
+   * @param wrappers The number of exceptions to wrap around it.
+   * @return The outermost wrapping exception.
    */
-  private void leaveWhileHandling(String scheme, String request, CompletableFuture<Thread> handlerThread,
-                                  CountDownLatch clientLeft) throws Exception {
-    Thread thread;
-    try (var socket = makeClientSocket(scheme)) {
-      socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
-      socket.getOutputStream().flush();
-      thread = handlerThread.get(5, TimeUnit.SECONDS);
-
-      // A close with no linger resets the connection, so the server's next read or write on it fails.
-      socket.setSoLinger(true, 0);
+  private RuntimeException wrap(IOException e, int wrappers) {
+    RuntimeException failure = new UncheckedIOException(e);
+    for (int i = 1; i < wrappers; i++) {
+      failure = new IllegalStateException("Bad state", failure);
     }
 
-    clientLeft.countDown();
-    assertTrue(thread.join(Duration.ofSeconds(10)), "The server never finished with the connection");
+    return failure;
   }
 
   /**
    * Writes the response until a write fails, as a handler that streams its response does. Returns without failing if
    * no write fails in time.
    *
-   * @param action     How the response is written: through its writer when the action names it, otherwise through its
-   *                   output stream.
+   * @param action     How the response is written: compressed or through its writer when the action names it,
+   *                   otherwise through its output stream.
    * @param response   The response to write.
    * @param clientLeft Counted down once the client has reset the connection.
    * @throws IOException The failed write.
@@ -483,6 +403,9 @@ public class HTTP1HandlerExceptionTest extends BaseTest {
     } catch (InterruptedException e) {
       throw new AssertionError(e);
     }
+
+    // Compression is set either way, so the rows don't depend on the server's default.
+    response.setCompress(action.equals("writeCompressed"));
 
     long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
     if (action.equals("writeWithWriter")) {
