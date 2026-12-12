@@ -19,6 +19,8 @@ import module java.base;
 import module org.lattejava.http;
 import module org.testng;
 
+import java.time.Duration;
+
 import org.lattejava.http.io.PushbackInputStream;
 import org.lattejava.http.tests.server.*;
 
@@ -90,6 +92,41 @@ public class HTTPInputStreamTest extends BaseTest {
 
     expectThrows(EOFException.class, stream::drain);
     assertTrue(stream.isTruncated());
+    assertFalse(stream.isFinished());
+  }
+
+  @DataProvider
+  public Object[][] failedReads() {
+    // How the body is consumed, the failure of the read beneath it, and whether the body is marked truncated. A
+    // connection that was reset or closed will never deliver the rest of the body. A read that timed out still may.
+    return new Object[][]{
+        {"drain", new SocketException("Connection reset"), true},
+        {"drain", new SocketTimeoutException("Read timed out"), false},
+        {"read", new SocketException("Connection reset"), true},
+        {"read", new SocketTimeoutException("Read timed out"), false}
+    };
+  }
+
+  @Test(dataProvider = "failedReads")
+  public void isTruncated_tracksFailedRead(String operation, IOException failure, boolean truncated) throws Exception {
+    // Use case: A read or a drain of the body that fails because the connection was reset or closed passes the failure
+    // on and marks the body truncated, like a body that ends early. A read that timed out does not mark it.
+    //
+    // Why: The connection uses isTruncated() to tell a client that has left from a server error. A client that is
+    // only slow is still there to answer. See read_fixedLength_resetByClient_wrappedFailure_isNotReported.
+    HTTPRequest request = new HTTPRequest();
+    request.setHeader(HTTPValues.Headers.ContentLength, "100");
+    var failing = new InputStream() {
+      @Override
+      public int read() throws IOException {
+        throw failure;
+      }
+    };
+    var stream = new HTTPInputStream(new HTTPServerConfiguration(), request, new PushbackInputStream(failing, null), -1);
+
+    Assert.ThrowingRunnable consume = operation.equals("drain") ? stream::drain : stream::readAllBytes;
+    assertSame(expectThrows(IOException.class, consume), failure);
+    assertEquals(stream.isTruncated(), truncated);
     assertFalse(stream.isFinished());
   }
 
@@ -586,14 +623,7 @@ public class HTTPInputStreamTest extends BaseTest {
         .start(); var socket = new Socket("127.0.0.1", server.getActualPort())) {
       // Send part of the declared body, then close the write side.
       socket.setSoTimeout(5_000);
-      String preamble = """
-          POST / HTTP/1.1\r
-          Host: localhost\r
-          Content-Type: {contentType}\r
-          Content-Length: {length}\r
-          \r
-          """.replace("{contentType}", contentType).replace("{length}", (sent.length() + 50) + "");
-      socket.getOutputStream().write((preamble + sent).getBytes(StandardCharsets.US_ASCII));
+      socket.getOutputStream().write(postWithUnfinishedBody(contentType, sent));
       socket.getOutputStream().flush();
       socket.shutdownOutput();
 
@@ -602,6 +632,49 @@ public class HTTPInputStreamTest extends BaseTest {
       assertTrue(thrown.get() instanceof BodyException, String.valueOf(thrown.get()));
       assertTrue(thrown.get().getCause() instanceof EOFException, String.valueOf(thrown.get().getCause()));
       assertNull(unexpected.get());
+    }
+  }
+
+  @Test(dataProvider = "truncatedBodyReaders")
+  public void read_fixedLength_resetByClient_wrappedFailure_isNotReported(String contentType, String sent,
+                                                                          HTTPHandler reader)
+      throws Exception {
+    // Use case: When the request methods that read the whole body fail because the client reset the connection part
+    // way through a fixed length body, the failure they wrap is treated as a client disconnect, like a body that ends
+    // early: nothing is reported and the close isn't counted as an unexpected one.
+    var handlerThread = new CompletableFuture<Thread>();
+    var thrown = new AtomicReference<Throwable>();
+    HTTPHandler handler = (req, res) -> {
+      handlerThread.complete(Thread.currentThread());
+      try {
+        reader.handle(req, res);
+      } catch (Throwable t) {
+        thrown.set(t);
+        throw t;
+      }
+      res.setStatus(200);
+    };
+
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var unexpected = new AtomicReference<Throwable>();
+    try (var server = makeServer("http", handler, instrumenter)
+        .withUnexpectedExceptionHandler(context -> unexpected.set(context.getThrowable()))
+        .start()) {
+      // Send part of the declared body, and reset the connection once the handler is running.
+      Thread thread;
+      try (var socket = new Socket("127.0.0.1", server.getActualPort())) {
+        socket.getOutputStream().write(postWithUnfinishedBody(contentType, sent));
+        socket.getOutputStream().flush();
+        thread = handlerThread.get(5, TimeUnit.SECONDS);
+        socket.setSoLinger(true, 0);
+      }
+
+      // The handler failed on the wrapped read, and the server finished with the connection without reporting it.
+      assertTrue(thread.join(Duration.ofSeconds(10)), "The server never finished with the connection");
+      assertTrue(thrown.get() instanceof BodyException, String.valueOf(thrown.get()));
+      assertTrue(thrown.get().getCause() instanceof SocketException, String.valueOf(thrown.get().getCause()));
+      assertNull(unexpected.get());
+      assertEquals(instrumenter.getClosedConnections(), 0);
     }
   }
 
@@ -729,6 +802,18 @@ public class HTTPInputStreamTest extends BaseTest {
     out.write(compressed);
     out.write("X".repeat(length - compressed.length).getBytes(StandardCharsets.UTF_8));
     return out.toByteArray();
+  }
+
+  private byte[] postWithUnfinishedBody(String contentType, String sent) {
+    // The request declares more body than it carries.
+    String preamble = """
+        POST / HTTP/1.1\r
+        Host: localhost\r
+        Content-Type: {contentType}\r
+        Content-Length: {length}\r
+        \r
+        """.replace("{contentType}", contentType).replace("{length}", (sent.length() + 50) + "");
+    return (preamble + sent).getBytes(StandardCharsets.US_ASCII);
   }
 
   private HTTPInputStream unreadBody(int length, int maximumBytesToDrain) {
