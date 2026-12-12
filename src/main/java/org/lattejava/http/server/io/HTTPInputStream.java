@@ -293,7 +293,22 @@ public class HTTPInputStream extends InputStream {
       // Now that we have the InputStream set up to read the body, handle decompression.
       // The request may contain more than one value, apply in reverse order.
       // - These are both using the default 512 buffer size.
-      for (String contentEncoding : request.getContentEncodings().reversed()) {
+      // - A body with no bytes at all is an empty body, whatever Content-Encoding it names. Nothing was encoded, so
+      //   there is nothing to decode, and the decoders would fail on the missing header. Jetty, Netty, Apache httpd,
+      //   ASP.NET Core and Envoy read it the same way.
+      java.util.List<String> contentEncodings = request.getContentEncodings();
+      if (!contentEncodings.isEmpty()) {
+        var peekable = new java.io.PushbackInputStream(delegate, 1);
+        int first = peekable.read();
+        if (first == -1) {
+          contentEncodings = java.util.List.of();
+        } else {
+          peekable.unread(first);
+          delegate = peekable;
+        }
+      }
+
+      for (String contentEncoding : contentEncodings.reversed()) {
         boolean deflate = contentEncoding.equalsIgnoreCase(ContentEncodings.Deflate);
         boolean gzip = contentEncoding.equalsIgnoreCase(ContentEncodings.Gzip);
         if ((deflate || gzip) && encodedBody == null) {
