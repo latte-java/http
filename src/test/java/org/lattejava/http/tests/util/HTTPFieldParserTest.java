@@ -60,6 +60,46 @@ public class HTTPFieldParserTest {
     assertEquals(collect(bytes, bytes.length), List.of("X-Full=y"));
   }
 
+  @DataProvider
+  public Object[][] emptyValues() {
+    return new Object[][]{
+        // Field bytes, bytes per feed
+        {"X-Empty:\r\nX-Full: y\r\n\r\n", Integer.MAX_VALUE},
+        {"X-Empty: \t \r\nX-Full: y\r\n\r\n", Integer.MAX_VALUE},
+        {"X-Empty: \t \r\nX-Full: y\r\n\r\n", 1}
+    };
+  }
+
+  @Test(dataProvider = "emptyValues")
+  public void reportsEmptyValuesByName(String block, int chunk) {
+    // Use case: A field with no value, or only whitespace for a value, is reported to the consumer by name and is not
+    // emitted as a field, however the bytes are split across feeds.
+    byte[] bytes = block.getBytes(StandardCharsets.US_ASCII);
+    var empty = new ArrayList<String>();
+    var fields = new ArrayList<String>();
+    var consumer = new FieldConsumer() {
+      @Override
+      public void emptyField(String name) {
+        empty.add(name);
+      }
+
+      @Override
+      public void field(String name, String value) {
+        fields.add(name + "=" + value);
+      }
+    };
+
+    // Feed the whole block in slices of the given size
+    var parser = new HTTPFieldParser();
+    int offset = 0;
+    while (!parser.isComplete()) {
+      offset += parser.feed(bytes, offset, Math.min(chunk, bytes.length - offset), consumer);
+    }
+
+    assertEquals(empty, List.of("X-Empty"));
+    assertEquals(fields, List.of("X-Full=y"));
+  }
+
   @Test
   public void stripsWhitespaceAroundValue() {
     // RFC 9112 §5: field-line = field-name ":" OWS field-value OWS — the surrounding OWS is not part of the value.

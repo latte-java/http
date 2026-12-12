@@ -34,6 +34,33 @@ public class HTTP2CompressionTest extends BaseTest {
   }
 
   @Test
+  public void handler_encoded_body_is_not_compressed_again_h2() throws Exception {
+    // Use case: With compression on, an HTTP/2 handler writes a body it has already encoded and sets its
+    // Content-Encoding. The body and its Content-Encoding reach the client as the handler wrote them.
+    byte[] encoded = "pretend this is brotli".getBytes(StandardCharsets.UTF_8);
+    HTTPHandler handler = (_, res) -> {
+      res.setHeader(HTTPValues.Headers.ContentEncoding, "br");
+      res.setStatus(200);
+      res.getOutputStream().write(encoded);
+    };
+
+    try (var server = startServer(handler); var client = h2Client()) {
+      int port = server.getActualPort();
+      var resp = client.send(
+          HttpRequest.newBuilder(URI.create("https://local.lattejava.org:" + port + "/"))
+                     .header(HTTPValues.Headers.AcceptEncoding, "br, gzip")
+                     .build(),
+          HttpResponse.BodyHandlers.ofByteArray());
+
+      assertEquals(resp.statusCode(), 200);
+      assertEquals(resp.version(), HttpClient.Version.HTTP_2);
+      assertEquals(resp.headers().allValues("content-encoding"), List.of("br"));
+      assertEquals(resp.headers().allValues("vary"), List.of());
+      assertEquals(resp.body(), encoded);
+    }
+  }
+
+  @Test
   public void deflate_compresses_h2_response() throws Exception {
     String body = "deflate me ".repeat(500);
     HTTPHandler handler = (_, res) -> {

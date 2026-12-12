@@ -514,7 +514,22 @@ public final class HTTPTools {
     int valueLen = 0;
 
     HTTPFieldParser fieldParser = null;
-    FieldConsumer consumer = request::addHeader;
+    FieldConsumer consumer = new FieldConsumer() {
+      @Override
+      public void emptyField(String name) {
+        // RFC 9110 §8.6 and RFC 9112 §6.1 — Content-Length is 1*DIGIT and Transfer-Encoding needs at least one coding, so
+        // an empty one is invalid framing and must not be read as the header being absent. Keep it, with an empty value,
+        // so that the preamble validation rejects the request. Every other empty header is dropped.
+        if (name.equalsIgnoreCase(HTTPValues.Headers.ContentLength) || name.equalsIgnoreCase(HTTPValues.Headers.TransferEncoding)) {
+          request.addHeader(name, "");
+        }
+      }
+
+      @Override
+      public void field(String name, String value) {
+        request.addHeader(name, value);
+      }
+    };
 
     int read = 0;
     int index = 0;
