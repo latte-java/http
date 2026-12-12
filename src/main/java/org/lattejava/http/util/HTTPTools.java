@@ -27,7 +27,8 @@ public final class HTTPTools {
   private static final System.Logger logger = System.getLogger(HTTPTools.class.getName());
 
   // RFC 9112 §2.2 asks a server to ignore at least one empty line before the request line. They are limited because a
-  // connection that is skipping them is not yet reading a request, so nothing else bounds how many a client sends.
+  // connection that is skipping them is not yet reading a request, so the minimum read throughput doesn't apply and
+  // only this limit bounds how long a client can take to send them.
   private static final int MaxEmptyLinesBeforeRequestLine = 10;
 
   private static final boolean[] TOKEN_CHARS = buildTokenCharTable();
@@ -572,7 +573,8 @@ public final class HTTPTools {
                   readObserver.run();
                 } else if (++emptyLines > MaxEmptyLinesBeforeRequestLine) {
                   // An empty line before the request line is skipped, up to the limit. The CR of one more is rejected.
-                  throw makeParseException(ch, state);
+                  throw new ParseException("Too many empty lines before the request line. Maximum [" +
+                      MaxEmptyLinesBeforeRequestLine + "]", state.name());
                 }
               }
               case RequestMethod ->

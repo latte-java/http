@@ -116,7 +116,8 @@ public class HTTP2H2cPriorKnowledgeTest extends BaseTest {
   public void empty_line_before_h2_preface_is_answered_as_http1(boolean sniff) throws Exception {
     // Use case: An empty line before the HTTP/2 preface means the connection does not start with the preface, so it is
     // HTTP/1.1 whether or not the listener sniffs. The preface is then a request line with an unsupported version and
-    // is answered with 505 before the connection is closed.
+    // is answered with 505 before the connection is closed. It counts as an accepted request and not as a bad one.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
     AtomicBoolean handlerRan = new AtomicBoolean();
     HTTPHandler handler = (req, res) -> {
       handlerRan.set(true);
@@ -124,7 +125,7 @@ public class HTTP2H2cPriorKnowledgeTest extends BaseTest {
     };
 
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(sniff);
-    try (var server = makeServer("http", handler, listener).start();
+    try (var server = makeServer("http", handler, listener).withInstrumenter(instrumenter).start();
          var sock = new Socket("127.0.0.1", server.getActualPort())) {
       sock.setSoTimeout(5000);
       var out = sock.getOutputStream();
@@ -134,6 +135,8 @@ public class HTTP2H2cPriorKnowledgeTest extends BaseTest {
       String response = new String(sock.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
       assertEquals(response, "HTTP/1.1 505 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
       assertFalse(handlerRan.get(), "The handler must not run for an unsupported version");
+      assertEquals(instrumenter.getAcceptedRequests(), 1);
+      assertEquals(instrumenter.getBadRequests(), 0);
     }
   }
 

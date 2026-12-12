@@ -464,8 +464,8 @@ public class HTTP1Connection extends BaseHTTPConnection {
   /**
    * Transitions the worker into its read phase and, on the transition (not on a repeat), starts a fresh read-throughput
    * epoch so the slow-reader floor measures only the current request. Invoked from the worker thread by the preamble
-   * parser's read observer and the Expect/continue path, so the guarded reset happens exactly once per read phase even
-   * though the observer may fire on more than one read.
+   * parser's read observer, once per request at the first byte of the request line, and by the Expect/continue path.
+   * The guard makes it a no-op when the worker is already reading, as it is for the first request on a new connection.
    */
   private void enterReadPhase() {
     if (state != State.Read) {

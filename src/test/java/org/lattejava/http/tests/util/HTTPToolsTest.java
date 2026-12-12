@@ -22,6 +22,7 @@ import module org.testng;
 import com.inversoft.json.*;
 import org.lattejava.http.ParseException;
 import org.lattejava.http.io.PushbackInputStream;
+import org.lattejava.http.tests.io.*;
 import org.lattejava.http.tests.server.*;
 
 import static org.testng.Assert.*;
@@ -435,6 +436,32 @@ public class HTTPToolsTest extends BaseTest {
     assertEquals(new String(pushbackInputStream.readAllBytes(), StandardCharsets.US_ASCII), "helloGET");
   }
 
+  @Test
+  public void parsePreamble_emptyLines_limitSpansReads() throws Exception {
+    // Use case: Empty lines are counted across reads. With every byte arriving in its own read, the most empty lines
+    // allowed are skipped and the request is parsed, and one more is rejected.
+    String request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+    // The most empty lines allowed, one byte per read.
+    byte[] allowed = ("\r\n".repeat(10) + request).getBytes(StandardCharsets.US_ASCII);
+    var allowedStream = new PushbackInputStream(new MultipartStreamTest.TricklingInputStream(allowed), null);
+    HTTPRequest httpRequest = new HTTPRequest();
+    HTTPTools.parseRequestPreamble(allowedStream, 128 * 1024, httpRequest, new byte[1024], () -> {
+    });
+    assertEquals(httpRequest.getMethod(), HTTPMethod.GET);
+    assertEquals(httpRequest.getPath(), "/");
+    assertEquals(httpRequest.getHeader("Host"), "localhost");
+
+    // One more than allowed, one byte per read.
+    byte[] tooMany = ("\r\n".repeat(11) + request).getBytes(StandardCharsets.US_ASCII);
+    var tooManyStream = new PushbackInputStream(new MultipartStreamTest.TricklingInputStream(tooMany), null);
+    var e = expectThrows(ParseException.class, () -> HTTPTools.parseRequestPreamble(tooManyStream, 128 * 1024,
+        new HTTPRequest(), new byte[1024], () -> {
+        }));
+    assertEquals(e.getMessage(), "Too many empty lines before the request line. Maximum [10]");
+    assertEquals(e.getState(), "RequestMethodStart");
+  }
+
   @Test(dataProvider = "rejectedBeforeRequestLine")
   public void parsePreamble_rejectedBeforeRequestLine(String why, String input, String message, String state) {
     // Use case: Bytes before the request line that are not an allowed empty line are rejected with a parse exception
@@ -455,7 +482,7 @@ public class HTTPToolsTest extends BaseTest {
     return new Object[][]{
         // What precedes the request line, the input, the exception message, the parser state
         {"more empty lines than allowed", "\r\n".repeat(11) + request,
-            "Unexpected character. Dec [13] Hex [0D] Parse state [RequestMethodStart]", "RequestMethodStart"},
+            "Too many empty lines before the request line. Maximum [10]", "RequestMethodStart"},
         {"a carriage return without a line feed", "\r" + request,
             "Unexpected character. Dec [71] Hex [47] Symbol [G] Parse state [RequestEmptyLineCR]", "RequestEmptyLineCR"},
         {"two carriage returns", "\r\r\n" + request,
