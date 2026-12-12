@@ -216,16 +216,17 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
       var in = sock.getInputStream();
 
       // Complete every request before the one that stays in flight.
+      int endHeadersAndStream = 0x4 | 0x1;
       int inFlightStreamId = blockAt * 2 - 1;
       for (int streamId = 1; streamId < inFlightStreamId; streamId += 2) {
-        writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, streamId);
+        writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, endHeadersAndStream, streamId);
         out.write(MINIMAL_HPACK_GET);
         out.flush();
         assertEquals(readUntilResponseHeaders(in), streamId);
       }
 
       // Open the in-flight stream and wait for its handler.
-      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, inFlightStreamId);
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, endHeadersAndStream, inFlightStreamId);
       out.write(MINIMAL_HPACK_GET);
       out.flush();
       assertTrue(started.await(10, TimeUnit.SECONDS));
@@ -246,7 +247,9 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
       assertEquals(readUntilRstStream(in), 0x7 /* REFUSED_STREAM */);
 
       // The client keeps uploading on the refused stream while the in-flight stream finishes and the connection ends.
-      Ending ending = readToEndWhileSending(sock, refusedStreamId, false, tailMillis, release::countDown);
+      Upload upload = startUpload(sock, refusedStreamId, false);
+      release.countDown();
+      Ending ending = readToEnd(sock, upload, tailMillis);
 
       assertNull(ending.readFailure(), "The connection did not end cleanly after the frames " + ending.frames());
       assertNull(ending.writeFailure(), "A write was answered with a reset");
@@ -346,6 +349,10 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
       sock.setSoTimeout(10_000);
       var in = sock.getInputStream();
 
+      // The client's sender is ready before the server stops, so that it sends the moment the connection ends. The
+      // server reads for only a short quiet period after that, and starting a thread must not use it up.
+      Upload upload = startUpload(sock, 1, true);
+
       // The server stops the connection and names no stream as processed.
       if (stop == Stop.ServerShutdown) {
         closer = Thread.ofVirtual().start(server::close);
@@ -354,8 +361,7 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
       assertEquals(readGoaway(in), new int[]{0, 0x0});
 
       // The client reads the end of the connection, and the request it had sent arrives at the server after that.
-      Ending ending = readToEndWhileSending(sock, 1, true, tailMillis, () -> {
-      });
+      Ending ending = readToEnd(sock, upload, tailMillis);
 
       assertNull(ending.readFailure(), "The connection did not end cleanly after the frames " + ending.frames());
       assertNull(ending.writeFailure(), "A write was answered with a reset");
@@ -407,50 +413,16 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
   }
 
   /**
-   * Plays a client that is still uploading when the connection ends. A second thread sends a DATA frame on
-   * {@code streamId} every millisecond. This thread runs {@code trigger}, then reads frames until the connection ends,
-   * and the upload goes on for {@code tailMillis} after that, the way bytes already on the way do on a real network.
-   * Those are the writes a server that closed without lingering answers with a reset.
+   * Reads frames until the connection ends, then lets {@code upload} go on for {@code tailMillis}, the way bytes
+   * already on the way do on a real network. Those are the writes a server that closed without lingering answers with
+   * a reset.
    *
-   * @param afterEnd When set, the upload starts only once the end of the connection has been read, and it opens the
-   *                 stream first. The server has sent everything by then, so the request can't be mistaken for one
-   *                 that arrived before the server stopped.
-   * @return The frames read after {@code trigger}, apart from WINDOW_UPDATE, and the failure of either direction.
+   * @return The frames read, apart from WINDOW_UPDATE, and the failure of either direction.
    */
-  private Ending readToEndWhileSending(Socket sock, int streamId, boolean afterEnd, int tailMillis, Runnable trigger)
-      throws Exception {
-    var out = sock.getOutputStream();
+  private Ending readToEnd(Socket sock, Upload upload, int tailMillis) throws Exception {
     var in = sock.getInputStream();
-    var stopAt = new AtomicLong(Long.MAX_VALUE);
-    var writeFailure = new AtomicReference<IOException>();
-    Thread sender = Thread.ofPlatform().name("uploading client").unstarted(() -> {
-      try {
-        if (afterEnd) {
-          writeFrameHeader(out, MINIMAL_HPACK_POST.length, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, streamId);
-          out.write(MINIMAL_HPACK_POST);
-          out.flush();
-        }
 
-        byte[] chunk = new byte[64];
-        while (System.nanoTime() < stopAt.get()) {
-          writeFrameHeader(out, chunk.length, 0x0 /* DATA */, 0, streamId);
-          out.write(chunk);
-          out.flush();
-          Thread.sleep(1);
-        }
-      } catch (IOException e) {
-        writeFailure.set(e);
-      } catch (Exception e) {
-        writeFailure.set(new IOException(e));
-      }
-    });
-    if (!afterEnd) {
-      sender.start();
-    }
-
-    trigger.run();
-
-    // Read to the end of the connection. A clean end is an end of stream on a frame boundary.
+    // A clean end is an end of stream on a frame boundary.
     var frames = new ArrayList<String>();
     IOException readFailure = null;
     try {
@@ -490,12 +462,51 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
     }
 
     // The bytes still on their way when the connection ended.
-    stopAt.set(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(tailMillis));
-    if (afterEnd) {
-      sender.start();
-    }
-    sender.join();
-    return new Ending(frames, readFailure, writeFailure.get());
+    upload.stopAt().set(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(tailMillis));
+    upload.ended().countDown();
+    upload.thread().join();
+    return new Ending(frames, readFailure, upload.failure().get());
+  }
+
+  /**
+   * Starts a client upload on a second thread, which sends a DATA frame on {@code streamId} every millisecond until
+   * {@link #readToEnd} stops it. Returns once that thread is running.
+   *
+   * @param afterEnd When set, the thread waits until the end of the connection has been read, and then opens the
+   *                 stream before it sends DATA. The server has sent everything by then, so the request can't be
+   *                 mistaken for one that arrived before the server stopped.
+   */
+  private Upload startUpload(Socket sock, int streamId, boolean afterEnd) throws Exception {
+    var out = sock.getOutputStream();
+    var running = new CountDownLatch(1);
+    var ended = new CountDownLatch(1);
+    var stopAt = new AtomicLong(Long.MAX_VALUE);
+    var failure = new AtomicReference<IOException>();
+    Thread thread = Thread.ofPlatform().name("uploading client").daemon().start(() -> {
+      try {
+        running.countDown();
+        if (afterEnd) {
+          ended.await();
+          writeFrameHeader(out, MINIMAL_HPACK_POST.length, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, streamId);
+          out.write(MINIMAL_HPACK_POST);
+          out.flush();
+        }
+
+        byte[] chunk = new byte[64];
+        while (System.nanoTime() < stopAt.get()) {
+          writeFrameHeader(out, chunk.length, 0x0 /* DATA */, 0, streamId);
+          out.write(chunk);
+          out.flush();
+          Thread.sleep(1);
+        }
+      } catch (IOException e) {
+        failure.set(e);
+      } catch (Exception e) {
+        failure.set(new IOException(e));
+      }
+    });
+    assertTrue(running.await(10, TimeUnit.SECONDS));
+    return new Upload(thread, ended, stopAt, failure);
   }
 
   public enum Stop {
@@ -506,5 +517,8 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
   }
 
   private record Ending(List<String> frames, IOException readFailure, IOException writeFailure) {
+  }
+
+  private record Upload(Thread thread, CountDownLatch ended, AtomicLong stopAt, AtomicReference<IOException> failure) {
   }
 }
