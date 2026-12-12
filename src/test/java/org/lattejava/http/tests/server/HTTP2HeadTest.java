@@ -168,18 +168,29 @@ public class HTTP2HeadTest extends BaseHTTP2RawTest {
     }
   }
 
-  @Test
-  public void head_handlerThrowsProcessingException_errorStatus_noData() throws Exception {
-    // Use case: An error response to a HEAD carries the error status and no content.
+  @DataProvider
+  public Object[][] failures() {
+    // A processing exception that carries its own status, and an unexpected exception.
+    return new Object[][]{
+        {new UnprocessableContentException("Nope"), "422"},
+        {new IllegalStateException("Nope"), "500"}
+    };
+  }
+
+  @Test(dataProvider = "failures")
+  public void head_handlerThrows_errorStatus_noData(RuntimeException failure, String status) throws Exception {
+    // Use case: A HEAD whose handler fails is answered with the error status and no content, for a processing exception
+    // and for an unexpected one.
     HTTPHandler handler = (_, _) -> {
-      throw new UnprocessableContentException("Nope");
+      throw failure;
     };
 
     try (var server = makeH2CServer(handler).start()) {
       Exchange head = exchange(server, "HEAD");
 
-      assertEquals(head.header(":status"), "422");
+      assertEquals(head.header(":status"), status);
       assertEquals(head.dataLength, 0, "A HEAD error response must not carry content in DATA frames");
+      assertTrue(head.endStream, "The HEAD error response must end the stream");
     }
   }
 
