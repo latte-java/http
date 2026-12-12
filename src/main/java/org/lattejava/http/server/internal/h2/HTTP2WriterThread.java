@@ -165,7 +165,7 @@ public class HTTP2WriterThread implements Runnable {
 
   @Override
   public void run() {
-    boolean failed = false;
+    boolean stopped = false;
     try {
       List<HTTP2Frame> batch = new ArrayList<>(BATCH_SIZE);
       while (true) {
@@ -179,6 +179,7 @@ public class HTTP2WriterThread implements Runnable {
           if (frame instanceof HTTP2Frame.GoawayFrame goaway && goaway.lastStreamId() == -1) {
             // Sentinel: flush whatever preceded it, then exit. Frames after the sentinel in the batch are discarded.
             writer.flush();
+            stopped = true;
             return;
           }
 
@@ -190,13 +191,12 @@ public class HTTP2WriterThread implements Runnable {
       }
     } catch (Exception e) {
       logger.log(Level.DEBUG, "Writer thread ended unexpectedly; signaling reader", e);
-      failed = true;
     } finally {
       closed = true;
 
       // Interrupting the reader closes the socket when it is blocked in a read. That is right after a failure and wrong
       // after a clean stop, where the reader still has the lingering close to do.
-      if (failed) {
+      if (!stopped) {
         readerThread.interrupt();
       }
     }

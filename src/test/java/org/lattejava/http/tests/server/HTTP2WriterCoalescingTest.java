@@ -107,6 +107,28 @@ public class HTTP2WriterCoalescingTest {
   }
 
   @Test(timeOut = 5_000)
+  public void error_closes_writer_and_interrupts_reader() throws Exception {
+    // Use case: A writer that ends with an Error, which it does not catch, still marks itself closed and interrupts
+    // the reader thread, so the connection tears down.
+    var queue = new LinkedBlockingQueue<HTTP2Frame>(128);
+    var failure = new Error("simulated failure");
+    var out = new OutputStream() {
+      @Override
+      public void write(int b) {
+        throw failure;
+      }
+    };
+    var readerStub = new Thread();
+    var writerThread = new HTTP2WriterThread(new HTTP2FrameWriter(out, new byte[9 + 16384]), readerStub, queue);
+
+    queue.put(new HTTP2Frame.DataFrame(1, 0, "data!".getBytes()));
+
+    assertSame(expectThrows(Error.class, writerThread::run), failure);
+    assertTrue(writerThread.isClosed());
+    assertTrue(readerStub.isInterrupted());
+  }
+
+  @Test(timeOut = 5_000)
   public void join_reports_whether_writer_thread_ended() throws Exception {
     // Use case: Joining the writer reports true when its thread was never started or has finished, and false when the
     // wait runs out or is interrupted while the thread is still running.
