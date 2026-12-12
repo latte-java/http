@@ -551,6 +551,9 @@ public class HTTPResponse {
    * even when compression is off by default. Calling this with {@code false} stops that, for a handler that knows the
    * body shouldn't be compressed.
    * <p>
+   * A response that already has a Content-Encoding header is never compressed, whatever is passed here: the handler
+   * wrote the body encoded.
+   * <p>
    * <pre>{@code
    * HTTPResponse response = ...;
    * response.setCompress(true);
