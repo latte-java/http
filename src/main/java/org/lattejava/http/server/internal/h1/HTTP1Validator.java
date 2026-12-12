@@ -8,6 +8,8 @@ import module org.lattejava.http;
 
 import java.lang.System.Logger.Level;
 
+import org.lattejava.http.server.internal.*;
+
 /**
  * Validates HTTP/1.x requests.
  *
@@ -126,12 +128,11 @@ public final class HTTP1Validator {
 
     // Validate Content-Encoding, we currently support deflate and gzip.
     // - If we see anything else we should fail, we will be unable to handle the request.
-    var contentEncodings = request.getContentEncodings();
-    for (var encoding : contentEncodings) {
-      if (!encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Gzip) && !encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Deflate)) {
-        logger.log(Level.DEBUG, "Invalid request. The Content-Encoding header contains an un-supported value. [{0}]", encoding);
-        return HTTPValues.Status.UnsupportedMediaType;
-      }
+    // - The check is shared with HTTP/2 so that both protocols accept the same content codings.
+    String unsupportedContentEncoding = HTTPRequestValidator.findUnsupportedContentEncoding(request);
+    if (unsupportedContentEncoding != null) {
+      logger.log(Level.DEBUG, "Invalid request. The Content-Encoding header contains an un-supported value. [{0}]", unsupportedContentEncoding);
+      return HTTPValues.Status.UnsupportedMediaType;
     }
 
     return null;

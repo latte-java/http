@@ -294,10 +294,19 @@ public class HTTP2CompressionTest extends BaseTest {
     }
   }
 
-  @Test
-  public void unsupported_request_content_encoding_h2() throws Exception {
+  @DataProvider
+  public Object[][] unsupportedEncodingBodySizes() {
+    return new Object[][]{
+        {27},
+        {100_000}
+    };
+  }
+
+  @Test(dataProvider = "unsupportedEncodingBodySizes")
+  public void unsupported_request_content_encoding_h2(int bodySize) throws Exception {
     // Use case: Over HTTP/2 with TLS, a request that names a content coding the server can't decode is answered with an
-    // empty 415 without calling the handler, the same answer the HTTP/1.1 client gets in CompressionTest.
+    // empty 415 without calling the handler, the same answer the HTTP/1.1 client gets in CompressionTest. The client
+    // gets that answer whether it had sent the whole body or was still sending it when the stream was reset.
     AtomicInteger handlerCalls = new AtomicInteger();
     HTTPHandler handler = (_, res) -> {
       handlerCalls.incrementAndGet();
@@ -309,7 +318,7 @@ public class HTTP2CompressionTest extends BaseTest {
       var resp = client.send(
           HttpRequest.newBuilder(URI.create("https://local.lattejava.org:" + port + "/"))
                      .header(HTTPValues.Headers.ContentEncoding, "br")
-                     .POST(HttpRequest.BodyPublishers.ofByteArray("This body is never decoded.".getBytes(StandardCharsets.UTF_8)))
+                     .POST(HttpRequest.BodyPublishers.ofByteArray(new byte[bodySize]))
                      .build(),
           HttpResponse.BodyHandlers.ofString());
 

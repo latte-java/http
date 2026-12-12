@@ -14,6 +14,7 @@ import org.lattejava.http.io.MultipartConfiguration;
 import org.lattejava.http.io.PushbackInputStream;
 import org.lattejava.http.server.HTTPContext;
 import org.lattejava.http.server.Instrumenter;
+import org.lattejava.http.server.internal.HTTPRequestValidator;
 import org.lattejava.http.util.HTTPTools;
 
 /**
@@ -124,12 +125,23 @@ public class HTTP2HeaderFrameHandler {
       return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
     }
 
-    // A header value the request can't decode (e.g. an unknown charset) is not a malformed message in the RFC 9113
-    // §8.1.1 sense, so the stream is answered with a 400 response by its handler thread instead of being reset.
+    // A request can be well formed in the RFC 9113 §8.1.1 sense and still be one the server won't hand to the handler.
+    // Its stream is not reset. The handler thread answers it with an error response and skips the handler:
+    // - A header value the request can't decode (e.g. an unknown charset) gets a 400.
+    // - A Content-Encoding the server can't decode gets a 415, whether or not a body follows. The check is shared with
+    //   HTTP/1.1, where the 400 also comes first.
+    // A malformed content-length is still a stream error: it is checked below and resets the stream either way.
     HTTPRequest request = new HTTPRequest(context, configuration.getContextPath(),
         listener.getCertificate() != null ? "https" : "http", listener.getPort(),
         socket.getInetAddress().getHostAddress());
-    BadRequestException rejection = HTTP2Tools.populateRequest(request, fields);
+    HTTPProcessingException rejection = HTTP2Tools.populateRequest(request, fields);
+    if (rejection == null) {
+      String unsupportedContentEncoding = HTTPRequestValidator.findUnsupportedContentEncoding(request);
+      if (unsupportedContentEncoding != null) {
+        logger.log(Level.DEBUG, "Rejecting the request on stream [{0}]. The Content-Encoding header contains an unsupported value [{1}]", stream.streamId(), unsupportedContentEncoding);
+        rejection = new UnsupportedContentEncodingException(unsupportedContentEncoding);
+      }
+    }
     stream.setRequest(request);
 
     // §8.1.2.6: track declared content-length for DATA frame validation.
@@ -264,5 +276,15 @@ public class HTTP2HeaderFrameHandler {
       logger.log(Level.DEBUG, MessageFormat.format("Trailers HEADERS ignored on stream [{0}] in state [{1}]", stream.streamId(), stream.state()), e);
     }
     return HTTP2Result.OK;
+  }
+
+  /**
+   * Carries the 415 for a request whose Content-Encoding names a coding the server can't decode. The stream's handler
+   * thread turns it into the error response, so it never reaches the handler or any other code outside the server.
+   */
+  private static class UnsupportedContentEncodingException extends HTTPProcessingException {
+    private UnsupportedContentEncodingException(String contentEncoding) {
+      super(HTTPValues.Status.UnsupportedMediaType, "Unsupported Media Type", "The Content-Encoding [" + contentEncoding + "] is not supported.");
+    }
   }
 }

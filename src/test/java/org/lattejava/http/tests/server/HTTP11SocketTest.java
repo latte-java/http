@@ -302,6 +302,14 @@ public class HTTP11SocketTest extends BaseSocketTest {
             {body}""", 415},
         {"an unsupported content coding is rejected on a request with no body",
             "GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nContent-Encoding: br\r\n\r\n", 415},
+        {"an undecodable charset is rejected before an unsupported content coding", """
+            POST / HTTP/1.1\r
+            Host: cyberdyne-systems.com\r
+            Content-Type: text/plain; charset=bogus\r
+            Content-Encoding: br\r
+            Content-Length: {contentLength}\r
+            \r
+            {body}""", 400},
         {"a Content-Length list of identical values is not collapsed", """
             POST / HTTP/1.1\r
             Host: cyberdyne-systems.com\r
@@ -322,8 +330,8 @@ public class HTTP11SocketTest extends BaseSocketTest {
 
   @Test(dataProvider = "rejectedRequests")
   public void invalid_request_rejected(String reason, String request, int expectedStatus) throws Exception {
-    // Use case: A request the parser or validator does not accept gets the matching error status, the connection is
-    // closed, and the handler never runs.
+    // Use case: A request the parser or validator does not accept gets the matching error status and no other header
+    // than the ones every error response has, the connection is closed, and the handler never runs.
     withRequest(request)
         .withHandler((req, res) -> fail("The handler should not be called"))
         .expectResponse("HTTP/1.1 " + expectedStatus + " \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
