@@ -294,8 +294,7 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
             break;
           }
 
-          // The writer stopped while this read was waiting, so the connection's last frame is already on the wire. A
-          // frame that arrives now is not processed: its stream is above the last-stream-id the GOAWAY named.
+          // The writer closed while this read was waiting, so nothing more can be sent. The frame is not processed.
           if (writer.isClosed()) {
             logger.log(Level.DEBUG, "Writer thread closed; reader exiting");
             break;
@@ -510,9 +509,10 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
       return;
     }
 
-    // The reader is still parked in its read, so nothing is on its way from the peer. Wake it: half-closing the input
-    // ends the read with EOF and run() goes on to its teardown. An SSLSocket shuts its input, which also wakes the
-    // reader, and then throws because the peer sent no close_notify; closing it after that is harmless.
+    // The reader has not left its frame loop: the peer sent nothing during the linger, or the writer did not end in
+    // time and there was no linger. Wake the reader: half-closing the input ends its read with EOF and run() goes on to
+    // its teardown. An SSLSocket shuts its input, which also wakes the reader, and then throws because the peer sent no
+    // close_notify; closing it after that is harmless.
     try {
       socket.shutdownInput();
     } catch (Exception e) {
@@ -568,7 +568,7 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
     // expected close: idle expiry or the request-count bound. Counted ahead of the idempotence check so a fault on a
     // connection that is already draining still counts; every caller stops reading after an error, so this runs at
     // most once per connection. Evictions never come through here; the acceptor counts those. A fault found after the
-    // writer stopped is not counted: the connection was already closing, and what arrives then is not processed.
+    // writer closed is not counted: the connection was already ending.
     if (code != HTTP2ErrorCode.NO_ERROR && instrumenter != null && !writer.isClosed()) {
       instrumenter.connectionClosed();
     }
@@ -596,6 +596,10 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
    * Waits for the writer to flush, half-closes the output so the peer reads the end of the stream right after the last
    * frame, and gives the reader a moment to leave its frame loop on its own: the peer answers with its own end of
    * stream, or sends another frame and the reader sees that the writer has stopped.
+   *
+   * <p>The wait is for the reader to leave the loop, which takes a whole frame, not for bytes to arrive. A peer whose
+   * frame takes longer than the wait to arrive, such as a large DATA frame on a slow link, is still mid-frame when the
+   * wait ends. The caller then ends the read under it, and that peer's later bytes are answered with a reset.
    *
    * @return True when the reader has left its frame loop. Its teardown then reads what the peer is still sending and
    *     closes the socket, and the caller must leave the socket alone. False when the caller has to end the reader's
