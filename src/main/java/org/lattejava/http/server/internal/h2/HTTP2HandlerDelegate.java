@@ -101,6 +101,12 @@ public class HTTP2HandlerDelegate implements Runnable {
         // RFC 9113 §8.1 — the response is complete and the client is still sending the request. RST_STREAM(NO_ERROR)
         // tells it to stop, so an upload doesn't wait on a stream window nobody will open. The stream is remembered
         // as reset, so DATA and trailers the client already had in flight are ignored.
+        //
+        // The state check above and this reset are deliberately not one atomic step, and the stream is not marked
+        // CLOSED here. The reader thread checks the state of a stream and then applies the event for the frame it is
+        // handling. Marking the stream CLOSED from this thread between those two steps makes that event illegal, and
+        // the failure lands on the reader thread, which serves every stream on the connection. Leaving the state alone
+        // costs at most one RST_STREAM on a stream the client just ended or reset, which a peer ignores (§5.1).
         writer.enqueueOrCloseWriter(new HTTP2Frame.RSTStreamFrame(stream.streamId(), HTTP2ErrorCode.NO_ERROR.value));
         stream.deregisterReset();
       }
