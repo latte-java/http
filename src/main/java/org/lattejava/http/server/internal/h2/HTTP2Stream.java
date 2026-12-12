@@ -10,17 +10,12 @@ import module org.lattejava.http;
 /**
  * Per-stream state — RFC 9113 §5.1 state machine plus send/receive window counters. Synchronized for cross-thread
  * safety: the connection reader updates state via applyEvent. Window state lives in two {@link HTTP2Window} fields:
- * handler threads acquire from the send window; the reader thread debits and replenishes the receive window and
- * updates state.
+ * handler threads acquire from the send window; the reader thread debits the receive window and updates state, and
+ * the handler's read of the request body reopens the receive window (see {@link HTTP2InputStream}).
  *
  * @author Daniel DeGroff
  */
 public class HTTP2Stream implements HTTP2FrameHandler {
-  /**
-   * The number of DATA frames a stream's body pipe holds for a handler that has not read them yet.
-   */
-  public static final int BODY_PIPE_CAPACITY = 16;
-
   private final HTTP2StreamFrameHandlers handlers;
 
   private final HTTP2Window receiveWindow;
@@ -33,9 +28,10 @@ public class HTTP2Stream implements HTTP2FrameHandler {
 
   private final int streamId;
 
-  private long declaredContentLength = -1; // -1 means unset
+  // The request body. Null for a request that ended with its HEADERS frame, and for a stream that never got a handler.
+  private volatile HTTP2InputStream body;
 
-  private volatile BlockingQueue<byte[]> pipe;
+  private long declaredContentLength = -1; // -1 means unset
 
   private long receivedDataBytes;
 
@@ -141,20 +137,24 @@ public class HTTP2Stream implements HTTP2FrameHandler {
       deregisterReset();
     }
     sendWindow.close();
-    abortBody();
   }
 
   /**
-   * Fails the handler's read of the request body because the stream was reset by either side before the body ended.
-   * Body data the handler has not read yet is dropped. Called from the reader thread, the only producer on the pipe,
-   * so the offer after the clear always has room and the reader never waits on a handler that is not reading.
+   * Fails the handler's read of the request body because the stream was reset by either side before the handler read
+   * all of it. Body data the handler has not read yet is dropped. Never waits.
    */
   public void abortBody() {
-    BlockingQueue<byte[]> pipe = this.pipe;
-    if (pipe != null) {
-      pipe.clear();
-      pipe.offer(HTTP2InputStream.resetSentinel());
+    HTTP2InputStream body = this.body;
+    if (body != null) {
+      body.abort();
     }
+  }
+
+  /**
+   * @return The request body, or null when the request has none.
+   */
+  public HTTP2InputStream body() {
+    return body;
   }
 
   /**
@@ -167,35 +167,14 @@ public class HTTP2Stream implements HTTP2FrameHandler {
 
   /**
    * Removes this stream from the roster because the server is sending RST_STREAM on it, and remembers it as recently
-   * reset so a header block the peer already had in flight is ignored (RFC 9113 §5.1). Unlike {@link #reset}, this
-   * leaves the stream's state, send window and body alone, so it is also safe on a handler virtual-thread.
+   * reset so a header block the peer already had in flight is ignored (RFC 9113 §5.1). The request body is dropped, so
+   * its memory is freed and a read of it from here on fails instead of waiting for data that is now ignored. Unlike
+   * {@link #reset}, this leaves the stream's state and send window alone, so it is also safe on a handler
+   * virtual-thread.
    */
   public void deregisterReset() {
     registry.reset(streamId);
-  }
-
-  /**
-   * Hands a piece of the request body, or the marker for its end, to the handler, waiting up to {@code timeoutMillis}
-   * for room in the body pipe. The wait is bounded because the caller is the connection's reader thread: a handler that
-   * never reads its body must not hold up every other stream on the connection.
-   *
-   * @param chunk         The data of a DATA frame, or {@link HTTP2InputStream#eofSentinel()} for the end of the body.
-   * @param timeoutMillis How long to wait for the handler to make room, in milliseconds.
-   * @return False when the handler made no room in time, and the caller must reset the stream. True otherwise,
-   *     including when the reader was interrupted because the connection is closing.
-   */
-  public boolean offerBody(byte[] chunk, long timeoutMillis) {
-    BlockingQueue<byte[]> pipe = this.pipe;
-    if (pipe == null) {
-      return true;
-    }
-
-    try {
-      return pipe.offer(chunk, timeoutMillis, TimeUnit.MILLISECONDS);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      return true;
-    }
+    abortBody();
   }
 
   /**
@@ -251,10 +230,6 @@ public class HTTP2Stream implements HTTP2FrameHandler {
     return registry.open(this);
   }
 
-  public BlockingQueue<byte[]> pipe() {
-    return pipe;
-  }
-
   public HTTP2Window receiveWindow() {
     return receiveWindow;
   }
@@ -267,12 +242,12 @@ public class HTTP2Stream implements HTTP2FrameHandler {
     return sendWindow;
   }
 
-  public synchronized void setDeclaredContentLength(long value) {
-    declaredContentLength = value;
+  public void setBody(HTTP2InputStream body) {
+    this.body = body;
   }
 
-  public void setPipe(BlockingQueue<byte[]> pipe) {
-    this.pipe = pipe;
+  public synchronized void setDeclaredContentLength(long value) {
+    declaredContentLength = value;
   }
 
   public void setRequest(HTTPRequest request) {

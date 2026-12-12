@@ -346,7 +346,7 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
   @Test(groups = "timeouts")
   public void slowHandlerReadingFastRequestBodyIsNotEvicted() throws Exception {
     // Use case: A handler that consumes a quickly sent body far below the minimum read throughput is not evicted,
-    // because the time the reader spends waiting on the handler is not charged to the client.
+    // because the time the handler takes to read a body that has arrived is not charged to the client.
     var received = new AtomicInteger(-1);
     HTTPHandler handler = (req, res) -> {
       // Consume the body one frame at a time with a pause between frames.
@@ -369,8 +369,8 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
       socket.setSoTimeout(15_000);
       var out = socket.getOutputStream();
 
-      // Send the whole body at once, in more frames than the stream's pipe holds, so the reader has to wait on the
-      // handler. The total stays under the default flow-control window, so no WINDOW_UPDATE is needed.
+      // Send the whole body at once. The total stays under the default flow-control window, so no WINDOW_UPDATE is
+      // needed, and the handler takes seconds to read what the server already holds.
       int frames = 40;
       byte[] chunk = new byte[512];
       writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4, 1);

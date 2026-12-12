@@ -212,10 +212,11 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
       HPACKEncoder encoder = new HPACKEncoder(new HPACKDynamicTable(peerSettings.headerTableSize()));
 
       var headerHandler = new HTTP2HeaderFrameHandler(configuration, connectionSendWindow, context, decoder, encoder,
-          handledRequests, handlerThreads, instrumenter, listener, peerSettings, socket, writer, () -> draining);
+          handledRequests, handlerThreads, instrumenter, listener, peerSettings, socket, throughput, writer,
+          () -> draining);
       var handlers = new HTTP2StreamFrameHandlers(
           connectionFlowControl,
-          new HTTP2DataFrameHandler(configuration.getHTTP2Configuration(), localSettings, writer),
+          new HTTP2DataFrameHandler(),
           headerHandler, rateLimits, new HTTP2RSTStreamFrameHandler(), new HTTP2WindowUpdateFrameHandler());
       registry = new HTTP2StreamRegistry(localSettings, peerSettings, handlers);
       var connectionFrameHandler = new HTTP2ConnectionFrameHandler(connectionSendWindow, peerSettings, rateLimits,
@@ -250,9 +251,15 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
           // marker is necessarily clear) the next blocking read begins a fresh read phase, so its first byte lands in a
           // fresh epoch. Repeated resets across idle iterations are harmless (the counters are already empty); resetting
           // while the gate is OPEN would wipe an in-flight phase, so we do not.
-          if (!registry.anyRequestSideOpen()) {
+          boolean requestSideOpen = registry.anyRequestSideOpen();
+          if (!requestSideOpen) {
             throughput.resetRead();
           }
+
+          // A client that owes request bytes and has no stream window left to send them in is waiting on a handler to
+          // read. The wait for its next frame is then the server's, until a handler returns credit. The epoch is not
+          // reset for this, or a client could sit on its credit, spend all of it at once and never be measured.
+          throughput.readBlocked(requestSideOpen && !registry.anyRequestWindowOpen());
 
           HTTP2Frame frame;
           try {
@@ -508,7 +515,12 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   protected long lastProgressInstant() {
     // Both scalars are 0 only before any stream exists; processing() is false then, so the guard never divides by an
     // empty history. Once a stream opens, its HEADERS set lastStreamFrameInstant.
-    return Math.max(lastStreamFrameInstant, throughput.lastWroteInstant());
+    //
+    // A handler reading a request body is progress too. No frame moves in either direction while a handler works
+    // through a window's worth of body that has already arrived and has not yet read enough of it to return credit.
+    HTTP2StreamRegistry r = registry;
+    long lastBodyReadInstant = r != null ? r.lastBodyReadInstant() : 0;
+    return Math.max(Math.max(lastStreamFrameInstant, throughput.lastWroteInstant()), lastBodyReadInstant);
   }
 
   @Override
@@ -521,7 +533,10 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   protected boolean readingRequest() {
     HTTP2FrameReader fr = reader;
     HTTP2StreamRegistry r = registry;
-    return (fr != null && fr.frameStartInstant() != 0) || (r != null && r.anyRequestSideOpen());
+    // Mid-frame, the client owes the rest of the frame. Between frames it owes request bytes only on a stream it has
+    // the window to send on: with every window spent, the next bytes wait on a handler, and the slow-reader floor would
+    // measure the handler.
+    return (fr != null && fr.frameStartInstant() != 0) || (r != null && r.anyRequestWindowOpen());
   }
 
   @Override

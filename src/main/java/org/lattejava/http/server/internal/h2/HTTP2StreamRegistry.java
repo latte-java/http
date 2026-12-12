@@ -42,6 +42,9 @@ public class HTTP2StreamRegistry {
   // trailers left to send), so any further HEADERS on the ID is the reused stream ID it is for any other closed stream.
   private final Deque<Integer> recentlyReset = new ArrayDeque<>(MAX_RECENTLY_RESET + 1);
 
+  // Set and read by the reader thread only.
+  private boolean localSettingsAcknowledged;
+
   // Set by sealIfEmpty() and read by open(), both under this registry's monitor.
   private boolean sealed;
 
@@ -65,6 +68,21 @@ public class HTTP2StreamRegistry {
     for (HTTP2Stream stream : openStreams.values()) {
       HTTP2Stream.State s = stream.state();
       if (s == HTTP2Stream.State.OPEN || s == HTTP2Stream.State.HALF_CLOSED_LOCAL) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * @return True when any live stream's request side is still open and its receive window has room - the client owes
+   *     us bytes and is allowed to send them. A stream whose window is spent waits on its handler, not on the client.
+   */
+  public boolean anyRequestWindowOpen() {
+    for (HTTP2Stream stream : openStreams.values()) {
+      HTTP2Stream.State s = stream.state();
+      if ((s == HTTP2Stream.State.OPEN || s == HTTP2Stream.State.HALF_CLOSED_LOCAL)
+          && stream.receiveWindow().available() > 0) {
         return true;
       }
     }
@@ -145,6 +163,20 @@ public class HTTP2StreamRegistry {
   }
 
   /**
+   * @return The instant a handler last read bytes of the request body of a live stream, or 0 if none has.
+   */
+  public long lastBodyReadInstant() {
+    long last = 0;
+    for (HTTP2Stream stream : openStreams.values()) {
+      HTTP2InputStream body = stream.body();
+      if (body != null) {
+        last = Math.max(last, body.lastReadInstant());
+      }
+    }
+    return last;
+  }
+
+  /**
    * @return The live stream for {@code streamId}, or {@code null} if it is not in the roster.
    */
   public HTTP2Stream live(int streamId) {
@@ -153,6 +185,30 @@ public class HTTP2StreamRegistry {
 
   public Collection<HTTP2Stream> liveStreams() {
     return openStreams.values();
+  }
+
+  /**
+   * Records that the client acknowledged the server's SETTINGS frame, and applies the server's
+   * SETTINGS_INITIAL_WINDOW_SIZE to the streams that opened before it did. Reader-thread-only.
+   * <p>
+   * RFC 9113 §6.9.2 — until the client has the server's SETTINGS, it sends against the protocol's default window, so a
+   * stream that opens before the acknowledgment starts with at least that much (see {@link #materialize}). The client
+   * changed the window of each of its open streams by the difference when it applied the setting, and the same change
+   * is made here. A smaller window can leave a stream's window negative: the client may send nothing more on that
+   * stream until the handler has read the excess, and the credit for it has been returned (§6.9.3).
+   */
+  public void localSettingsAcknowledged() {
+    if (localSettingsAcknowledged) {
+      return;
+    }
+
+    localSettingsAcknowledged = true;
+    int delta = localSettings.initialWindowSize() - HTTP2Settings.DEFAULT_INITIAL_WINDOW_SIZE;
+    if (delta < 0) {
+      for (HTTP2Stream stream : openStreams.values()) {
+        stream.receiveWindow().increment(delta);
+      }
+    }
   }
 
   /**
@@ -261,7 +317,11 @@ public class HTTP2StreamRegistry {
   }
 
   private HTTP2Stream materialize(int streamId, HTTP2Stream.State state, boolean remembered) {
-    return new HTTP2Stream(streamId, state, remembered, localSettings.initialWindowSize(),
-        peerSettings.initialWindowSize(), handlers, this);
+    // RFC 9113 §6.9.2 — a client that doesn't have the server's SETTINGS yet may send a whole default window, however
+    // small the configured one is. See localSettingsAcknowledged().
+    int receiveWindow = localSettingsAcknowledged
+        ? localSettings.initialWindowSize()
+        : Math.max(localSettings.initialWindowSize(), HTTP2Settings.DEFAULT_INITIAL_WINDOW_SIZE);
+    return new HTTP2Stream(streamId, state, remembered, receiveWindow, peerSettings.initialWindowSize(), handlers, this);
   }
 }

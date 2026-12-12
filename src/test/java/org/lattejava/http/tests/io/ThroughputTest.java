@@ -14,6 +14,40 @@ import static org.testng.Assert.*;
 
 public class ThroughputTest {
   @Test
+  public void readBlocked_coversOneRead() {
+    // Use case: A read that began while the client had no room to send is not charged to the client. The reads after
+    // it are, since a client that has started to send owes the rest.
+    var t = new Throughput(0, 0);
+    read(t, 1_000, 0);
+
+    t.readBlocked(true);
+    read(t, 1_000, 60_000);
+    assertEquals(t.readThroughput(System.currentTimeMillis()), Long.MAX_VALUE);
+
+    read(t, 1_000, 1_000);
+    long rate = t.readThroughput(System.currentTimeMillis());
+    assertTrue(rate > 2_500 && rate <= 3_000, "Expected only the second wait to count, got [" + rate + "]");
+  }
+
+  @Test
+  public void readBlocked_waitCountsFromWhenRoomIsGiven() throws Exception {
+    // Use case: A client with no room to send is given room while a read waits on it. The client is charged for the
+    // time it took from then on, not for the time it could not send.
+    var t = new Throughput(0, 0);
+    read(t, 1_000, 0);
+
+    t.readBlocked(true);
+    long start = System.nanoTime() - TimeUnit.SECONDS.toNanos(60);
+    t.readUnblocked(System.nanoTime());
+    Thread.sleep(100);
+    t.readFinished(1_000, start);
+
+    // Two thousand bytes over the hundred milliseconds or so since the room was given.
+    long rate = t.readThroughput(System.currentTimeMillis());
+    assertTrue(rate > 2_000 && rate <= 20_000, "Expected the wait since the room was given, got [" + rate + "]");
+  }
+
+  @Test
   public void readFinished_endOfStreamRecordsNothing() {
     // Use case: A read that hits the end of the stream ends the in-progress read without counting bytes or activity.
     var t = new Throughput(0, 0);
@@ -92,6 +126,29 @@ public class ThroughputTest {
 
     t.wrote(100);
     assertEquals(t.readThroughput(System.currentTimeMillis()), before);
+  }
+
+  @Test
+  public void readUnblocked_roomGivenDuringAReadShortensItsWait() throws Exception {
+    // Use case: A client that had some room is given more while a read waits on it. The wait counts from the instant
+    // the room was given. Room given before a read started changes nothing for that read.
+    var t = new Throughput(0, 0);
+    read(t, 1_000, 0);
+
+    long start = System.nanoTime() - TimeUnit.SECONDS.toNanos(60);
+    t.readUnblocked(System.nanoTime());
+    Thread.sleep(100);
+    t.readFinished(1_000, start);
+    long rate = t.readThroughput(System.currentTimeMillis());
+    assertTrue(rate > 2_000 && rate <= 20_000, "Expected the wait since the room was given, got [" + rate + "]");
+
+    // The room given above is older than this read, so the whole second it waited counts.
+    var later = new Throughput(0, 0);
+    read(later, 1_000, 0);
+    later.readUnblocked(System.nanoTime() - TimeUnit.SECONDS.toNanos(60));
+    read(later, 1_000, 1_000);
+    rate = later.readThroughput(System.currentTimeMillis());
+    assertTrue(rate > 1_500 && rate <= 2_000, "Expected the whole wait to count, got [" + rate + "]");
   }
 
   @Test

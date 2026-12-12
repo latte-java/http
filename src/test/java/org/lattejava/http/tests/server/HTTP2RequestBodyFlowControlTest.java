@@ -16,84 +16,618 @@ import static org.testng.Assert.*;
  * Flow control of an HTTP/2 request body (RFC 9113 §5.2, §6.9). The stream window is what holds a client back when a
  * handler is not reading its body: the connection's reader never waits on a handler, and credit for the stream returns
  * as the handler reads.
+ * <p>
+ * RFC 9113 leaves two things here to the implementation, and these tests pin what this server does. Other servers were
+ * read from source for both.
+ * <ul>
+ *   <li>When stream credit is returned (§6.9.1 only says a receiver sends WINDOW_UPDATE as it consumes data). This
+ *   server returns it when the handler reads, once half a window has been read, as Jetty, Netty, Undertow and nghttp2
+ *   do; Go returns it on read past 4 KiB and Tomcat past 1 KiB. Envoy and nginx return it as data arrives.</li>
+ *   <li>What happens to data a client sent before it had a smaller SETTINGS_INITIAL_WINDOW_SIZE (§6.9.3 allows
+ *   accepting it or resetting the stream). This server accepts a default window of it and applies the smaller window
+ *   when the client acknowledges the setting, as Netty and nghttp2 do. Go and Tomcat reset the stream, Jetty closes
+ *   the connection and nginx refuses the stream.</li>
+ * </ul>
  */
 public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
+  private static final int ENHANCE_YOUR_CALM = 0xb;
   private static final int FLOW_CONTROL_ERROR = 0x3;
-  // Long enough to tell a reader that waits on a handler from one that answers at once, and shorter than the delay
-  // before the server measures write throughput, so a stream held in flight is not evicted as a slow writer first.
-  private static final Duration HANDLER_READ_TIMEOUT = Duration.ofMillis(800);
   private static final int NO_ERROR = 0x0;
-  private static final long PROMPT_MILLIS = HANDLER_READ_TIMEOUT.toMillis() / 2;
+  // A reader that waits on a handler holds a PING's answer back for seconds. One that doesn't answers in milliseconds,
+  // and this leaves a slow machine a wide margin.
+  private static final long PROMPT_MILLIS = 5_000;
   // The stream receive window the server advertises by default.
   private static final int STREAM_WINDOW = 65_535;
 
   @DataProvider
-  public Object[][] earlyEndings() {
-    // Whether the handler fails instead of answering, and the first byte of the response header block.
+  public Object[][] bodyEndings() {
+    // Whether the client resets the stream instead of ending the body.
     return new Object[][]{
-        {false, (byte) 0x88 /* :status 200 */},
-        {true, (byte) 0x8C /* :status 400 */}
+        {false},
+        {true}
     };
   }
 
-  @Test(dataProvider = "earlyEndings")
-  public void early_response_with_unread_body_resets_stream_once(boolean handlerFails, byte status) throws Exception {
-    // Use case: A handler ends its stream without reading a body that fills the stream window, by answering or by
-    // failing with a processing error. The client gets the response and one RST_STREAM(NO_ERROR), and the connection
-    // answers a PING at once and completes the stream in flight.
-    var started = new CountDownLatch(1);
-    var release = new CountDownLatch(1);
-    var respond = new CountDownLatch(1);
+  @DataProvider
+  public Object[][] earlyEndings() {
+    // What the handler throws instead of answering, and the first byte of the response header block.
+    return new Object[][]{
+        {null, (byte) 0x88 /* :status 200 */},
+        {new BadRequestException("Expected by the test"), (byte) 0x8C /* :status 400 */},
+        {new IllegalStateException("Expected by the test"), (byte) 0x8E /* :status 500 */}
+    };
+  }
+
+  @DataProvider
+  public Object[][] windowSizes() {
+    // The configured stream window, the length of the body, and the size of the DATA frames.
+    return new Object[][]{
+        {1, 64, 1},
+        {1_000, 10_001, 300},
+        {STREAM_WINDOW, 200_000, 16_384},
+        {1 << 20, 3 << 20, 16_384}
+    };
+  }
+
+  @Test
+  public void burst_before_settings_acknowledgment_is_accepted() throws Exception {
+    // Use case: A server is configured with a stream window below the protocol's default, and a client sends a whole
+    // default window of body before it has the server's settings. The burst is accepted, and once the client
+    // acknowledges the settings it finishes the upload within the smaller window.
+    int window = 1_000;
+    byte[] body = body(STREAM_WINDOW + 4 * window + 123);
+    var read = new CountDownLatch(1);
+    var received = new CompletableFuture<byte[]>();
     HTTPHandler handler = (req, res) -> {
-      if (req.getMethod().is(HTTPMethod.POST)) {
-        respond.await();
-        if (handlerFails) {
-          throw new BadRequestException("Expected by the test");
+      read.await();
+      received.complete(req.getInputStream().readAllBytes());
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).withHTTP2(h2 -> h2.withInitialWindowSize(window)).start();
+         var sock = new Socket("127.0.0.1", server.getActualPort())) {
+      sock.setSoTimeout(10_000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Open the connection and send a default window of body in the same flight, without reading anything first.
+      out.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+      writeFrame(out, 0x4 /* SETTINGS */, 0, 0, new byte[0]);
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, post());
+      for (int sent = 0; sent < STREAM_WINDOW; sent += 16_384) {
+        writeFrame(out, 0x0 /* DATA */, 0, 1, Arrays.copyOfRange(body, sent, Math.min(sent + 16_384, STREAM_WINDOW)));
+      }
+      out.flush();
+
+      // The server took all of it: no reset, no GOAWAY, and no credit while the handler has not read.
+      assertNoFramesOn(framesUntilPingAck(sock), 1);
+
+      // Acknowledge the server's settings. The client's window for the stream is now the configured one less what it
+      // has already sent, so it has to wait for the handler to read before it may send again.
+      writeFrame(out, 0x4 /* SETTINGS */, 0x1 /* ACK */, 0, new byte[0]);
+      out.flush();
+      int credit = window - STREAM_WINDOW;
+      read.countDown();
+
+      int sent = STREAM_WINDOW;
+      while (sent < body.length) {
+        while (credit <= 0) {
+          out.flush();
+          Frame frame = readFrame(in);
+          assertNotGoaway(frame);
+          if (frame.streamId() == 1) {
+            assertEquals(frame.type(), 0x8 /* WINDOW_UPDATE */, "Unexpected frame with payload " + Arrays.toString(frame.payload()));
+            credit += ByteBuffer.wrap(frame.payload()).getInt();
+            assertTrue(credit <= window, "The stream's window grew to [" + credit + "]");
+          }
         }
-      } else {
-        started.countDown();
-        release.await();
+
+        int length = Math.min(Math.min(credit, 300), body.length - sent);
+        writeFrame(out, 0x0 /* DATA */, sent + length == body.length ? 0x1 /* END_STREAM */ : 0, 1, Arrays.copyOfRange(body, sent, sent + length));
+        sent += length;
+        credit -= length;
+      }
+      out.flush();
+
+      // The handler read the whole body and answered.
+      assertEquals(received.get(30, TimeUnit.SECONDS), body);
+      assertEquals(awaitFrameOn(in, 1, 0x1 /* HEADERS */).payload()[0], (byte) 0x88 /* :status 200 */);
+    } finally {
+      read.countDown();
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void client_that_sits_on_its_credit_is_evicted() throws Exception {
+    // Use case: A client spends its whole stream window at once, and every time the handler gives the credit back it
+    // waits before spending all of it again. Its average rate is below the minimum read throughput, so the connection
+    // is evicted, even though the client has no credit left at the end of each burst and every wait began with none.
+    var reads = new LinkedBlockingQueue<Integer>();
+    HTTPHandler handler = (req, res) -> {
+      // Each burst is read into one array in one call, so all of its credit comes back at once.
+      byte[] buffer = new byte[STREAM_WINDOW];
+      while (true) {
+        req.getInputStream().readNBytes(buffer, 0, reads.take());
+      }
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(10_000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, post());
+      int credit = STREAM_WINDOW;
+
+      Integer goawayCode = null;
+      boolean closed = false;
+      try {
+        for (int round = 0; round < 6 && goawayCode == null; round++) {
+          // Spend all the credit at once. The PING answer shows the server has taken it, so the server is now waiting
+          // on a client that has no credit.
+          int burst = credit;
+          writeBody(out, 1, burst, 16_384);
+          credit = 0;
+          writeFrame(out, 0x6 /* PING */, 0, 0, new byte[8]);
+          out.flush();
+
+          // Only then does the handler read the burst, which gives all of the credit back.
+          boolean reading = false;
+          while (goawayCode == null && credit < STREAM_WINDOW) {
+            Frame frame = readFrame(in);
+            if (frame.type() == 0x7 /* GOAWAY */) {
+              goawayCode = goawayErrorCode(frame.payload());
+            } else if (frame.type() == 0x6 /* PING */ && !reading) {
+              reads.add(burst);
+              reading = true;
+            } else if (frame.type() == 0x8 /* WINDOW_UPDATE */ && frame.streamId() == 1) {
+              credit += ByteBuffer.wrap(frame.payload()).getInt();
+            }
+          }
+
+          // Sit on the credit for longer than the read throughput delay.
+          Thread.sleep(1_500);
+        }
+      } catch (SocketTimeoutException e) {
+        // The server neither evicted the connection nor answered, which is not what this test is waiting for.
+        throw e;
+      } catch (IOException | AssertionError e) {
+        // The server closed the connection: a plain close or reset when a burst races the eviction.
+        closed = true;
+      }
+
+      assertTrue(closed || Integer.valueOf(ENHANCE_YOUR_CALM).equals(goawayCode),
+          "Expected ENHANCE_YOUR_CALM or a plain close, got GOAWAY code [" + goawayCode + "]");
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void client_without_credit_is_not_evicted_as_slow_reader() throws Exception {
+    // Use case: A client sends a window of body slower than the minimum read throughput and then has no credit left,
+    // because the handler takes several seconds to answer and never reads. The client can't send while it waits, so the
+    // connection is not evicted as a slow reader in that time: the client gets the response and another stream is served.
+    var calls = new AtomicInteger();
+    HTTPHandler handler = (req, res) -> {
+      if (calls.incrementAndGet() == 1) {
+        Thread.sleep(3_500);
       }
       res.setStatus(200);
     };
-    try (var server = makeServer("http", handler, sniffListener())
-        .withHTTP2(h2 -> h2.withHandlerReadTimeout(HANDLER_READ_TIMEOUT)).start();
+    try (var server = makeServer("http", handler, sniffListener()).start();
          var sock = openH2CConnection(server.getActualPort())) {
       sock.setSoTimeout(10_000);
       var out = sock.getOutputStream();
       var in = sock.getInputStream();
 
-      // Put one stream in flight with its handler blocked.
-      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, MINIMAL_HPACK_GET);
+      // Spend the window in two halves with a pause between them, which is a rate below the minimum.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, post());
+      writeBody(out, 1, 32_000, 16_000);
       out.flush();
-      assertTrue(started.await(30, TimeUnit.SECONDS));
+      Thread.sleep(600);
+      writeBody(out, 1, STREAM_WINDOW - 32_000, 16_384);
+      out.flush();
 
-      // Fill the window of a second stream whose handler is not reading, and give the server time to take the frames.
-      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 3, post());
-      writeBody(out, 3, STREAM_WINDOW, 1024);
+      // The server checks for slow readers every two seconds, so it looks at this connection while the handler pauses.
+      assertEquals(awaitFrameOn(in, 1, 0x1 /* HEADERS */).payload()[0], (byte) 0x88 /* :status 200 */);
+      assertEquals(errorCode(awaitFrameOn(in, 1, 0x3 /* RST_STREAM */)), NO_ERROR);
+
+      // Another stream is served.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3, MINIMAL_HPACK_GET);
       out.flush();
-      Thread.sleep(200);
+      assertEquals(awaitFrameOn(in, 3, 0x1 /* HEADERS */).payload()[0], (byte) 0x88 /* :status 200 */);
+    }
+  }
+
+  @Test
+  public void credit_never_exceeds_what_handler_read() throws Exception {
+    // Use case: A client uploads several windows of body in frames of uneven sizes, some of them padded, to a handler
+    // that reads in uneven amounts. The stream is never credited for more than the handler has asked to read plus the
+    // padding sent, the client's window never grows past its size, and the handler gets every byte in order.
+    byte[] body = body(5 * STREAM_WINDOW + 4_321);
+    int[] frameSizes = {1, 700, 16_000, 3, 9_999, 255, 4_096};
+    int[] readSizes = {1, 7, 4_096, 13, 33_333, 2, STREAM_WINDOW};
+    var requested = new AtomicLong();
+    var received = new CompletableFuture<byte[]>();
+    HTTPHandler handler = (req, res) -> {
+      var bytes = new ByteArrayOutputStream();
+      InputStream in = req.getInputStream();
+      byte[] buffer = new byte[STREAM_WINDOW];
+      for (int i = 0; ; i++) {
+        int length = readSizes[i % readSizes.length];
+        requested.addAndGet(length);
+        int read = in.read(buffer, 0, length);
+        if (read == -1) {
+          break;
+        }
+        bytes.write(buffer, 0, read);
+      }
+      received.complete(bytes.toByteArray());
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(10_000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, post());
+
+      int credit = STREAM_WINDOW;
+      long credited = 0;
+      long padded = 0;
+      int sent = 0;
+      for (int i = 0; sent < body.length; i++) {
+        // Every third frame carries padding, which counts against the window and is never read.
+        int padding = i % 3 == 2 ? 17 : -1;
+        int overhead = padding + 1;
+        while (credit <= overhead) {
+          out.flush();
+          Frame frame = readFrame(in);
+          assertNotGoaway(frame);
+          if (frame.streamId() == 1) {
+            assertEquals(frame.type(), 0x8 /* WINDOW_UPDATE */, "Unexpected frame with payload " + Arrays.toString(frame.payload()));
+            int increment = ByteBuffer.wrap(frame.payload()).getInt();
+            credit += increment;
+            credited += increment;
+            assertTrue(credit <= STREAM_WINDOW, "The stream's window grew to [" + credit + "]");
+            assertTrue(credited <= requested.get() + padded, "The stream was credited [" + credited + "] with [" +
+                requested.get() + "] bytes asked for and [" + padded + "] bytes of padding");
+          }
+        }
+
+        int length = Math.min(Math.min(credit - overhead, frameSizes[i % frameSizes.length]), body.length - sent);
+        byte[] data = Arrays.copyOfRange(body, sent, sent + length);
+        boolean last = sent + length == body.length;
+        if (padding == -1) {
+          writeFrame(out, 0x0 /* DATA */, last ? 0x1 /* END_STREAM */ : 0, 1, data);
+        } else {
+          byte[] payload = new byte[1 + length + padding];
+          payload[0] = (byte) padding;
+          System.arraycopy(data, 0, payload, 1, length);
+          writeFrame(out, 0x0 /* DATA */, 0x8 /* PADDED */ | (last ? 0x1 /* END_STREAM */ : 0), 1, payload);
+          padded += overhead;
+        }
+        sent += length;
+        credit -= length + overhead;
+      }
+      out.flush();
+
+      // The handler read the whole body and answered.
+      assertEquals(received.get(30, TimeUnit.SECONDS), body);
+      assertEquals(awaitFrameOn(in, 1, 0x1 /* HEADERS */).payload()[0], (byte) 0x88 /* :status 200 */);
+    }
+  }
+
+  @Test(dataProvider = "earlyEndings")
+  public void early_response_with_unread_body_resets_stream_once(Exception failure, byte status) throws Exception {
+    // Use case: A handler ends its stream without reading a body that fills the stream window: by answering, by
+    // failing with a processing error, or by failing unexpectedly. The client gets the response and one
+    // RST_STREAM(NO_ERROR), and the connection answers a PING at once and serves another stream.
+    var calls = new AtomicInteger();
+    var respond = new CountDownLatch(1);
+    HTTPHandler handler = (req, res) -> {
+      if (calls.incrementAndGet() == 1) {
+        respond.await();
+        if (failure != null) {
+          throw failure;
+        }
+      }
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(10_000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Fill the window of a stream whose handler is not reading. The PING answer shows the server has taken all of it.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, post());
+      writeBody(out, 1, STREAM_WINDOW, 1_024);
+      out.flush();
+      assertNoFramesOn(framesUntilPingAck(sock), 1);
 
       // The handler ends the stream: the response arrives, then the reset that stops the upload.
       respond.countDown();
-      Frame response = awaitFrameOn(in, 3, 0x1 /* HEADERS */);
+      Frame response = awaitFrameOn(in, 1, 0x1 /* HEADERS */);
       assertEquals(response.payload()[0], status);
-      Frame reset = awaitFrameOn(in, 3, 0x3 /* RST_STREAM */);
+      Frame reset = awaitFrameOn(in, 1, 0x3 /* RST_STREAM */);
       assertEquals(errorCode(reset), NO_ERROR);
 
       // The reader is not held by the body nobody read, and no second reset follows the first.
       long start = System.nanoTime();
       List<Frame> beforeAck = framesUntilPingAck(sock);
       long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
-      assertNoFramesOn(beforeAck, 3);
+      assertNoFramesOn(beforeAck, 1);
       assertTrue(elapsedMillis < PROMPT_MILLIS, "The PING was answered after [" + elapsedMillis + "] ms");
 
-      // The stream in flight completes.
-      release.countDown();
-      assertEquals(awaitFrameOn(in, 1, 0x1 /* HEADERS */).payload()[0], (byte) 0x88 /* :status 200 */);
+      // Another stream is served.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3, MINIMAL_HPACK_GET);
+      out.flush();
+      assertEquals(awaitFrameOn(in, 3, 0x1 /* HEADERS */).payload()[0], (byte) 0x88 /* :status 200 */);
     } finally {
       respond.countDown();
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void handler_that_never_reads_is_hit_by_processing_timeout() throws Exception {
+    // Use case: A handler neither reads a body that fills the stream window nor answers. Nothing holds the connection's
+    // reader, and nothing counts as progress, so the connection is evicted once the processing timeout passes.
+    var release = new CountDownLatch(1);
+    HTTPHandler handler = (req, res) -> release.await();
+    try (var server = makeServer("http", handler, sniffListener())
+        .withProcessingTimeoutDuration(Duration.ofSeconds(2)).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(15_000);
+      var out = sock.getOutputStream();
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, post());
+      writeBody(out, 1, STREAM_WINDOW, 16_384);
+      out.flush();
+
+      long start = System.currentTimeMillis();
+      int code = readUntilGoaway(sock.getInputStream());
+      long elapsed = System.currentTimeMillis() - start;
+      assertTrue(code == ENHANCE_YOUR_CALM || code == -1, "Expected ENHANCE_YOUR_CALM or a plain close, got GOAWAY code [" + code + "]");
+      assertTrue(elapsed >= 1_500 && elapsed < 10_000, "The eviction landed at [" + elapsed + "] ms");
+    } finally {
       release.countDown();
+    }
+  }
+
+  @Test(dataProvider = "bodyEndings")
+  public void no_stream_credit_after_body_ends(boolean reset) throws Exception {
+    // Use case: A handler reads a whole window of body only after the client ended the body or reset the stream. The
+    // client can send nothing more on the stream, so no WINDOW_UPDATE is sent for it.
+    var read = new CountDownLatch(1);
+    var outcome = new CompletableFuture<Object>();
+    HTTPHandler handler = (req, res) -> {
+      read.await();
+      try {
+        outcome.complete(req.getInputStream().readAllBytes().length);
+      } catch (IOException e) {
+        outcome.complete(e);
+        throw e;
+      }
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(10_000);
+      var out = sock.getOutputStream();
+
+      // Send a full window, then end the body or reset the stream.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, post());
+      writeBody(out, 1, STREAM_WINDOW, 16_384);
+      if (reset) {
+        writeFrame(out, 0x3 /* RST_STREAM */, 0, 1, new byte[]{0, 0, 0, 0x8 /* CANCEL */});
+      } else {
+        writeFrame(out, 0x0 /* DATA */, 0x1 /* END_STREAM */, 1, new byte[0]);
+      }
+      out.flush();
+      assertNoFramesOn(framesUntilPingAck(sock), 1);
+
+      // The handler reads: the whole body when it ended, a failure when the stream was reset.
+      read.countDown();
+      Object result = outcome.get(30, TimeUnit.SECONDS);
+      if (reset) {
+        assertTrue(result instanceof EOFException, String.valueOf(result));
+      } else {
+        assertEquals(result, STREAM_WINDOW);
+      }
+
+      // The only frames on the stream are the response to the body that ended.
+      for (Frame frame : framesUntilPingAck(sock)) {
+        if (frame.streamId() == 1) {
+          assertFalse(reset, "Unexpected frame of type [" + frame.type() + "] on a stream the client reset");
+          assertNotEquals(frame.type(), 0x8 /* WINDOW_UPDATE */, "Credit was returned for a body that had ended");
+        }
+      }
+    } finally {
+      read.countDown();
+    }
+  }
+
+  @Test
+  public void padding_only_frames_earn_credit_while_handler_waits() throws Exception {
+    // Use case: A handler is waiting for body data and the client sends DATA frames that are all padding. Padding
+    // spends the stream window and is never read, so its credit is returned while the handler waits, and the client can
+    // go on to send several windows of it and then the body.
+    int window = 1_024;
+    var received = new CompletableFuture<Integer>();
+    HTTPHandler handler = (req, res) -> {
+      received.complete(req.getInputStream().readAllBytes().length);
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).withHTTP2(h2 -> h2.withInitialWindowSize(window)).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(10_000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, post());
+
+      // Three windows of frames with no data: one byte for the pad length and the rest padding.
+      // Then the body, in a last frame that needs credit like the others.
+      byte[] padding = new byte[256];
+      padding[0] = (byte) 255;
+      byte[] body = new byte[5];
+      int frames = 3 * window / padding.length;
+      int credit = window;
+      for (int i = 0; i <= frames; i++) {
+        int needed = i < frames ? padding.length : body.length;
+        while (credit < needed) {
+          out.flush();
+          Frame frame = readFrame(in);
+          assertNotGoaway(frame);
+          if (frame.streamId() == 1) {
+            assertEquals(frame.type(), 0x8 /* WINDOW_UPDATE */, "Unexpected frame with payload " + Arrays.toString(frame.payload()));
+            credit += ByteBuffer.wrap(frame.payload()).getInt();
+            assertTrue(credit <= window, "The stream's window grew to [" + credit + "]");
+          }
+        }
+
+        if (i < frames) {
+          writeFrame(out, 0x0 /* DATA */, 0x8 /* PADDED */, 1, padding);
+        } else {
+          writeFrame(out, 0x0 /* DATA */, 0x1 /* END_STREAM */, 1, body);
+        }
+        credit -= needed;
+      }
+      out.flush();
+
+      // The body itself is all the handler reads.
+      assertEquals(received.get(30, TimeUnit.SECONDS), Integer.valueOf(body.length));
+      assertEquals(awaitFrameOn(in, 1, 0x1 /* HEADERS */).payload()[0], (byte) 0x88 /* :status 200 */);
+    }
+  }
+
+  @Test
+  public void second_stream_uploads_while_first_stream_window_is_closed() throws Exception {
+    // Use case: One stream's window is spent on a body its handler is not reading. A second stream on the connection
+    // uploads several windows to a handler that reads, and completes. The first stream completes once its handler reads.
+    byte[] body = body(3 * STREAM_WINDOW + 17);
+    var calls = new AtomicInteger();
+    var release = new CountDownLatch(1);
+    var first = new CompletableFuture<Integer>();
+    var second = new CompletableFuture<byte[]>();
+    HTTPHandler handler = (req, res) -> {
+      if (calls.incrementAndGet() == 1) {
+        release.await();
+        first.complete(req.getInputStream().readAllBytes().length);
+      } else {
+        second.complete(req.getInputStream().readAllBytes());
+      }
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(10_000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Spend the first stream's window. The PING answer shows its handler was called first.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, post());
+      writeBody(out, 1, STREAM_WINDOW, 16_384);
+      out.flush();
+      assertNoFramesOn(framesUntilPingAck(sock), 1);
+
+      // The second stream uploads and is answered.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 3, post());
+      upload(sock, 3, body, STREAM_WINDOW, 16_384);
+      assertEquals(second.get(30, TimeUnit.SECONDS), body);
+      assertEquals(awaitFrameOn(in, 3, 0x1 /* HEADERS */).payload()[0], (byte) 0x88 /* :status 200 */);
+
+      // The first stream was left alone, and completes once its handler reads.
+      writeFrame(out, 0x0 /* DATA */, 0x1 /* END_STREAM */, 1, new byte[0]);
+      out.flush();
+      release.countDown();
+      assertEquals(first.get(30, TimeUnit.SECONDS), Integer.valueOf(STREAM_WINDOW));
+      assertEquals(awaitFrameOn(in, 1, 0x1 /* HEADERS */).payload()[0], (byte) 0x88 /* :status 200 */);
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void slow_handler_reading_multi_window_upload_is_not_evicted() throws Exception {
+    // Use case: A client uploads as fast as stream credit allows to a handler that pauses between reads for longer than
+    // the read throughput delay. The client sends a PING while it waits for credit, and holds its last frame back for a
+    // few seconds with credit in hand. The time it spent waiting for credit is not counted against it, so the
+    // connection is not evicted as a slow reader, and the upload completes.
+    byte[] body = body(2 * STREAM_WINDOW + 1_024);
+    var received = new CompletableFuture<byte[]>();
+    HTTPHandler handler = (req, res) -> {
+      var bytes = new ByteArrayOutputStream();
+      InputStream in = req.getInputStream();
+      while (true) {
+        byte[] part = in.readNBytes(STREAM_WINDOW);
+        if (part.length == 0) {
+          break;
+        }
+        bytes.write(part);
+        Thread.sleep(1_500);
+      }
+      received.complete(bytes.toByteArray());
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(10_000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, post());
+
+      // The handler reads the first window at once and pauses, so the second window is the one that waits on it.
+      int credit = upload(sock, 1, Arrays.copyOf(body, 2 * STREAM_WINDOW), STREAM_WINDOW, 16_384, false);
+
+      // A PING arrives while the client has no credit and the handler is still pausing.
+      Thread.sleep(1_200);
+      for (Frame frame : framesUntilPingAck(sock)) {
+        credit += creditOn(frame, 1);
+      }
+
+      // The handler reads the second window, and the client then has credit it does not use for a while. The server
+      // checks for slow readers every two seconds, so it looks at this connection at least once in that time.
+      while (credit < 1_024) {
+        Frame frame = readFrame(in);
+        assertNotGoaway(frame);
+        credit += creditOn(frame, 1);
+      }
+      Thread.sleep(3_000);
+      writeFrame(out, 0x0 /* DATA */, 0x1 /* END_STREAM */, 1, Arrays.copyOfRange(body, 2 * STREAM_WINDOW, body.length));
+      out.flush();
+
+      // The handler read the whole body and answered.
+      assertEquals(received.get(30, TimeUnit.SECONDS), body);
+      assertEquals(awaitFrameOn(in, 1, 0x1 /* HEADERS */).payload()[0], (byte) 0x88 /* :status 200 */);
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void steadily_reading_handler_is_not_hit_by_processing_timeout() throws Exception {
+    // Use case: A whole body arrives at once and its handler reads it a little at a time, taking several times the
+    // processing timeout, with no frame sent in either direction meanwhile. Each read is progress, so the connection is
+    // not evicted and the handler answers.
+    byte[] body = body(40 * 1_024);
+    var received = new CompletableFuture<byte[]>();
+    HTTPHandler handler = (req, res) -> {
+      var bytes = new ByteArrayOutputStream();
+      InputStream in = req.getInputStream();
+      byte[] piece = new byte[2 * 1_024];
+      int read;
+      while ((read = in.read(piece)) != -1) {
+        bytes.write(piece, 0, read);
+        Thread.sleep(300);
+      }
+      received.complete(bytes.toByteArray());
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener())
+        .withProcessingTimeoutDuration(Duration.ofSeconds(2)).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(15_000);
+      var out = sock.getOutputStream();
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, post());
+      upload(sock, 1, body, STREAM_WINDOW, 16_384);
+
+      assertEquals(awaitFrameOn(sock.getInputStream(), 1, 0x1 /* HEADERS */).payload()[0], (byte) 0x88 /* :status 200 */);
+      assertEquals(received.get(30, TimeUnit.SECONDS), body);
     }
   }
 
@@ -148,6 +682,41 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
   }
 
   @Test
+  public void stream_window_shrinks_when_settings_are_acknowledged() throws Exception {
+    // Use case: A server is configured with a stream window below the protocol's default. A client sends more than the
+    // configured window before it has the server's settings, which is accepted, and then acknowledges the settings.
+    // From then on the configured window applies to the stream, so one more byte overruns it.
+    var release = new CountDownLatch(1);
+    HTTPHandler handler = (req, res) -> release.await();
+    try (var server = makeServer("http", handler, sniffListener()).withHTTP2(h2 -> h2.withInitialWindowSize(1_000)).start();
+         var sock = new Socket("127.0.0.1", server.getActualPort())) {
+      sock.setSoTimeout(10_000);
+      var out = sock.getOutputStream();
+
+      // Open the connection and send less than a default window of body, without acknowledging the server's settings.
+      out.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+      writeFrame(out, 0x4 /* SETTINGS */, 0, 0, new byte[0]);
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, post());
+      writeBody(out, 1, 30_000, 10_000);
+      out.flush();
+      assertNoFramesOn(framesUntilPingAck(sock), 1);
+
+      // Before the acknowledgment the stream still has room for a byte.
+      writeBody(out, 1, 1, 1);
+      out.flush();
+      assertNoFramesOn(framesUntilPingAck(sock), 1);
+
+      // After it, the stream has none.
+      writeFrame(out, 0x4 /* SETTINGS */, 0x1 /* ACK */, 0, new byte[0]);
+      writeBody(out, 1, 1, 1);
+      out.flush();
+      assertEquals(errorCode(awaitFrameOn(sock.getInputStream(), 1, 0x3 /* RST_STREAM */)), FLOW_CONTROL_ERROR);
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test
   public void unread_body_does_not_hold_up_connection() throws Exception {
     // Use case: A client sends as much body as the stream window allows, in small frames, to a handler that never reads
     // it. The connection answers a PING and serves another stream at once, the stream is not reset, and its window
@@ -159,8 +728,7 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
       }
       res.setStatus(200);
     };
-    try (var server = makeServer("http", handler, sniffListener())
-        .withHTTP2(h2 -> h2.withHandlerReadTimeout(HANDLER_READ_TIMEOUT)).start();
+    try (var server = makeServer("http", handler, sniffListener()).start();
          var sock = openH2CConnection(server.getActualPort())) {
       sock.setSoTimeout(10_000);
       var out = sock.getOutputStream();
@@ -168,7 +736,7 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
 
       // Use up the stream window.
       writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, post());
-      writeBody(out, 1, STREAM_WINDOW, 1024);
+      writeBody(out, 1, STREAM_WINDOW, 1_024);
       out.flush();
 
       // The PING is answered at once, with no reset and no credit for the stream before the answer.
@@ -193,22 +761,77 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
   }
 
   @Test
+  public void unread_streams_beyond_connection_window_do_not_stall_connection() throws Exception {
+    // Use case: Several streams each have a full window of body their handlers are not reading, and together they hold
+    // more than the connection window. The connection window is reopened as data arrives, so every one of them is
+    // accepted, and the connection still answers a PING and serves another stream.
+    var release = new CountDownLatch(1);
+    HTTPHandler handler = (req, res) -> {
+      if (req.getMethod().is(HTTPMethod.POST)) {
+        release.await();
+      }
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).withHTTP2(h2 -> h2.withConnectionWindowSize(STREAM_WINDOW)).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(10_000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Three stream windows of unread body against a connection window the size of one. The PING answer after each
+      // shows the server took it, and sent nothing on any stream.
+      for (int streamId = 1; streamId <= 5; streamId += 2) {
+        writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, streamId, post());
+        writeBody(out, streamId, STREAM_WINDOW, 16_384);
+        out.flush();
+        for (Frame frame : framesUntilPingAck(sock)) {
+          assertEquals(frame.streamId(), 0, "Unexpected frame of type [" + frame.type() + "] on stream [" + frame.streamId() + "]");
+        }
+      }
+
+      // Another stream is served.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 7, MINIMAL_HPACK_GET);
+      out.flush();
+      assertEquals(awaitFrameOn(in, 7, 0x1 /* HEADERS */).payload()[0], (byte) 0x88 /* :status 200 */);
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test(dataProvider = "windowSizes")
+  public void upload_completes_at_window_size(int window, int length, int frameSize) throws Exception {
+    // Use case: With the stream window set to the smallest size, an uneven size, the default and a large one, a client
+    // that sends only what the window allows uploads a body many windows long, and the handler gets every byte in
+    // order.
+    byte[] body = body(length);
+    var received = new CompletableFuture<byte[]>();
+    HTTPHandler handler = (req, res) -> {
+      received.complete(req.getInputStream().readAllBytes());
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).withHTTP2(h2 -> h2.withInitialWindowSize(window)).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(10_000);
+      var out = sock.getOutputStream();
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, post());
+      upload(sock, 1, body, window, frameSize);
+
+      assertEquals(received.get(30, TimeUnit.SECONDS), body);
+      assertEquals(awaitFrameOn(sock.getInputStream(), 1, 0x1 /* HEADERS */).payload()[0], (byte) 0x88 /* :status 200 */);
+    }
+  }
+
+  @Test
   public void upload_larger_than_stream_window_completes_with_slow_handler() throws Exception {
     // Use case: A client that sends only what the stream window allows uploads a body several windows long to a handler
-    // that pauses between reads for longer than the handler read timeout. The handler gets every byte in order and
-    // the stream is never reset.
-    Duration handlerReadTimeout = Duration.ofMillis(200);
-    byte[] body = new byte[3 * STREAM_WINDOW];
-    for (int i = 0; i < body.length; i++) {
-      body[i] = (byte) (i % 251);
-    }
-
+    // that pauses between reads. The handler gets every byte in order and the stream is never reset.
+    byte[] body = body(3 * STREAM_WINDOW);
     var received = new CompletableFuture<byte[]>();
     HTTPHandler handler = (req, res) -> {
       var bytes = new ByteArrayOutputStream();
       InputStream in = req.getInputStream();
       while (true) {
-        Thread.sleep(handlerReadTimeout.toMillis() * 3 / 2);
+        Thread.sleep(300);
         byte[] part = in.readNBytes(STREAM_WINDOW);
         if (part.length == 0) {
           break;
@@ -218,41 +841,18 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
       received.complete(bytes.toByteArray());
       res.setStatus(200);
     };
-    try (var server = makeServer("http", handler, sniffListener())
-        .withHTTP2(h2 -> h2.withHandlerReadTimeout(handlerReadTimeout)).start();
+    try (var server = makeServer("http", handler, sniffListener()).start();
          var sock = openH2CConnection(server.getActualPort())) {
       sock.setSoTimeout(10_000);
       var out = sock.getOutputStream();
-      var in = sock.getInputStream();
       writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, post());
 
-      // Send the body in small frames, waiting for a WINDOW_UPDATE whenever the stream window is used up. The body is
-      // smaller than the connection window, so only the stream window can hold the client back.
-      int credit = STREAM_WINDOW;
-      int sent = 0;
-      while (sent < body.length) {
-        while (credit == 0) {
-          out.flush();
-          Frame frame = readFrame(in);
-          assertNotGoaway(frame);
-          if (frame.streamId() == 1) {
-            String payload = Arrays.toString(frame.payload());
-            assertEquals(frame.type(), 0x8 /* WINDOW_UPDATE */, "Unexpected frame with payload " + payload);
-            credit += ByteBuffer.wrap(frame.payload()).getInt();
-          }
-        }
-
-        int length = Math.min(Math.min(credit, 1024), body.length - sent);
-        byte[] data = Arrays.copyOfRange(body, sent, sent + length);
-        writeFrame(out, 0x0 /* DATA */, sent + length == body.length ? 0x1 /* END_STREAM */ : 0, 1, data);
-        sent += length;
-        credit -= length;
-      }
-      out.flush();
+      // The body is smaller than the connection window, so only the stream window can hold the client back.
+      upload(sock, 1, body, STREAM_WINDOW, 1_024);
 
       // The handler read the whole body and answered.
       assertEquals(received.get(30, TimeUnit.SECONDS), body);
-      assertEquals(awaitFrameOn(in, 1, 0x1 /* HEADERS */).payload()[0], (byte) 0x88 /* :status 200 */);
+      assertEquals(awaitFrameOn(sock.getInputStream(), 1, 0x1 /* HEADERS */).payload()[0], (byte) 0x88 /* :status 200 */);
     }
   }
 
@@ -268,6 +868,28 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
     if (frame.type() == 0x7) {
       fail("Unexpected GOAWAY with error code [" + goawayErrorCode(frame.payload()) + "]");
     }
+  }
+
+  /** Builds a body whose bytes show their position, so that a byte out of order is noticed. */
+  private static byte[] body(int length) {
+    byte[] body = new byte[length];
+    for (int i = 0; i < length; i++) {
+      body[i] = (byte) (i % 251);
+    }
+    return body;
+  }
+
+  /**
+   * Returns the credit {@code frame} gives {@code streamId}: the increment of a WINDOW_UPDATE on it, and 0 for a frame
+   * on another stream. Fails on any other frame on the stream.
+   */
+  private static int creditOn(Frame frame, int streamId) {
+    if (frame.streamId() != streamId) {
+      return 0;
+    }
+
+    assertEquals(frame.type(), 0x8 /* WINDOW_UPDATE */, "Unexpected frame with payload " + Arrays.toString(frame.payload()));
+    return ByteBuffer.wrap(frame.payload()).getInt();
   }
 
   /** Decodes the error code of an RST_STREAM frame. */
@@ -321,6 +943,43 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
     byte[] payload = in.readNBytes(header[3]);
     assertEquals(payload.length, header[3], "EOF while reading a frame payload");
     return new Frame(header[0], header[1], header[2], payload);
+  }
+
+  /** Uploads all of {@code body} and ends the stream. See {@link #upload(Socket, int, byte[], int, int, boolean)}. */
+  private void upload(Socket sock, int streamId, byte[] body, int window, int frameSize) throws Exception {
+    upload(sock, streamId, body, window, frameSize, true);
+  }
+
+  /**
+   * Uploads {@code body} on {@code streamId} the way a client that honours flow control does: in DATA frames of at most
+   * {@code frameSize} bytes, never sending more than the stream's {@code window} allows, and waiting for a
+   * WINDOW_UPDATE on the stream whenever the window is spent. Fails on a GOAWAY, on any other frame on the stream, and
+   * if the window ever grows past its size.
+   *
+   * @return The credit the client is left with.
+   */
+  private int upload(Socket sock, int streamId, byte[] body, int window, int frameSize, boolean endStream) throws Exception {
+    var out = sock.getOutputStream();
+    var in = sock.getInputStream();
+    int credit = window;
+    int sent = 0;
+    while (sent < body.length) {
+      while (credit == 0) {
+        out.flush();
+        Frame frame = readFrame(in);
+        assertNotGoaway(frame);
+        credit += creditOn(frame, streamId);
+        assertTrue(credit <= window, "The stream's window grew to [" + credit + "]");
+      }
+
+      int length = Math.min(Math.min(credit, frameSize), body.length - sent);
+      boolean last = endStream && sent + length == body.length;
+      writeFrame(out, 0x0 /* DATA */, last ? 0x1 /* END_STREAM */ : 0, streamId, Arrays.copyOfRange(body, sent, sent + length));
+      sent += length;
+      credit -= length;
+    }
+    out.flush();
+    return credit;
   }
 
   /** Writes {@code length} bytes of body on {@code streamId} as DATA frames of at most {@code frameSize} bytes. */

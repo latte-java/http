@@ -32,6 +32,9 @@ public class Throughput {
 
   private long firstWroteInstant;
 
+  // Set once the client has been given room to send, which makes readUnblockedNanos meaningful.
+  private volatile boolean hasReadUnblocked;
+
   private long lastReadInstant;
 
   private long lastWroteInstant;
@@ -40,7 +43,15 @@ public class Throughput {
 
   private long numberOfBytesWritten;
 
+  // Set and read by the thread that reads from the client.
+  private boolean readBlocked;
+
+  private long readBlockedNanos;
+
   private volatile boolean readInProgress;
+
+  // The instant the client was last given room to send.
+  private volatile long readUnblockedNanos;
 
   private long readWaitNanos;
 
@@ -65,6 +76,23 @@ public class Throughput {
   }
 
   /**
+   * Says whether the client has room to send the bytes the next read waits for. A protocol with flow control calls
+   * this before a read that waits for the client's next bytes, from the thread that makes the read.
+   * <p>
+   * A client with no room can only send once it is given some, so that read's wait counts against the client from
+   * {@link #readUnblocked(long)} on, and not at all if no room is given before the read returns. This covers one read:
+   * once the client has started to send something, it owes the rest of it.
+   *
+   * @param blocked True when the client has nothing it is allowed to send.
+   */
+  public void readBlocked(boolean blocked) {
+    readBlocked = blocked;
+    if (blocked) {
+      readBlockedNanos = System.nanoTime();
+    }
+  }
+
+  /**
    * Signals that a read from the client has returned.
    *
    * @param numberOfBytes  The number of bytes read, or a negative number when the read hit the end of the stream or
@@ -81,12 +109,19 @@ public class Throughput {
         return;
       }
 
+      // Time before the client was last given room to send is the server's, not the client's.
+      boolean unblocked = hasReadUnblocked;
+      long unblockedNanos = readUnblockedNanos;
+      long waitStartNanos = unblocked && unblockedNanos - readStartNanos > 0 ? unblockedNanos : readStartNanos;
+      boolean stillBlocked = readBlocked && !(unblocked && unblockedNanos - readBlockedNanos > 0);
+      readBlocked = false;
+
       long now = System.currentTimeMillis();
       if (firstReadInstant == 0) {
         // The clock starts at the first byte of the epoch, so the wait for that byte does not count.
         firstReadInstant = now;
-      } else {
-        readWaitNanos += readEndNanos - readStartNanos;
+      } else if (!stillBlocked) {
+        readWaitNanos += Math.max(0, readEndNanos - waitStartNanos);
       }
 
       numberOfBytesRead += numberOfBytes;
@@ -134,6 +169,16 @@ public class Throughput {
     // Only read data counts: whether anything has been written has no bearing on how fast the client is sending.
     double result = ((double) numberOfBytesRead / (double) readWaitNanos) * 1_000_000_000;
     return Math.round(result);
+  }
+
+  /**
+   * Signals that the client was given room to send, such as flow-control credit. May be called from any thread.
+   *
+   * @param nanos The {@link System#nanoTime()} at which the room was given.
+   */
+  public void readUnblocked(long nanos) {
+    readUnblockedNanos = nanos;
+    hasReadUnblocked = true;
   }
 
   /**

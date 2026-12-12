@@ -57,6 +57,8 @@ public class HTTP2ConnectionFrameHandler implements HTTP2FrameHandler {
 
   private HTTP2Result handleSettings(HTTP2Frame.SettingsFrame f) {
     if ((f.flags() & HTTP2Frame.FLAG_ACK) != 0) {
+      // The server sends one SETTINGS frame, when the connection opens, so this acknowledges it.
+      registry.localSettingsAcknowledged();
       return HTTP2Result.OK;
     }
     if (rateLimits.recordSettings()) {
