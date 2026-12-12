@@ -13,6 +13,15 @@ package org.lattejava.http.util;
 @FunctionalInterface
 public interface FieldConsumer {
   /**
+   * Reports a field whose value is empty or nothing but whitespace. Such a field is not passed to {@link #field}. The
+   * default does nothing, so the field is dropped.
+   *
+   * @param name The field name, exactly as received (not lowercased).
+   */
+  default void emptyField(String name) {
+  }
+
+  /**
    * Accepts a completed field.
    *
    * @param name  The field name, exactly as received (not lowercased).
