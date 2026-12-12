@@ -611,10 +611,10 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
     }
   }
 
-  @Test
-  public void content_length_with_sign_triggers_rst_stream() throws Exception {
-    // Use case: A content-length with a sign character isn't all digits, so the stream is reset with PROTOCOL_ERROR
-    // and the handler never runs.
+  @Test(dataProvider = "invalidContentLengths")
+  public void content_length_that_is_not_digits_triggers_rst_stream(String contentLength) throws Exception {
+    // Use case: A content-length that is empty or has a sign character isn't one or more digits, so the stream is
+    // reset with PROTOCOL_ERROR and the handler never runs.
     // Spec: RFC 9110 §8.6 and RFC 9113 §8.1.1.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     var handlerCalled = new AtomicBoolean(false);
@@ -626,13 +626,13 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
       try (var sock = openH2CConnection(server.getActualPort())) {
         var out = sock.getOutputStream();
 
-        // HEADERS for a POST with a signed content-length, followed by a matching DATA frame.
+        // HEADERS for a POST with the invalid content-length, followed by a DATA frame.
         byte[] block = hpackExact(List.of(
             new HPACKDynamicTable.HeaderField(":method", "POST"),
             new HPACKDynamicTable.HeaderField(":path", "/"),
             new HPACKDynamicTable.HeaderField(":scheme", "http"),
             new HPACKDynamicTable.HeaderField(":authority", "localhost"),
-            new HPACKDynamicTable.HeaderField("content-length", "+3")
+            new HPACKDynamicTable.HeaderField("content-length", contentLength)
         ));
         writeFrameHeader(out, block.length, 0x1, 0x4 /* END_HEADERS only */, 1);
         out.write(block);
@@ -646,6 +646,14 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
         assertFalse(handlerCalled.get());
       }
     }
+  }
+
+  @DataProvider
+  public Object[][] invalidContentLengths() {
+    return new Object[][]{
+        {""},
+        {"+3"}
+    };
   }
 
   /**

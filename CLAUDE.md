@@ -75,6 +75,15 @@ HTTPS tests require a `/etc/hosts` entry: `127.0.0.1 local.lattejava.org`
 
 How to write a test and when a feature counts as fully tested are in `.claude/rules/java-testing.md`. Topic-specific rules in `.claude/rules/` are auto-loaded.
 
+## When the spec doesn't settle it
+
+Some behavior isn't decided by the RFCs: the spec is silent, says MAY, or leaves the choice to the implementation. When that happens and the best answer is in question, look at what other HTTP servers do before picking one. Compare Jetty, Netty, Tomcat, Undertow, Go `net/http` (and `x/net/http2`), Apache httpd, nginx and Envoy, whichever of them have the feature.
+
+- Read the behavior from each project's source or official docs and link it. Don't answer from memory. If a server can't be verified, say so and leave it out of the count.
+- If most of them agree, that is the direction to take in most cases. Go against it only for a stated reason, such as a security rule this server already applies.
+- Put the comparison where the decision is made: a table in the issue or PR description, one row per server with its behavior and a link.
+- Pin the behavior that was chosen with a test, as `.claude/rules/java-testing.md` requires for any behavior that was questioned.
+
 ## Java Module System
 
 The project uses `module-info.java`. All public packages are exported — no internal packages are exposed to consumers. The `server/internal/` package exists but is not exported.
