@@ -139,6 +139,45 @@ public class ChunkedInputStreamTrailersTest {
     expectThrows(ContentTooLargeException.class, () -> chunked(wire, limit - 3).readAllBytes());
   }
 
+  @DataProvider(name = "smallChunkExtensions")
+  public Object[][] smallChunkExtensions() {
+    return new Object[][]{
+        {";digest=" + "0123456789abcdef".repeat(4)},
+        {";name=\"quoted value\""},
+        {" ; flag"}
+    };
+  }
+
+  @Test(dataProvider = "smallChunkExtensions")
+  public void chunk_extension_on_every_chunk_not_limited_across_body(String extension) throws Exception {
+    // Use case: A body whose chunks each carry a small extension is read in full, even when the extensions of all of
+    // its chunks add up to more than the metadata limit.
+    String data = "0123456789abcdef".repeat(16);
+    int chunks = 100;
+    var wire = new StringBuilder();
+    for (int i = 0; i < chunks; i++) {
+      wire.append(Integer.toHexString(data.length())).append(extension).append("\r\n").append(data).append("\r\n");
+    }
+    wire.append("0\r\n\r\n");
+
+    // The limit holds the extension of any one chunk several times over. Together they are many times the limit.
+    int limit = extension.length() * 4;
+    byte[] body = chunked(wire.toString(), limit).readAllBytes();
+    assertEquals(new String(body, StandardCharsets.US_ASCII), data.repeat(chunks));
+  }
+
+  @Test
+  public void chunk_extensions_do_not_count_toward_trailer_limit() throws Exception {
+    // Use case: Chunk extension bytes don't use up the limit on the trailer section. A trailer section exactly at the
+    // limit is accepted after chunks that carry extensions.
+    String trailerSection = "X-Checksum: abc123\r\n\r\n";
+    String wire = "5;name=value\r\nhello\r\n5;name=value\r\nworld\r\n0\r\n" + trailerSection;
+    var chunked = chunked(wire, trailerSection.length());
+
+    assertEquals(new String(chunked.readAllBytes(), StandardCharsets.US_ASCII), "helloworld");
+    assertEquals(chunked.getTrailers(), Map.of("x-checksum", List.of("abc123")));
+  }
+
   @Test
   public void metadata_size_unlimited() throws Exception {
     // Use case: With no metadata limit, a trailer section far larger than any read buffer is accepted.
