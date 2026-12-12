@@ -98,45 +98,107 @@ public class ChunkedInputStreamTrailersTest {
     var e = expectThrows(RequestHeadersTooLargeException.class, overLimit::readAllBytes);
     assertEquals(e.getStatus(), 431);
     assertEquals(e.maximumRequestHeadersSize, limit - 1);
+    assertEquals(e.getMessage(), "The maximum size of the trailer section in a chunked request body has been exceeded. The maximum size is [" + (limit - 1) + "] bytes.");
   }
 
-  @Test
-  public void chunk_extensions_count_toward_metadata_size() throws Exception {
-    // Use case: Chunk extension bytes across all chunks count toward the same limit as trailers. A body at the limit is
-    // accepted, one that goes over it in an extension is content too large, and one whose extensions leave too little
-    // room for the trailer section is a request-headers-too-large error.
+  @DataProvider(name = "chunkExtensionDebts")
+  public Object[][] chunkExtensionDebts() {
     String extension = ";name=value";
-    String wire = "5" + extension + "\r\nhello\r\n5" + extension + "\r\nworld\r\n0\r\n\r\n";
-    // Both extensions plus the trailer section's terminating CRLF.
-    int limit = extension.length() * 2 + 2;
+    String bigChunk = "a".repeat(1024);
+    String longExtension = ";name=" + "a".repeat(3000);
+    return new Object[][]{
+        // Wire, read buffer size, expected body, the most the extension bytes run ahead of the data bytes.
+        // One extension, nothing owed before it.
+        {"5" + extension + "\r\nhello\r\n0\r\n\r\n", 1024, "hello", 11},
+        // A quoted value with an escaped quote, and the whitespace around the separators.
+        {"5 ; name = \"a \\\" b\" ;x\r\nhello\r\n0\r\n\r\n", 1024, "hello", 21},
+        // Chunks smaller than their extension: each chunk pays part of it and the rest carries over.
+        {("2" + extension + "\r\nhi\r\n").repeat(3) + "0\r\n\r\n", 1024, "hihihi", 29},
+        // The same, with every byte arriving in its own read.
+        {("2" + extension + "\r\nhi\r\n").repeat(3) + "0\r\n\r\n", 1, "hihihi", 29},
+        // A large chunk with no extension earns no credit for the extension that follows it.
+        {"400\r\n" + bigChunk + "\r\n1" + extension + "\r\nx\r\n0\r\n\r\n", 1024, bigChunk + "x", 11},
+        // An extension on the last chunk, which has no data to pay for it.
+        {"5\r\nhello\r\n0" + extension + "\r\n\r\n", 1024, "hello", 11},
+        // An extension on the last chunk on top of what an earlier chunk left unpaid.
+        {"2" + extension + "\r\nhi\r\n0" + extension + "\r\n\r\n", 1024, "hi", 20},
+        // An extension several times longer than the read buffer.
+        {"5" + longExtension + "\r\nhello\r\n0\r\n\r\n", 1024, "hello", 3006}
+    };
+  }
 
-    assertEquals(new String(chunked(wire, limit).readAllBytes()), "helloworld");
+  @Test(dataProvider = "chunkExtensionDebts")
+  public void chunk_extensions_limited_by_how_far_they_run_ahead_of_data(String wire, int bufferSize, String expectedBody,
+                                                                         int debt) throws Exception {
+    // Use case: Chunk data pays for extension bytes one for one and the unpaid rest carries over to the next chunk. A
+    // body whose unpaid extension bytes peak exactly at the limit is read in full, and with a limit one byte lower it
+    // is rejected as content too large.
+    byte[] body = chunked(wire, bufferSize, debt).readAllBytes();
+    assertEquals(new String(body, StandardCharsets.US_ASCII), expectedBody);
 
-    // The second extension goes one byte over.
-    int extensionsOnly = extension.length() * 2;
-    var tooLarge = expectThrows(ContentTooLargeException.class, () -> chunked(wire, extensionsOnly - 1).readAllBytes());
-    assertEquals(tooLarge.getStatus(), 413);
-    assertEquals(tooLarge.maximumRequestSize, extensionsOnly - 1);
+    var e = expectThrows(ContentTooLargeException.class, () -> chunked(wire, bufferSize, debt - 1).readAllBytes());
+    assertEquals(e.getStatus(), 413);
+    assertEquals(e.maximumRequestSize, debt - 1);
+    assertEquals(e.getMessage(), "The chunk extensions in a chunked request body are too large for the amount of body data received. Extension bytes may run ahead of body data bytes by at most [" + (debt - 1) + "] bytes.");
+  }
 
-    // The extensions fit exactly, and the trailer section goes over.
-    var headersTooLarge = expectThrows(RequestHeadersTooLargeException.class, () -> chunked(wire, extensionsOnly).readAllBytes());
-    assertEquals(headersTooLarge.getStatus(), 431);
+  @DataProvider(name = "smallChunkExtensions")
+  public Object[][] smallChunkExtensions() {
+    return new Object[][]{
+        {";digest=" + "0123456789abcdef".repeat(4)},
+        {";name=\"quoted value\""},
+        {" ; flag"}
+    };
+  }
+
+  @Test(dataProvider = "smallChunkExtensions")
+  public void chunk_extension_on_every_chunk_paid_for_by_chunk_data(String extension) throws Exception {
+    // Use case: A body whose chunks each carry an extension smaller than their data is read in full however many
+    // chunks it has, even when the extensions of all of its chunks add up to more than the metadata limit.
+    String data = "0123456789abcdef".repeat(16);
+    int chunks = 100;
+    var wire = new StringBuilder();
+    for (int i = 0; i < chunks; i++) {
+      wire.append(Integer.toHexString(data.length())).append(extension).append("\r\n").append(data).append("\r\n");
+    }
+    wire.append("0\r\n\r\n");
+
+    // The limit holds the extension of any one chunk several times over. Together they are many times the limit.
+    int limit = extension.length() * 4;
+    byte[] body = chunked(wire.toString(), limit).readAllBytes();
+    assertEquals(new String(body, StandardCharsets.US_ASCII), data.repeat(chunks));
   }
 
   @Test
-  public void quoted_chunk_extensions_count_toward_metadata_size() throws Exception {
-    // Use case: Quoted-string extension values and the whitespace around them count toward the metadata limit like any
-    // other extension bytes.
-    String extension = " ; name = \"a \\\" b\" ";
-    String wire = "5" + extension + ";x\r\nhello\r\n0\r\n\r\n";
-    // The extension, the trailing ";x", and the trailer section's terminating CRLF.
-    int limit = extension.length() + 2 + 2;
+  public void chunk_extensions_do_not_count_toward_trailer_limit() throws Exception {
+    // Use case: Chunk extension bytes don't use up the limit on the trailer section. A trailer section exactly at the
+    // limit is accepted after chunks that carry extensions, and one byte over it is a request-headers-too-large error.
+    String trailerSection = "X-Checksum: abc123\r\n\r\n";
+    String wire = "5;name=value\r\nhello\r\n5;name=value\r\nworld\r\n0\r\n" + trailerSection;
+    int limit = trailerSection.length();
 
-    assertEquals(new String(chunked(wire, limit).readAllBytes()), "hello");
-    // The extensions use the whole budget except one byte, so the trailer section's terminating CRLF goes over.
-    expectThrows(RequestHeadersTooLargeException.class, () -> chunked(wire, limit - 1).readAllBytes());
-    // One byte less, and the last extension byte goes over.
-    expectThrows(ContentTooLargeException.class, () -> chunked(wire, limit - 3).readAllBytes());
+    var atLimit = chunked(wire, limit);
+    assertEquals(new String(atLimit.readAllBytes(), StandardCharsets.US_ASCII), "helloworld");
+    assertEquals(atLimit.getTrailers(), Map.of("x-checksum", List.of("abc123")));
+
+    var e = expectThrows(RequestHeadersTooLargeException.class, () -> chunked(wire, limit - 1).readAllBytes());
+    assertEquals(e.getStatus(), 431);
+    assertEquals(e.maximumRequestHeadersSize, limit - 1);
+  }
+
+  @Test
+  public void chunk_extensions_unlimited() throws Exception {
+    // Use case: With no metadata limit, one-byte chunks that each carry an extension far larger than any read buffer
+    // are accepted, on data chunks and on the last chunk.
+    String extension = ";name=" + "a".repeat(64 * 1024);
+    String wire = ("1" + extension + "\r\nx\r\n").repeat(8) + "0" + extension + "\r\n\r\n";
+
+    // The limit turned off.
+    assertEquals(new String(chunked(wire, -1).readAllBytes(), StandardCharsets.US_ASCII), "xxxxxxxx");
+
+    // The constructor that takes no limit.
+    var noLimitArgument = new ChunkedInputStream(pushback(wire), 1024, 1_000_000);
+    assertEquals(new String(noLimitArgument.readAllBytes(), StandardCharsets.US_ASCII), "xxxxxxxx");
   }
 
   @Test
@@ -149,7 +211,14 @@ public class ChunkedInputStreamTrailersTest {
   }
 
   private ChunkedInputStream chunked(String wire, int maxMetadataSize) {
-    var pushback = new PushbackInputStream(new ByteArrayInputStream(wire.getBytes(StandardCharsets.US_ASCII)), null);
-    return new ChunkedInputStream(pushback, 1024, 1_000_000, maxMetadataSize);
+    return chunked(wire, 1024, maxMetadataSize);
+  }
+
+  private ChunkedInputStream chunked(String wire, int bufferSize, int maxMetadataSize) {
+    return new ChunkedInputStream(pushback(wire), bufferSize, 1_000_000, maxMetadataSize);
+  }
+
+  private PushbackInputStream pushback(String wire) {
+    return new PushbackInputStream(new ByteArrayInputStream(wire.getBytes(StandardCharsets.US_ASCII)), null);
   }
 }
