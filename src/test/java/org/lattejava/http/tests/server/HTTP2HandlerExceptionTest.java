@@ -91,42 +91,31 @@ public class HTTP2HandlerExceptionTest extends BaseHTTP2RawTest {
       out.flush();
       awaitFrame(in, 0x0 /* DATA */, 0x1 /* END_STREAM */);
 
-      // Wait for the server to finish with the failed handler, then collect every frame up to a PING answer.
+      // Wait for the server to finish with the failed handler, then look at what followed the response.
       assertTrue(handlerThread.get(5, TimeUnit.SECONDS).join(Duration.ofSeconds(5)), "The handler never completed");
-      writeFrameHeader(out, 8, 0x6 /* PING */, 0, 0);
-      out.write(new byte[8]);
-      out.flush();
-      int resetCode = -1;
-      while (true) {
-        int[] frame = readFrameHeader(in);
-        byte[] payload = in.readNBytes(frame[3]);
-        if (frame[0] == 0x6 && (frame[1] & 0x1) != 0) {
-          break;
-        }
-        if (frame[0] == 0x3) {
-          resetCode = ByteBuffer.wrap(payload).getInt();
-        }
-      }
-
-      assertEquals(resetCode, expectedReset);
+      byte[] reset = framesBeforePingAck(socket, 1).get(0x3 /* RST_STREAM */);
+      assertEquals(reset != null ? ByteBuffer.wrap(reset).getInt() : -1, expectedReset);
       assertEquals(reported.get(), 1);
     }
   }
 
   @DataProvider
-  public Object[][] failuresOnResetStream() {
-    // Whether the handler's failure is the failed read of the body, wrapped, or a failure of its own.
+  public Object[][] failuresAfterClientLeft() {
+    // Whether the client closes the connection or only resets the stream, and whether the handler's failure is the
+    // failed read of the body, wrapped, or a failure of its own.
     return new Object[][]{
-        {true},
-        {false}
+        {false, true},
+        {false, false},
+        {true, true},
+        {true, false}
     };
   }
 
-  @Test(dataProvider = "failuresOnResetStream")
-  public void failure_onStreamResetByClient_reportsOnlyTheHandlersOwnFailure(boolean readFailure) throws Exception {
-    // Use case: A handler that fails after the client reset its stream has nobody to answer. A failed read of the body
-    // is what the reset causes and is not reported, wrapped or not. A failure of the handler's own still reaches the
-    // unexpected exception handler.
+  @Test(dataProvider = "failuresAfterClientLeft")
+  public void failure_afterClientLeft_reportsOnlyTheHandlersOwnFailure(boolean closesConnection, boolean readFailure) throws Exception {
+    // Use case: A handler that fails after the client reset its stream or closed the connection has nobody to answer. A
+    // failed read of the body is what the client leaving causes and is not reported, wrapped or not. A failure of the
+    // handler's own still reaches the unexpected exception handler.
     var thrown = new IllegalStateException("Bad state");
     var handlerThread = new CompletableFuture<Thread>();
     HTTPHandler handler = (req, _) -> {
@@ -148,22 +137,31 @@ public class HTTP2HandlerExceptionTest extends BaseHTTP2RawTest {
       socket.setSoTimeout(5_000);
       var out = socket.getOutputStream();
 
-      // Open a request with a body still to come, and reset it once the handler is running.
+      // Open a request with a body still to come, and leave once the handler is running.
       writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1);
       out.write(MINIMAL_HPACK_GET);
       out.flush();
       Thread thread = handlerThread.get(5, TimeUnit.SECONDS);
-      writeFrameHeader(out, 4, 0x3 /* RST_STREAM */, 0, 1);
-      out.write(new byte[]{0, 0, 0, 0x8 /* CANCEL */});
-      out.flush();
+      if (closesConnection) {
+        socket.close();
+      } else {
+        writeFrameHeader(out, 4, 0x3 /* RST_STREAM */, 0, 1);
+        out.write(new byte[]{0, 0, 0, 0x8 /* CANCEL */});
+        out.flush();
+      }
 
-      // The handler fails on the read the reset ended.
+      // The handler fails on the read the client ended.
       assertTrue(thread.join(Duration.ofSeconds(5)), "The handler never completed");
       if (readFailure) {
         assertEquals(contexts.size(), 0);
       } else {
         assertEquals(contexts.size(), 1);
         assertSame(contexts.getFirst().getThrowable(), thrown);
+      }
+
+      // A stream the client reset is not answered, with a response or with another reset.
+      if (!closesConnection) {
+        assertEquals(framesBeforePingAck(socket, 1).keySet(), Set.of());
       }
     }
   }
@@ -370,6 +368,55 @@ public class HTTP2HandlerExceptionTest extends BaseHTTP2RawTest {
       Response next = get(socket, decoder, 3);
       assertEquals(next.header(":status"), "200");
       assertEquals(calls.get(), 2);
+    }
+  }
+
+  @Test
+  public void wrappedIOException_whileClientIsConnected_callsExceptionHandler() throws Exception {
+    // Use case: A handler that wraps an IO exception while its client is still there has failed on IO of its own, so
+    // the unexpected exception handler gets it and picks the status, as on HTTP/1.1.
+    var thrown = new UncheckedIOException(new IOException("Bad read"));
+    HTTPHandler handler = (_, _) -> {
+      throw thrown;
+    };
+
+    var observed = new AtomicReference<Throwable>();
+    try (var server = makeH2CServer(handler).withUnexpectedExceptionHandler(context -> {
+      observed.set(context.getThrowable());
+      context.setStatusCode(503);
+    }).start(); var socket = openH2CConnection(server.getActualPort())) {
+      Response response = get(socket, new HPACKDecoder(new HPACKDynamicTable(4096)), 1);
+
+      assertEquals(response.header(":status"), "503");
+      assertTrue(response.endStream);
+      assertEquals(response.resetCode, -1);
+      assertSame(observed.get(), thrown);
+    }
+  }
+
+  /**
+   * Sends a PING and reads up to its answer, so every frame the server sent before it has been read.
+   *
+   * @return The payload of the last frame of each type read on the given stream, by frame type.
+   */
+  private Map<Integer, byte[]> framesBeforePingAck(Socket socket, int streamId) throws Exception {
+    var out = socket.getOutputStream();
+    writeFrameHeader(out, 8, 0x6 /* PING */, 0, 0);
+    out.write(new byte[8]);
+    out.flush();
+
+    var in = socket.getInputStream();
+    Map<Integer, byte[]> frames = new HashMap<>();
+    while (true) {
+      int[] frame = readFrameHeader(in);
+      byte[] payload = in.readNBytes(frame[3]);
+      if (frame[0] == 0x6 && (frame[1] & 0x1) != 0) {
+        return frames;
+      }
+
+      if (frame[2] == streamId) {
+        frames.put(frame[0], payload);
+      }
     }
   }
 
