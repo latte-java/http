@@ -38,6 +38,7 @@ public class HTTPOutputStream extends OutputStream {
   private boolean committed;
   private boolean compress;
   private boolean compressDisabledByHandler;
+  private boolean compressing;
   private OutputStream delegate;
   private boolean suppressBody;
 
@@ -127,7 +128,10 @@ public class HTTPOutputStream extends OutputStream {
    * Passing {@code false} always wins over the request headers. When the request rules out a body with no content
    * coding, see {@link HTTPRequest#isIdentityEncodingAcceptable()}, the server compresses the body even if compression is
    * off by default, but not after the handler has called this with {@code false}. The handler knows best, for example
-   * when it streams events that must be flushed as they are written, or writes a body that is already compressed.
+   * when it streams events that must be flushed as they are written.
+   * <p>
+   * A response that already has a Content-Encoding header is never compressed, whatever is passed here: the handler
+   * wrote the body encoded.
    *
    * @param compress {@code true} to write the body compressed when the client accepts a supported encoding.
    * @throws IllegalStateException if called after the response has been committed.
@@ -158,6 +162,7 @@ public class HTTPOutputStream extends OutputStream {
     committed = false;
     compress = false;
     compressDisabledByHandler = false;
+    compressing = false;
     delegate = null;
     protocol.reset();
     // suppressBody is intentionally preserved across reset() so HEAD error responses keep suppressing the body.
@@ -184,12 +189,18 @@ public class HTTPOutputStream extends OutputStream {
    * only the configured intent, this also accounts for whether the client's accepted encodings include an encoding the
    * server supports (gzip or deflate), and for a client that won't accept the body without a content coding.
    *
-   * @return {@code true} if a supported content encoding was offered by the client, and either compression has been
-   *     requested or the client won't accept the body without one and the handler hasn't turned compression off or
-   *     given the body a coding of its own.
+   * @return {@code true} if a supported content encoding was offered by the client, the handler hasn't given the body
+   *     a coding of its own, and either compression has been requested or the client won't accept the body without one
+   *     and the handler hasn't turned compression off.
    */
   public boolean willCompress() {
-    if (compress || compressionForced()) {
+    // Once committed the decision is made. The Content-Encoding header can't answer it from here on, because the
+    // server's own coding is in that header now.
+    if (committed) {
+      return compressing;
+    }
+
+    if (compressionWanted()) {
       for (String encoding : request.getAcceptEncodings()) {
         if (encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Gzip) || encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Deflate)) {
           return true;
@@ -258,7 +269,7 @@ public class HTTPOutputStream extends OutputStream {
 
     boolean gzip = false;
     boolean deflate = false;
-    if (framingBody && (compress || compressionForced())) {
+    if (framingBody && compressionWanted()) {
       for (String encoding : request.getAcceptEncodings()) {
         if (encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Gzip)) {
           response.setHeader(HTTPValues.Headers.ContentEncoding, HTTPValues.ContentEncodings.Gzip);
@@ -275,6 +286,8 @@ public class HTTPOutputStream extends OutputStream {
         }
       }
     }
+
+    compressing = gzip || deflate;
 
     OutputStream sink = protocol.commitHeaders(closing, suppressBody);
 
@@ -298,13 +311,18 @@ public class HTTPOutputStream extends OutputStream {
 
   /**
    * A client that won't accept the body without a content coding gets one even when compression is off by default. The
-   * handler has the last word: once it calls {@code setCompress(false)} the body is not compressed. A response that
-   * already has a Content-Encoding header is also left alone, because the handler wrote the body encoded and compressing
-   * it again would replace that header and leave the client unable to decode the body.
+   * handler has the last word: once it calls {@code setCompress(false)} the body is not compressed.
    */
   private boolean compressionForced() {
-    return !compressDisabledByHandler
-        && !request.isIdentityEncodingAcceptable()
-        && !response.containsHeader(HTTPValues.Headers.ContentEncoding);
+    return !compressDisabledByHandler && !request.isIdentityEncodingAcceptable();
+  }
+
+  /**
+   * The body is compressed when compression is on or forced. A response that already has a Content-Encoding header is
+   * left alone either way, because the handler wrote the body encoded and compressing it again would replace that
+   * header and leave the client unable to decode the body.
+   */
+  private boolean compressionWanted() {
+    return (compress || compressionForced()) && !response.containsHeader(HTTPValues.Headers.ContentEncoding);
   }
 }
