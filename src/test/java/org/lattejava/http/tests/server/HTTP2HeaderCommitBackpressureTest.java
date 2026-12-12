@@ -190,14 +190,12 @@ public class HTTP2HeaderCommitBackpressureTest extends BaseHTTP2RawTest {
         assertEquals(thread.getState(), Thread.State.BLOCKED);
       }
 
-      // The client reads again, which makes room in the writer queue, and every handler finishes.
+      // The client reads again, which makes room in the writer queue, until every response has arrived and the
+      // handlers that queued behind the first have finished.
       var log = new FrameLog();
       Predicate<FrameLog> complete = l -> l.ended(1) && !l.on(NEXT_STREAM).isEmpty() && l.ended(NEXT_STREAM + 2)
-          && l.ended(NEXT_STREAM + 4) && l.ended(NEXT_STREAM + 6);
+          && l.ended(NEXT_STREAM + 4) && l.ended(NEXT_STREAM + 6) && handler.queued.stream().noneMatch(Thread::isAlive);
       assertTrue(log.readUntil(in, complete), "The connection ended before the responses were complete");
-      for (Thread thread : handler.queued) {
-        assertTrue(thread.join(Duration.ofSeconds(10)), "A handler never finished");
-      }
 
       // A PING after that shows what the reset stream got in the end.
       writePing(out);
@@ -261,9 +259,11 @@ public class HTTP2HeaderCommitBackpressureTest extends BaseHTTP2RawTest {
       var log = new FrameLog();
       assertTrue(log.readUntil(in, l -> l.on(1).contains("RST_STREAM 1")), "The connection ended without a RST_STREAM");
 
-      // The handler finishes. A PING after that shows what the stream got in the end.
+      // The handler finishes. The client keeps reading meanwhile, because a frame the handler still sends needs room
+      // in the queue too. A PING after that shows what the stream got in the end.
       handler.finish.countDown();
-      assertTrue(handler.committer.get().join(Duration.ofSeconds(10)), "The handler never finished");
+      assertTrue(log.readUntil(in, l -> !handler.committer.get().isAlive()),
+          "The connection ended with the handler still running");
       writePing(out);
       assertTrue(log.readUntil(in, l -> l.pingAcked), "The connection ended without a PING ACK");
       List<String> frames = log.on(1);
@@ -354,7 +354,8 @@ public class HTTP2HeaderCommitBackpressureTest extends BaseHTTP2RawTest {
       // The client reads again, which makes room in the writer queue.
       var log = new FrameLog();
       Predicate<FrameLog> complete = l -> l.ended(1) && l.ended(NEXT_STREAM) && l.ended(NEXT_STREAM + 2);
-      assertTrue(log.readUntil(sock.getInputStream(), complete), "The connection ended before the responses were complete");
+      assertTrue(log.readUntil(sock.getInputStream(), complete),
+          "The connection ended before the responses were complete");
       assertEquals(log.on(1), trailers ? RESPONSE_WITH_TRAILERS : EMPTY_RESPONSE);
       assertEquals(log.on(NEXT_STREAM), EMPTY_RESPONSE);
       assertEquals(log.on(NEXT_STREAM + 2), EMPTY_RESPONSE);
