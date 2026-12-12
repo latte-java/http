@@ -116,12 +116,13 @@ public class HTTP2HandlerDelegate implements Runnable {
       // Throwable, as on HTTP/1.1: an Error from the handler must still end the stream, or the client waits on it.
       if (stream.sendWindow().isClosed()) {
         // The stream was reset by either side, and RFC 9113 §5.4.2 forbids answering a reset with another RST_STREAM.
-        // A failed read or write is what a reset causes, so it isn't a server error. Anything else is the handler's
-        // own failure and is logged as one, so that a reset doesn't hide it.
-        if (e instanceof IOException || e instanceof UncheckedIOException) {
+        // A failed read or write is what a reset causes, so it isn't a server error, whether it arrives bare or wrapped
+        // as HTTPRequest.getBodyBytes() wraps it. Anything else is the handler's own failure and is reported as one, so
+        // that a reset doesn't hide it.
+        if (causedByIO(e)) {
           logger.log(Level.DEBUG, "h2 handler on reset stream [{0}] ended with [{1}]", stream.streamId(), e.toString());
         } else {
-          logger.log(Level.ERROR, MessageFormat.format("h2 handler exception on reset stream [{0}]", stream.streamId()), e);
+          reportUnexpected(e);
         }
         stream.deregister();
         return;
@@ -135,20 +136,48 @@ public class HTTP2HandlerDelegate implements Runnable {
         return;
       }
 
-      // The unexpected exception handler does the logging and picks the status, as it does on HTTP/1.1.
-      logger.log(Level.DEBUG, "h2 handler exception on stream [{0}]: [{1}]", stream.streamId(), e.toString());
-      var context = new ExceptionHandlerContext(request, HTTPValues.Status.InternalServerError, e);
-      try {
-        configuration.getUnexpectedExceptionHandler().handle(context);
-      } catch (Throwable ignore) {
-      }
-
-      sendError(context.getStatusCode(), suppressBody);
+      sendError(reportUnexpected(e), suppressBody);
     } finally {
       // Clean up temporary files if instructed to do so, using the request-scoped configuration as HTTP/1.1 does.
       request.getMultiPartStreamProcessor().deleteTemporaryFiles();
       handlerThreads.remove(self);
     }
+  }
+
+  /**
+   * @param e The failure that ended the handler.
+   * @return True if the failure is an IO failure or wraps one.
+   */
+  private boolean causedByIO(Throwable e) {
+    // The depth limit guards against a cause chain that loops.
+    Throwable cause = e;
+    for (int depth = 0; cause != null && depth < 16; depth++) {
+      if (cause instanceof IOException) {
+        return true;
+      }
+
+      cause = cause.getCause();
+    }
+
+    return false;
+  }
+
+  /**
+   * Gives a handler's failure to the unexpected exception handler, which does the logging and picks the status, as it
+   * does on HTTP/1.1.
+   *
+   * @param e The failure that ended the handler.
+   * @return The status for the error response.
+   */
+  private int reportUnexpected(Throwable e) {
+    logger.log(Level.DEBUG, "h2 handler exception on stream [{0}]: [{1}]", stream.streamId(), e.toString());
+    var context = new ExceptionHandlerContext(request, HTTPValues.Status.InternalServerError, e);
+    try {
+      configuration.getUnexpectedExceptionHandler().handle(context);
+    } catch (Throwable ignore) {
+    }
+
+    return context.getStatusCode();
   }
 
   /**
@@ -188,7 +217,7 @@ public class HTTP2HandlerDelegate implements Runnable {
       // is still sending the request. RFC 9113 §8.1: RST_STREAM(NO_ERROR) asks it to stop, and the client keeps the
       // response. An error code here could make it discard a response that is whole.
       writer.enqueueOrCloseWriter(new HTTP2Frame.RSTStreamFrame(stream.streamId(), HTTP2ErrorCode.NO_ERROR.value));
-    } else if (state != HTTP2Stream.State.CLOSED && !stream.sendWindow().isClosed()) {
+    } else if (state != HTTP2Stream.State.CLOSED) {
       // The response is incomplete. A closed stream gets nothing: it was reset, and RFC 9113 §5.4.2 forbids answering
       // a reset with a reset, or it ended normally, and §5.1 allows no frames on it.
       // offer with short timeout — the writer may already be dead and the queue full during connection teardown.

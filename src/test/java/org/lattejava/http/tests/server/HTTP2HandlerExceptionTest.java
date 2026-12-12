@@ -129,6 +129,61 @@ public class HTTP2HandlerExceptionTest extends BaseHTTP2RawTest {
     }
   }
 
+  @DataProvider
+  public Object[][] failuresOnResetStream() {
+    // Whether the handler's failure is the failed read of the body, wrapped, or a failure of its own.
+    return new Object[][]{
+        {true},
+        {false}
+    };
+  }
+
+  @Test(dataProvider = "failuresOnResetStream")
+  public void failure_onStreamResetByClient_reportsOnlyTheHandlersOwnFailure(boolean readFailure) throws Exception {
+    // Use case: A handler that fails after the client reset its stream has nobody to answer. A failed read of the body
+    // is what the reset causes and is not reported, wrapped or not. A failure of the handler's own still reaches the
+    // unexpected exception handler.
+    var thrown = new IllegalStateException("Bad state");
+    var handlerThread = new CompletableFuture<Thread>();
+    HTTPHandler handler = (req, _) -> {
+      handlerThread.complete(Thread.currentThread());
+      if (readFailure) {
+        req.getBodyBytes();
+      }
+
+      try {
+        req.getInputStream().readAllBytes();
+      } catch (IOException e) {
+        throw thrown;
+      }
+    };
+
+    var contexts = new CopyOnWriteArrayList<ExceptionHandlerContext>();
+    try (var server = makeH2CServer(handler).withUnexpectedExceptionHandler(contexts::add).start();
+         var socket = openH2CConnection(server.getActualPort())) {
+      socket.setSoTimeout(5_000);
+      var out = socket.getOutputStream();
+
+      // Open a request with a body still to come, and reset it once the handler is running.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+      Thread thread = handlerThread.get(5, TimeUnit.SECONDS);
+      writeFrameHeader(out, 4, 0x3 /* RST_STREAM */, 0, 1);
+      out.write(new byte[]{0, 0, 0, 0x8 /* CANCEL */});
+      out.flush();
+
+      // The handler fails on the read the reset ended.
+      assertTrue(thread.join(Duration.ofSeconds(5)), "The handler never completed");
+      if (readFailure) {
+        assertEquals(contexts.size(), 0);
+      } else {
+        assertEquals(contexts.size(), 1);
+        assertSame(contexts.getFirst().getThrowable(), thrown);
+      }
+    }
+  }
+
   @Test
   public void ioException_afterResponseCommitted_resetsStreamWithoutExceptionHandler() throws Exception {
     // Use case: A handler that flushes part of its response and then throws an IO exception gets its stream reset.
