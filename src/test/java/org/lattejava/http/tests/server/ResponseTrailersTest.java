@@ -53,6 +53,30 @@ public class ResponseTrailersTest extends BaseSocketTest {
   }
 
   @Test
+  public void trailers_cleared_by_reset() throws Exception {
+    // Use case: A handler that sets a trailer and then resets the response starts over without it, so the response it
+    // writes afterward carries no trailer.
+    HTTPHandler handler = (req, res) -> {
+      res.setTrailer("X-Checksum", "abc");
+      res.reset();
+      res.setStatus(200);
+      var os = res.getOutputStream();
+      os.write("hello".getBytes());
+      os.close();
+    };
+
+    withRequest("""
+        GET / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        TE: trailers\r
+        \r
+        """)
+        .withHandler(handler)
+        .expectResponseDoesNotContain("x-checksum")
+        .expectResponseSubstring("0\r\n\r\n");
+  }
+
+  @Test
   public void trailer_with_crlf_rejected() throws Exception {
     // Use case: A handler that tries to set a trailer value containing CRLF gets an IllegalArgumentException, and the
     // response carries only the valid trailers with nothing injected.

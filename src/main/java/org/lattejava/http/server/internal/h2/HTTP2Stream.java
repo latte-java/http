@@ -166,14 +166,6 @@ public class HTTP2Stream implements HTTP2FrameHandler {
   }
 
   /**
-   * Removes this stream from the roster without closed memory — the path of a handler that fails on a stream that was
-   * already reset.
-   */
-  public void deregister() {
-    registry.remove(streamId);
-  }
-
-  /**
    * Removes this stream from the roster because the server is sending RST_STREAM on it, and remembers it as recently
    * reset so a header block the peer already had in flight is ignored (RFC 9113 §5.1). Unlike {@link #reset}, this
    * leaves the stream's state, send window and body alone, so it is also safe on a handler virtual-thread.

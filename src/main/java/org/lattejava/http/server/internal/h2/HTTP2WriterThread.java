@@ -198,8 +198,7 @@ public class HTTP2WriterThread implements Runnable {
   }
 
   /**
-   * Best-effort timed enqueue that never closes the writer. Used only by the handler error-cleanup path, which must not
-   * block connection teardown.
+   * Best-effort timed enqueue that never closes the writer. Used only by connection eviction, which must not block.
    *
    * @param frame   the frame to enqueue.
    * @param timeout the maximum time to wait.

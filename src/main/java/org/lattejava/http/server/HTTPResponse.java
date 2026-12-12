@@ -603,8 +603,8 @@ public class HTTPResponse {
    * Hard resets this response if it hasn't been committed yet. If the response has been committed back to the client,
    * this throws up.
    * <p>
-   * Resetting clears all cookies and headers, clears any recorded exception, resets the underlying output stream,
-   * discards the cached {@link Writer}, restores the status to {@code 200}, and clears the custom status message.
+   * Resetting clears all cookies, headers and trailers, clears any recorded exception, resets the underlying output
+   * stream, discards the cached {@link Writer}, restores the status to {@code 200}, and clears the custom status message.
    *
    * <pre>{@code
    * HTTPResponse response = ...;
@@ -627,6 +627,7 @@ public class HTTPResponse {
     outputStream.reset();
     status = 200;
     statusMessage = null;
+    trailers = null;
     writer = null;
   }
 
