@@ -7,6 +7,8 @@ package org.lattejava.http.tests.server;
 import module java.base;
 import module org.lattejava.http;
 
+import org.lattejava.http.server.internal.h2.*;
+
 import static org.testng.Assert.*;
 
 /**
@@ -23,6 +25,22 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
       (byte) 0x41, 0x09,
       'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'
   };
+
+  /**
+   * Builds the HPACK header block of a request for {@code /} with the given method and extra headers (name and value
+   * pairs). The block refers to nothing in the dynamic table, so it can be sent on any stream of a connection.
+   */
+  protected static byte[] requestBlock(String method, String... headers) {
+    List<HPACKDynamicTable.HeaderField> fields = new ArrayList<>();
+    fields.add(new HPACKDynamicTable.HeaderField(":method", method));
+    fields.add(new HPACKDynamicTable.HeaderField(":path", "/"));
+    fields.add(new HPACKDynamicTable.HeaderField(":scheme", "http"));
+    fields.add(new HPACKDynamicTable.HeaderField(":authority", "localhost"));
+    for (int i = 0; i < headers.length; i += 2) {
+      fields.add(new HPACKDynamicTable.HeaderField(headers[i], headers[i + 1]));
+    }
+    return new HPACKEncoder(new HPACKDynamicTable(4096)).encode(fields);
+  }
 
   /** A cleartext loopback listener on an OS-assigned port that sniffs for the h2c prior-knowledge preface. */
   protected static HTTPListenerConfiguration sniffListener() {

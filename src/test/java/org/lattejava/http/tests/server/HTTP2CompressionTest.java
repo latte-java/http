@@ -9,6 +9,8 @@ import module java.net.http;
 import module org.lattejava.http;
 import module org.testng;
 
+import java.time.Duration;
+
 import static org.testng.Assert.*;
 
 /**
@@ -318,6 +320,7 @@ public class HTTP2CompressionTest extends BaseTest {
       var resp = client.send(
           HttpRequest.newBuilder(URI.create("https://local.lattejava.org:" + port + "/"))
                      .header(HTTPValues.Headers.ContentEncoding, "br")
+                     .timeout(Duration.ofSeconds(10))
                      .POST(HttpRequest.BodyPublishers.ofByteArray(new byte[bodySize]))
                      .build(),
           HttpResponse.BodyHandlers.ofString());

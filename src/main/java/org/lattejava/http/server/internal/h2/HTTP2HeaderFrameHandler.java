@@ -125,23 +125,12 @@ public class HTTP2HeaderFrameHandler {
       return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
     }
 
-    // A request can be well formed in the RFC 9113 §8.1.1 sense and still be one the server won't hand to the handler.
-    // Its stream is not reset. The handler thread answers it with an error response and skips the handler:
-    // - A header value the request can't decode (e.g. an unknown charset) gets a 400.
-    // - A Content-Encoding the server can't decode gets a 415, whether or not a body follows. The check is shared with
-    //   HTTP/1.1, where the 400 also comes first.
-    // A malformed content-length is still a stream error: it is checked below and resets the stream either way.
+    // A header value the request can't decode (e.g. an unknown charset) is not a malformed message in the RFC 9113
+    // §8.1.1 sense, so the stream is answered with a 400 response by its handler thread instead of being reset.
     HTTPRequest request = new HTTPRequest(context, configuration.getContextPath(),
         listener.getCertificate() != null ? "https" : "http", listener.getPort(),
         socket.getInetAddress().getHostAddress());
     HTTPProcessingException rejection = HTTP2Tools.populateRequest(request, fields);
-    if (rejection == null) {
-      String unsupportedContentEncoding = HTTPRequestValidator.findUnsupportedContentEncoding(request);
-      if (unsupportedContentEncoding != null) {
-        logger.log(Level.DEBUG, "Rejecting the request on stream [{0}]. The Content-Encoding header contains an unsupported value [{1}]", stream.streamId(), unsupportedContentEncoding);
-        rejection = new UnsupportedContentEncodingException(unsupportedContentEncoding);
-      }
-    }
     stream.setRequest(request);
 
     // §8.1.2.6: track declared content-length for DATA frame validation.
@@ -196,6 +185,16 @@ public class HTTP2HeaderFrameHandler {
     // behind a response the client has already seen.
     if (instrumenter != null) {
       instrumenter.acceptedRequest();
+    }
+
+    // A Content-Encoding the server can't decode is not a malformed message either. The request is answered with a 415
+    // by its handler thread without calling the handler, whether or not a body follows. The check is shared with
+    // HTTP/1.1, where a header value that can't be decoded is also reported first.
+    if (rejection == null) {
+      String unsupportedContentEncoding = HTTPRequestValidator.findUnsupportedContentEncoding(request);
+      if (unsupportedContentEncoding != null) {
+        rejection = new UnsupportedContentEncodingException(unsupportedContentEncoding);
+      }
     }
 
     HTTPResponse response = new HTTPResponse();
