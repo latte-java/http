@@ -17,9 +17,11 @@ import java.lang.System.Logger.Level;
  *
  * <p>{@link #run()} blocks for the next frame, opportunistically drains a batch, writes each frame through the
  * {@link HTTP2FrameWriter}, and flushes once per batch. It exits when it dequeues the writer-shutdown sentinel (a
- * {@link HTTP2Frame.GoawayFrame} with {@code lastStreamId == -1}, enqueued via {@link #requestStop()}). On exit —
- * whether the clean sentinel return or a mid-write {@link IOException} from a broken pipe / peer reset — it marks
- * itself closed and interrupts the reader thread so the connection tears down.
+ * {@link HTTP2Frame.GoawayFrame} with {@code lastStreamId == -1}, enqueued via {@link #requestStop()}). On exit it
+ * marks itself closed. After the clean sentinel return it leaves the reader thread alone: whoever requested the stop
+ * ends the reader's read, and the reader can still read from the socket while it tears the connection down. After a
+ * failure, such as a mid-write {@link IOException} from a broken pipe / peer reset, it interrupts the reader thread so
+ * the connection tears down.
  *
  * @author Daniel DeGroff
  */
@@ -50,7 +52,7 @@ public class HTTP2WriterThread implements Runnable {
    * Production constructor. Creates the outbound queue, which never escapes this instance.
    *
    * @param writer       the wire-frame encoder.
-   * @param readerThread the connection reader thread, interrupted when this writer closes.
+   * @param readerThread the connection reader thread, interrupted when this writer fails.
    */
   public HTTP2WriterThread(HTTP2FrameWriter writer, Thread readerThread) {
     this(writer, readerThread, new LinkedBlockingQueue<>(128));
@@ -160,6 +162,7 @@ public class HTTP2WriterThread implements Runnable {
 
   @Override
   public void run() {
+    boolean failed = false;
     try {
       List<HTTP2Frame> batch = new ArrayList<>(BATCH_SIZE);
       while (true) {
@@ -184,9 +187,15 @@ public class HTTP2WriterThread implements Runnable {
       }
     } catch (Exception e) {
       logger.log(Level.DEBUG, "Writer thread ended unexpectedly; signaling reader", e);
+      failed = true;
     } finally {
       closed = true;
-      readerThread.interrupt();
+
+      // Interrupting the reader closes the socket when it is blocked in a read. That is right after a failure and wrong
+      // after a clean stop, where the reader still has the lingering close to do.
+      if (failed) {
+        readerThread.interrupt();
+      }
     }
   }
 

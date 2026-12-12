@@ -32,6 +32,13 @@ import org.lattejava.http.server.internal.*;
  * @author Daniel DeGroff
  */
 public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
+  // The teardown reads and discards what the peer is still sending for at most this long in total, so a peer that
+  // never stops sending can't hold the connection open.
+  private static final int LINGER_MAX_MILLIS = 1_000;
+
+  // The teardown stops reading once the peer has sent nothing for this long.
+  private static final int LINGER_QUIET_MILLIS = 50;
+
   private static final System.Logger logger = System.getLogger(HTTP2Connection.class.getName());
 
   private final HTTPBuffers buffers;
@@ -377,19 +384,26 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
       for (Thread t : handlerThreads) {
         t.interrupt();
       }
-      // Graceful TCP teardown: shut down the output side (sends FIN to peer), drain any already-buffered
-      // inbound bytes, then close. Without draining, close() on a socket with unread receive-buffer data
-      // causes the OS to emit a TCP RST instead of a clean FIN — the peer sees "connection reset by peer".
-      // SSLSocket.shutdownOutput() is not supported (throws UnsupportedOperationException) — suppress it.
-      // The 50 ms SO_TIMEOUT limits the drain to already-buffered data: if no bytes are pending, skip()
-      // returns after one 50 ms poll and terminates cleanly without blocking test shutdown paths.
+      // Graceful TCP teardown: shut down the output side (sends FIN to the peer, after a close_notify on TLS), read
+      // and discard what the peer is still sending, then close. Closing with unread bytes in the receive buffer, or
+      // before bytes already on their way arrive, makes the OS answer with a TCP RST: the peer sees "connection reset
+      // by peer" and can lose frames it has not read yet. The half-close fails when the socket is already closed or
+      // already half-closed, which is fine.
       try {
         socket.shutdownOutput();
       } catch (Exception ignore) {
       }
+
+      // The read ends at the peer's end of stream, after LINGER_QUIET_MILLIS of silence (the timeout is an
+      // IOException), or after LINGER_MAX_MILLIS in total. Closing the socket or interrupting this thread also ends
+      // it, which is how the server's shutdown deadline stops it.
       try {
-        socket.setSoTimeout(50);
-        inputStream.skip(Long.MAX_VALUE);
+        socket.setSoTimeout(LINGER_QUIET_MILLIS);
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(LINGER_MAX_MILLIS);
+        byte[] discard = new byte[4096];
+        //noinspection StatementWithEmptyBody
+        while (System.nanoTime() < deadline && inputStream.read(discard) != -1) {
+        }
       } catch (IOException ignore) {
       }
       try {
