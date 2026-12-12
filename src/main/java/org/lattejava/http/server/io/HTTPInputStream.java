@@ -282,9 +282,11 @@ public class HTTPInputStream extends InputStream {
     initialized = true;
 
     // hasBody means we are either using chunked transfer encoding or we have a non-zero Content-Length.
-    boolean hasBody = request.hasBody();
+    // - An HTTP/2 stream may omit Content-Length (gRPC for example) and still carry a body, which ends at END_STREAM. Treat
+    //   that request as one with a body so that its Content-Encoding is decoded.
+    Long contentLength = request.getContentLength();
+    boolean hasBody = request.hasBody() || (request.isHTTP2() && contentLength == null);
     if (hasBody) {
-      Long contentLength = request.getContentLength();
       initializeFramedDelegate();
       delegate = framedDelegate;
 
@@ -322,7 +324,7 @@ public class HTTPInputStream extends InputStream {
       //   read bytes until the end of the InputStream is reached. This would assume Connection: close was also sent because if we do not know
       //   how to delimit the request we cannot use a persistent connection.
       // - We aren't doing any of that - if the client wants to send bytes, it needs to send a Content-Length header, or specify Transfer-Encoding: chunked.
-      // - HTTP/2 streams may omit Content-Length and Transfer-Encoding (gRPC for example), so hasBody() returns false. The underlying
+      // - An HTTP/2 request only gets here with a Content-Length of zero, so there is nothing to decode. The underlying
       //   HTTP2InputStream signals EOF at END_STREAM, so delegate through to pushbackInputStream rather than nullInputStream().
       if (request.isHTTP2()) {
         delegate = pushbackInputStream;
@@ -335,7 +337,7 @@ public class HTTPInputStream extends InputStream {
 
   /**
    * Sets up the stream that reads the body as it is framed on the connection, before any decompression. Only call this
-   * when the request has a body.
+   * when the request has a body, which includes an HTTP/2 request with no Content-Length.
    */
   private void initializeFramedDelegate() {
     if (framedDelegate != null) {

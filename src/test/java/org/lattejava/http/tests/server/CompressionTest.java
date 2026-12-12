@@ -902,6 +902,36 @@ public class CompressionTest extends BaseTest {
     }
   }
 
+  @Test
+  public void emptyChunkedCompressedRequestBody() throws Exception {
+    // Use case: A chunked request that names a content encoding and carries no body bytes has nothing the decoder can
+    // read, so it is rejected with 400 and the handler sees a ContentDecodingException. HTTP/2 does the same for a body
+    // with no content-length.
+    var thrown = new AtomicReference<Throwable>();
+    HTTPHandler handler = (req, res) -> {
+      try {
+        req.getInputStream().readAllBytes();
+      } catch (Throwable t) {
+        thrown.set(t);
+        throw t;
+      }
+      res.setStatus(200);
+    };
+
+    try (var client = makeClient("http", null); var ignore = makeServer("http", handler).start()) {
+      var response = client.send(
+          HttpRequest.newBuilder()
+                     .uri(makeURI("http", ""))
+                     .header(HTTPValues.Headers.ContentEncoding, HTTPValues.ContentEncodings.Gzip)
+                     .header(HTTPValues.Headers.ContentType, "application/octet-stream")
+                     .POST(HttpRequest.BodyPublishers.ofInputStream(InputStream::nullInputStream))
+                     .build(),
+          _ -> HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8));
+      assertEquals(response.statusCode(), 400);
+      assertTrue(thrown.get() instanceof ContentDecodingException, String.valueOf(thrown.get()));
+    }
+  }
+
   @DataProvider
   public Object[][] truncatedCompressedBodies() {
     return new Object[][]{
