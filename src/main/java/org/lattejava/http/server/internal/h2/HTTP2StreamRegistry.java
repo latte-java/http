@@ -99,7 +99,7 @@ public class HTTP2StreamRegistry {
     }
     synchronized (recentlyClosed) {
       // Idempotent: the send path releases the slot when END_STREAM is enqueued and the handler-thread cleanup runs
-      // afterward as the fallback for the still-open-client-half path, so a stream can be closed twice.
+      // afterward as a fallback, so a stream can be closed twice.
       if (recentlyClosed.contains(streamId)) {
         return;
       }
@@ -232,7 +232,8 @@ public class HTTP2StreamRegistry {
   }
 
   /**
-   * Removes {@code streamId} without closed-stream memory — the handler-thread completion path.
+   * Removes {@code streamId} without closed-stream memory — the path of a handler that fails on a stream that was
+   * already reset.
    */
   public void remove(int streamId) {
     openStreams.remove(streamId);

@@ -709,6 +709,144 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     }
   }
 
+  @DataProvider
+  public Object[][] earlyResponses() {
+    // Whether the handler reads part of the body before it responds, and whether trailers end the request.
+    return new Object[][]{
+        {false, false},
+        {false, true},
+        {true, false},
+        {true, true}
+    };
+  }
+
+  @Test(dataProvider = "earlyResponses")
+  public void rest_of_request_after_early_response_is_ignored(boolean readsPart, boolean trailers) throws Exception {
+    // Use case: A handler sends a complete response before the client has finished the request. The client is told to
+    // stop with RST_STREAM(NO_ERROR), and the rest of the request it already sent is ignored: the connection stays open,
+    // a stream in flight completes, and trailers are still HPACK decoded.
+    var started = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var handlerThread = new CompletableFuture<Thread>();
+    var probeHeader = new CompletableFuture<String>();
+    HTTPHandler handler = (req, res) -> {
+      if (req.getHeader("x-probe") != null) {
+        probeHeader.complete(req.getHeader("x-probe"));
+      } else if (req.getMethod().is(HTTPMethod.POST)) {
+        handlerThread.complete(Thread.currentThread());
+        if (readsPart) {
+          assertEquals(req.getInputStream().readNBytes(10).length, 10);
+        }
+        res.setStatus(200);
+        res.getOutputStream().write("early".getBytes(StandardCharsets.UTF_8));
+        return;
+      } else {
+        started.countDown();
+        release.await();
+      }
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Put one stream in flight with its handler blocked.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, MINIMAL_HPACK_GET);
+      out.flush();
+      assertTrue(started.await(30, TimeUnit.SECONDS));
+
+      // Open a request with more body to come.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 3, postWithContentLength(null));
+      if (readsPart) {
+        writeFrame(out, 0x0 /* DATA */, 0, 3, new byte[10]);
+      }
+      out.flush();
+
+      // The complete response arrives, followed by the reset. Wait for the server to finish cleaning up the stream.
+      awaitFrame(in, 0x0 /* DATA */, 0x1 /* END_STREAM */);
+      assertEquals(readUntilRstStream(in), 0x0 /* NO_ERROR */);
+      assertTrue(handlerThread.get(30, TimeUnit.SECONDS).join(Duration.ofSeconds(30)), "The handler never completed");
+
+      // The rest of the request the client sent before it saw the reset. The trailers add an entry to the HPACK
+      // dynamic table.
+      writeFrame(out, 0x0 /* DATA */, 0, 3, new byte[10]);
+      if (trailers) {
+        writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3,
+            new byte[]{0x40, 0x07, 'x', '-', 'p', 'r', 'o', 'b', 'e', 0x01, 'v'});
+      } else {
+        writeFrame(out, 0x0 /* DATA */, 0x1 /* END_STREAM */, 3, new byte[10]);
+      }
+      out.flush();
+
+      // The connection is still served: the PING is answered with no GOAWAY before it.
+      assertPingAcked(sock);
+
+      // The stream in flight completes.
+      release.countDown();
+      assertEquals(readUntilResponseHeaders(in), 1);
+
+      // A new stream is served. After trailers it refers to the entry they added, which is second in the table once
+      // this block has added its own entry.
+      var block = new ByteArrayOutputStream();
+      block.writeBytes(MINIMAL_HPACK_GET);
+      if (trailers) {
+        block.write(0xBF);
+      }
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 5, block.toByteArray());
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 5);
+      if (trailers) {
+        assertEquals(probeHeader.get(30, TimeUnit.SECONDS), "v");
+      }
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test
+  public void response_after_request_ended_is_not_followed_by_reset() throws Exception {
+    // Use case: A handler that responds without reading a body the client has already finished sending closes the
+    // stream normally. No RST_STREAM follows the response.
+    var release = new CountDownLatch(1);
+    HTTPHandler handler = (req, res) -> {
+      release.await();
+      res.setStatus(200);
+      res.getOutputStream().write("done".getBytes(StandardCharsets.UTF_8));
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Send a whole request with a body. The PING answer shows the server has read all of it.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, postWithContentLength(null));
+      writeFrame(out, 0x0 /* DATA */, 0x1 /* END_STREAM */, 1, new byte[10]);
+      out.flush();
+      assertPingAcked(sock);
+
+      // Let the handler respond, and read the complete response.
+      release.countDown();
+      awaitFrame(in, 0x0 /* DATA */, 0x1 /* END_STREAM */);
+
+      // Every frame up to the answer to a second PING: none is a reset.
+      writeFrame(out, 0x6 /* PING */, 0, 0, new byte[8]);
+      out.flush();
+      while (true) {
+        int[] header = readFrameHeader(in);
+        in.readNBytes(header[3]);
+        if (header[0] == 0x6 && (header[1] & 0x1) != 0) {
+          break;
+        }
+        assertNotEquals(header[0], 0x3, "Unexpected RST_STREAM on stream [" + header[2] + "]");
+      }
+    } finally {
+      release.countDown();
+    }
+  }
+
   /**
    * RFC 9113 §5.1 — a DATA frame on a recently-closed stream (one the client just RST'd) must produce
    * {@code GOAWAY(STREAM_CLOSED)} (error code {@code 0x5}).
@@ -1632,8 +1770,15 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
    */
   @Test
   public void mid_stream_headers_without_end_stream_triggers_rst_stream_protocol_error() throws Exception {
+    // Use case: A second header block on an open stream that doesn't end the stream isn't trailers, so the stream is
+    // reset with PROTOCOL_ERROR and the connection stays open.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
-    HTTPHandler handler = (req, res) -> res.setStatus(200);
+    // The handler waits, so it can't answer and reset the stream before the second HEADERS frame is processed.
+    var release = new CountDownLatch(1);
+    HTTPHandler handler = (req, res) -> {
+      release.await(10, TimeUnit.SECONDS);
+      res.setStatus(200);
+    };
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
         var out = sock.getOutputStream();
@@ -1648,6 +1793,8 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
         sock.setSoTimeout(5000);
         int errorCode = readUntilRstStream(sock.getInputStream());
         assertEquals(errorCode, 0x1, "Expected RST_STREAM(PROTOCOL_ERROR=0x1) for mid-stream HEADERS; got: " + errorCode);
+      } finally {
+        release.countDown();
       }
     }
   }

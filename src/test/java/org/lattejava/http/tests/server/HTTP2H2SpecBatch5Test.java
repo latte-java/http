@@ -25,8 +25,8 @@ import static org.testng.Assert.*;
  */
 public class HTTP2H2SpecBatch5Test extends BaseHTTP2RawTest {
   /**
-   * Regression guard for the §5.1/11 fix — a server that responds before the client finishes its request leaves the
-   * client half of the stream open. DATA still in flight after that early response must be ignored (RFC 9113 §6.1),
+   * Regression guard for the §5.1/11 fix — a server that responds before the client finishes its request resets the
+   * stream with RST_STREAM(NO_ERROR). DATA still in flight after that early response must be ignored (RFC 9113 §6.1),
    * not treated as a connection error, and the connection must remain usable for new streams.
    */
   @Test

@@ -166,7 +166,8 @@ public class HTTP2Stream implements HTTP2FrameHandler {
   }
 
   /**
-   * Removes this stream from the roster without closed memory — handler-thread completion path.
+   * Removes this stream from the roster without closed memory — the path of a handler that fails on a stream that was
+   * already reset.
    */
   public void deregister() {
     registry.remove(streamId);
