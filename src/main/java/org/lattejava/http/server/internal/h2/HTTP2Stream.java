@@ -287,7 +287,7 @@ public class HTTP2Stream implements HTTP2FrameHandler {
    *
    * @return The lock to hold while a response header block is sent on this stream.
    */
-  public Object sendLock() {
+  Object sendLock() {
     return sendLock;
   }
 
