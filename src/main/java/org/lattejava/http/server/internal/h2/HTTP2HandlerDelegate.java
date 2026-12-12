@@ -155,7 +155,7 @@ public class HTTP2HandlerDelegate implements Runnable {
    * Answers a request whose handler failed. A response that isn't committed is replaced by an empty one with the given
    * status and none of the headers, cookies or trailers the handler set. A committed response can't be changed, and
    * neither can one that fails to be written, so the stream is reset with RST_STREAM(INTERNAL_ERROR) to tell the client
-   * the response is incomplete.
+   * the response is incomplete. A response the handler had already finished is left as it is.
    *
    * @param status       The status of the error response.
    * @param suppressBody Whether the request was a HEAD request.
@@ -165,7 +165,6 @@ public class HTTP2HandlerDelegate implements Runnable {
       instrumenter.badRequest();
     }
 
-    boolean sent = false;
     if (!response.isCommitted()) {
       try {
         // Drop everything the handler set, as HTTP/1.1 does. The error response has no content, so a length or an
@@ -178,21 +177,20 @@ public class HTTP2HandlerDelegate implements Runnable {
         errorOutputStream.setSuppressBody(suppressBody);
         response.setOutputStream(errorOutputStream);
         response.close();
-        sent = true;
       } catch (Exception e) {
         logger.log(Level.DEBUG, MessageFormat.format("Failed to write error response for stream [{0}]", stream.streamId()), e);
       }
     }
 
-    if (sent) {
-      // RFC 9113 §8.1: after a complete response, the server MAY send RST_STREAM(NO_ERROR) to ask the client to
-      // stop uploading the rest of the request body. Without this, the client keeps sending DATA frames that we
-      // would silently drain (or the connection-level flow window would stall). Skip when the client has already
-      // reset the stream (RFC 9113 §5.4.2 forbids RST_STREAM in response to RST_STREAM).
-      if (stream.state() != HTTP2Stream.State.CLOSED) {
-        writer.enqueueOrCloseWriter(new HTTP2Frame.RSTStreamFrame(stream.streamId(), HTTP2ErrorCode.NO_ERROR.value));
-      }
-    } else if (!stream.sendWindow().isClosed()) {
+    HTTP2Stream.State state = stream.state();
+    if (state == HTTP2Stream.State.HALF_CLOSED_LOCAL) {
+      // A complete response was sent, the error response or one the handler finished before it failed, and the client
+      // is still sending the request. RFC 9113 §8.1: RST_STREAM(NO_ERROR) asks it to stop, and the client keeps the
+      // response. An error code here could make it discard a response that is whole.
+      writer.enqueueOrCloseWriter(new HTTP2Frame.RSTStreamFrame(stream.streamId(), HTTP2ErrorCode.NO_ERROR.value));
+    } else if (state != HTTP2Stream.State.CLOSED && !stream.sendWindow().isClosed()) {
+      // The response is incomplete. A closed stream gets nothing: it was reset, and RFC 9113 §5.4.2 forbids answering
+      // a reset with a reset, or it ended normally, and §5.1 allows no frames on it.
       // offer with short timeout — the writer may already be dead and the queue full during connection teardown.
       // We don't want this cleanup path to block, but a silently dropped RST_STREAM is worth a debug log so that
       // backed-up writer-queue scenarios are visible.

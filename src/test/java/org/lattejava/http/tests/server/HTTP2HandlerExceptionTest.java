@@ -73,6 +73,62 @@ public class HTTP2HandlerExceptionTest extends BaseHTTP2RawTest {
     };
   }
 
+  @DataProvider
+  public Object[][] completedResponses() {
+    // Whether the client had ended the request, and the RST_STREAM code expected after the response (-1 for none).
+    return new Object[][]{
+        {true, -1},
+        {false, 0x0 /* NO_ERROR */}
+    };
+  }
+
+  @Test(dataProvider = "completedResponses")
+  public void failure_afterResponseCompleted_sendsNoErrorReset(boolean requestEnded, int expectedReset) throws Exception {
+    // Use case: A handler that finishes its response and then throws has sent the client a whole response, so the
+    // stream is never reset with an error. Nothing follows when the request had ended, and a reset with no error stops
+    // the upload when it had not.
+    var handlerThread = new CompletableFuture<Thread>();
+    HTTPHandler handler = (_, res) -> {
+      handlerThread.complete(Thread.currentThread());
+      res.setStatus(200);
+      res.getOutputStream().write("complete".getBytes(StandardCharsets.UTF_8));
+      res.getOutputStream().close();
+      throw new IllegalStateException("Bad state");
+    };
+
+    try (var server = makeH2CServer(handler).withUnexpectedExceptionHandler(_ -> {
+    }).start(); var socket = openH2CConnection(server.getActualPort())) {
+      socket.setSoTimeout(5_000);
+      var out = socket.getOutputStream();
+      var in = socket.getInputStream();
+
+      // Send the request, ended or left open, and read the complete response.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, requestEnded ? 0x4 | 0x1 : 0x4, 1);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+      awaitFrame(in, 0x0 /* DATA */, 0x1 /* END_STREAM */);
+
+      // Wait for the server to finish with the failed handler, then collect every frame up to a PING answer.
+      assertTrue(handlerThread.get(5, TimeUnit.SECONDS).join(Duration.ofSeconds(5)), "The handler never completed");
+      writeFrameHeader(out, 8, 0x6 /* PING */, 0, 0);
+      out.write(new byte[8]);
+      out.flush();
+      int resetCode = -1;
+      while (true) {
+        int[] frame = readFrameHeader(in);
+        byte[] payload = in.readNBytes(frame[3]);
+        if (frame[0] == 0x6 && (frame[1] & 0x1) != 0) {
+          break;
+        }
+        if (frame[0] == 0x3) {
+          resetCode = ByteBuffer.wrap(payload).getInt();
+        }
+      }
+
+      assertEquals(resetCode, expectedReset);
+    }
+  }
+
   @Test
   public void ioException_afterResponseCommitted_resetsStreamWithoutExceptionHandler() throws Exception {
     // Use case: A handler that flushes part of its response and then throws an IO exception gets its stream reset.
