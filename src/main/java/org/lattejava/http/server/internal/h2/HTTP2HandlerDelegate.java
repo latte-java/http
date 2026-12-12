@@ -63,9 +63,6 @@ public class HTTP2HandlerDelegate implements Runnable {
   public void run() {
     Thread self = Thread.currentThread();
     handlerThreads.add(self);
-    // Decided before the handler runs so a handler that changes the method of a HEAD request still gets no content,
-    // on the normal response and on the error response alike.
-    boolean suppressBody = request.isHeadRequest();
     try {
       // Use a lazy-header output stream: HEADERS are emitted on the first write or flush so that the
       // handler can interleave request reads and response writes (required for bidi-streaming).
@@ -74,7 +71,7 @@ public class HTTP2HandlerDelegate implements Runnable {
       HTTPOutputStream outputStream = new HTTPOutputStream(configuration, request, response, protocol);
       // RFC 9110 §9.3.2 — a response to HEAD must not carry content. The HEADERS are emitted as a GET would produce
       // them and the stream ends with an empty DATA frame.
-      outputStream.setSuppressBody(suppressBody);
+      outputStream.setSuppressBody(request.isHeadRequest());
       response.setOutputStream(outputStream);
 
       if (rejection != null) {
@@ -111,7 +108,7 @@ public class HTTP2HandlerDelegate implements Runnable {
       // Expected processing errors (e.g. ContentTooLargeException → 413). Send a proper HTTP error response
       // so the client receives the status code rather than a RST_STREAM(INTERNAL_ERROR).
       logger.log(Level.DEBUG, "h2 handler processing exception on stream [{0}]: [{1}]", stream.streamId(), e.getMessage());
-      sendError(e.getStatus(), suppressBody);
+      sendError(e.getStatus());
     } catch (Throwable e) {
       // Throwable, as on HTTP/1.1: an Error from the handler must still end the stream, or the client waits on it.
       if (stream.sendWindow().isClosed()) {
@@ -132,11 +129,11 @@ public class HTTP2HandlerDelegate implements Runnable {
       // handler.
       if (e instanceof IOException) {
         logger.log(Level.DEBUG, MessageFormat.format("h2 handler IO exception on stream [{0}]", stream.streamId()), e);
-        sendError(HTTPValues.Status.InternalServerError, suppressBody);
+        sendError(HTTPValues.Status.InternalServerError);
         return;
       }
 
-      sendError(reportUnexpected(e), suppressBody);
+      sendError(reportUnexpected(e));
     } finally {
       // Clean up temporary files if instructed to do so, using the request-scoped configuration as HTTP/1.1 does.
       request.getMultiPartStreamProcessor().deleteTemporaryFiles();
@@ -186,10 +183,9 @@ public class HTTP2HandlerDelegate implements Runnable {
    * neither can one that fails to be written, so the stream is reset with RST_STREAM(INTERNAL_ERROR) to tell the client
    * the response is incomplete. A response the handler had already finished is left as it is.
    *
-   * @param status       The status of the error response.
-   * @param suppressBody Whether the request was a HEAD request.
+   * @param status The status of the error response.
    */
-  private void sendError(int status, boolean suppressBody) {
+  private void sendError(int status) {
     if (status >= 400 && status <= 499 && instrumenter != null) {
       instrumenter.badRequest();
     }
@@ -201,10 +197,6 @@ public class HTTP2HandlerDelegate implements Runnable {
         // here.
         response.reset();
         response.setStatus(status);
-        var errorProtocol = new HTTP2OutputProtocol(response, stream, encoder, writer, connectionSendWindow, peerSettings);
-        var errorOutputStream = new HTTPOutputStream(configuration, request, response, errorProtocol);
-        errorOutputStream.setSuppressBody(suppressBody);
-        response.setOutputStream(errorOutputStream);
         response.close();
       } catch (Exception e) {
         logger.log(Level.DEBUG, MessageFormat.format("Failed to write error response for stream [{0}]", stream.streamId()), e);

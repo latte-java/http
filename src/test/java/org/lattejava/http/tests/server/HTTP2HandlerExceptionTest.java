@@ -22,35 +22,26 @@ import static org.testng.Assert.*;
 public class HTTP2HandlerExceptionTest extends BaseHTTP2RawTest {
   private static final int INTERNAL_ERROR = 0x2;
 
-  @Test
-  public void processingException_afterResponseCommitted_resetsStream() throws Exception {
-    // Use case: A handler that writes part of its response and then throws a processing exception gets its stream
-    // reset. No second response header block is sent on the stream.
-    HTTPHandler handler = (_, res) -> {
-      res.setStatus(200);
-      res.getOutputStream().write("partial".getBytes(StandardCharsets.UTF_8));
-      throw new UnprocessableContentException("Bad content");
+  @DataProvider
+  public Object[][] failures() {
+    // A processing exception that carries its own status, and an unexpected exception.
+    return new Object[][]{
+        {new UnprocessableContentException("Bad content"), "422"},
+        {new IllegalStateException("Bad state"), "500"}
     };
-
-    try (var server = makeH2CServer(handler).start(); var socket = openH2CConnection(server.getActualPort())) {
-      Response response = get(socket, new HPACKDecoder(new HPACKDynamicTable(4096)), 1);
-
-      assertEquals(response.headerBlocks.size(), 1);
-      assertEquals(response.header(":status"), "200");
-      assertEquals(response.resetCode, INTERNAL_ERROR);
-    }
   }
 
   @Test(dataProvider = "failures")
   public void errorResponse_dropsWhatTheHandlerSet(RuntimeException failure, String status) throws Exception {
-    // Use case: A handler that sets headers, a cookie, a content length and a trailer and then throws gets an empty
-    // error response that carries only the status, as on HTTP/1.1.
+    // Use case: A handler that sets headers, a cookie, a content length and a trailer, writes content that isn't sent
+    // yet, and then throws gets an empty error response that carries only the status, as on HTTP/1.1.
     HTTPHandler handler = (_, res) -> {
       res.setHeader("X-Custom", "value");
       res.setHeader(HTTPValues.Headers.ContentEncoding, HTTPValues.ContentEncodings.Gzip);
       res.setContentLength(100);
       res.addCookie(new Cookie("session", "abc"));
       res.addTrailer("x-checksum", "abc");
+      res.getWriter().write("content");
       throw failure;
     };
 
@@ -62,15 +53,6 @@ public class HTTP2HandlerExceptionTest extends BaseHTTP2RawTest {
       assertTrue(response.endStream);
       assertEquals(response.resetCode, -1);
     }
-  }
-
-  @DataProvider
-  public Object[][] failures() {
-    // A processing exception that carries its own status, and an unexpected exception.
-    return new Object[][]{
-        {new UnprocessableContentException("Bad content"), "422"},
-        {new IllegalStateException("Bad state"), "500"}
-    };
   }
 
   @DataProvider
@@ -86,7 +68,8 @@ public class HTTP2HandlerExceptionTest extends BaseHTTP2RawTest {
   public void failure_afterResponseCompleted_sendsNoErrorReset(boolean requestEnded, int expectedReset) throws Exception {
     // Use case: A handler that finishes its response and then throws has sent the client a whole response, so the
     // stream is never reset with an error. Nothing follows when the request had ended, and a reset with no error stops
-    // the upload when it had not.
+    // the upload when it had not. The failure is still reported.
+    var reported = new AtomicInteger();
     var handlerThread = new CompletableFuture<Thread>();
     HTTPHandler handler = (_, res) -> {
       handlerThread.complete(Thread.currentThread());
@@ -96,8 +79,8 @@ public class HTTP2HandlerExceptionTest extends BaseHTTP2RawTest {
       throw new IllegalStateException("Bad state");
     };
 
-    try (var server = makeH2CServer(handler).withUnexpectedExceptionHandler(_ -> {
-    }).start(); var socket = openH2CConnection(server.getActualPort())) {
+    try (var server = makeH2CServer(handler).withUnexpectedExceptionHandler(_ -> reported.incrementAndGet()).start();
+         var socket = openH2CConnection(server.getActualPort())) {
       socket.setSoTimeout(5_000);
       var out = socket.getOutputStream();
       var in = socket.getInputStream();
@@ -126,6 +109,7 @@ public class HTTP2HandlerExceptionTest extends BaseHTTP2RawTest {
       }
 
       assertEquals(resetCode, expectedReset);
+      assertEquals(reported.get(), 1);
     }
   }
 
@@ -227,6 +211,25 @@ public class HTTP2HandlerExceptionTest extends BaseHTTP2RawTest {
       assertTrue(response.endStream);
       assertEquals(response.resetCode, -1);
       assertFalse(called.get());
+    }
+  }
+
+  @Test
+  public void processingException_afterResponseCommitted_resetsStream() throws Exception {
+    // Use case: A handler that writes part of its response and then throws a processing exception gets its stream
+    // reset. No second response header block is sent on the stream.
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(200);
+      res.getOutputStream().write("partial".getBytes(StandardCharsets.UTF_8));
+      throw new UnprocessableContentException("Bad content");
+    };
+
+    try (var server = makeH2CServer(handler).start(); var socket = openH2CConnection(server.getActualPort())) {
+      Response response = get(socket, new HPACKDecoder(new HPACKDynamicTable(4096)), 1);
+
+      assertEquals(response.headerBlocks.size(), 1);
+      assertEquals(response.header(":status"), "200");
+      assertEquals(response.resetCode, INTERNAL_ERROR);
     }
   }
 
