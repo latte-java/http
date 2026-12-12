@@ -20,45 +20,173 @@ import static org.testng.Assert.*;
  * @author Daniel DeGroff
  */
 public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
+  // How long a client keeps sending after it reads the end of the connection. The long tail runs well past the quiet
+  // period the server waits for, so the server has to keep reading for as long as bytes arrive.
+  private static final int LONG_TAIL_MILLIS = 200;
   /** Minimal HPACK POST: {@code :method POST}, {@code :path /}, {@code :scheme http}, {@code :authority localhost}. */
   private static final byte[] MINIMAL_HPACK_POST = {
       (byte) 0x83, (byte) 0x84, (byte) 0x86, (byte) 0x41, 0x09, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'
   };
+  // The short tail ends inside the server's quiet period.
+  private static final int SHORT_TAIL_MILLIS = 20;
 
-  @Test
-  public void close_ends_cleanly_for_idle_client_starting_an_upload() throws Exception {
+  @Test(dataProvider = "idleShutdowns")
+  public void close_ends_cleanly_for_idle_client_starting_an_upload(boolean tls, int tailMillis) throws Exception {
     // Use case: A client that starts an upload just as the server shuts down an idle connection reads both GOAWAYs and
     // then a clean end of stream. Its writes are not answered with a reset, and its request is never handled.
     // Spec: RFC 9113 §6.8.
-    assertIdleStopEndsCleanly(Stop.ServerShutdown);
+    assertIdleStopEndsCleanly(Stop.ServerShutdown, tls, tailMillis);
+  }
+
+  @Test(dataProvider = "schemes")
+  public void close_ends_silent_client_after_quiet_period(String scheme) throws Exception {
+    // Use case: A client that neither sends nor closes when the server shuts down an idle connection reads both GOAWAYs
+    // and the end of stream. The server waits one quiet period for it and then ends the connection on its own, so
+    // close() returns promptly and the connection's worker is released.
+    boolean tls = scheme.equals("https");
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    HTTPHandler handler = (_, res) -> res.setStatus(200);
+    var server = makeServer(scheme, handler, listener(tls)).withInstrumenter(instrumenter)
+                                                         .withShutdownDuration(Duration.ofSeconds(10))
+                                                         .start();
+    try (var sock = open(server.getActualPort(), tls)) {
+      sock.setSoTimeout(10_000);
+      var in = sock.getInputStream();
+
+      // Shut the server down and read to the end of the connection without sending or closing.
+      long start = System.nanoTime();
+      Thread closer = Thread.ofVirtual().start(server::close);
+      assertEquals(readGoaway(in), new int[]{Integer.MAX_VALUE, 0x0});
+      assertEquals(readGoaway(in), new int[]{0, 0x0});
+      assertEquals(in.readNBytes(9).length, 0);
+
+      // close() waited for the client, but not for long.
+      assertTrue(closer.join(Duration.ofSeconds(5)), "close() did not return");
+      long millis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+      assertTrue(millis >= 50, "close() returned after [" + millis + "] ms");
+      awaitNoWorkers(instrumenter, 5_000);
+    } finally {
+      server.close();
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void eviction_closes_connection_whose_writer_is_stuck() throws Exception {
+    // Use case: A connection evicted while its writer is blocked on a client that stopped reading is closed without
+    // waiting for the writer to flush, and its worker is released.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var started = new CountDownLatch(1);
+    HTTPHandler handler = (_, res) -> {
+      started.countDown();
+      res.setStatus(200);
+      var os = res.getOutputStream();
+      byte[] chunk = new byte[16_384];
+      while (true) {
+        os.write(chunk);
+        os.flush();
+      }
+    };
+    // A write throughput floor no stalled connection can meet, so the reaper evicts it on an early pass.
+    var server = makeServer("http", handler, sniffListener()).withInstrumenter(instrumenter)
+                                                             .withMinimumWriteThroughput(100 * 1024 * 1024)
+                                                             .start();
+    try (var sock = new Socket("127.0.0.1", server.getActualPort())) {
+      // Open the connection with send windows so large that only the transport limits the response.
+      var out = sock.getOutputStream();
+      out.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+      writeFrameHeader(out, 6, 0x4 /* SETTINGS */, 0, 0);
+      out.write(new byte[]{0x00, 0x04, 0x7F, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF}); // INITIAL_WINDOW_SIZE
+      writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 0);
+      out.write(ByteBuffer.allocate(4).putInt(Integer.MAX_VALUE - 65_535).array());
+
+      // Request a response and never read it: the socket buffers fill, then the writer queue, then the handler waits.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+      assertTrue(started.await(10, TimeUnit.SECONDS));
+
+      // The eviction gives up on the writer and closes the socket.
+      awaitNoWorkers(instrumenter, 30_000);
+      assertEquals(instrumenter.getClosedConnections(), 1);
+    } finally {
+      server.close();
+    }
+  }
+
+  @Test
+  public void frame_error_during_linger_is_not_counted_as_closed_connection() throws Exception {
+    // Use case: A malformed frame that arrives after the server ended the connection gracefully is not processed, so
+    // it is not counted as a connection closed because of a fault.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    HTTPHandler handler = (_, res) -> res.setStatus(200);
+    var server = makeServer("http", handler, sniffListener()).withInstrumenter(instrumenter)
+                                                             .withShutdownDuration(Duration.ofSeconds(10))
+                                                             .start();
+    try (var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(10_000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Shut the server down and read to the end of the connection.
+      Thread closer = Thread.ofVirtual().start(server::close);
+      assertEquals(readGoaway(in), new int[]{Integer.MAX_VALUE, 0x0});
+      assertEquals(readGoaway(in), new int[]{0, 0x0});
+      assertEquals(in.readNBytes(9).length, 0);
+
+      // Send a frame with an invalid length while the server is still reading. A slow machine can only make this pass
+      // without checking, because the server stops reading after its quiet period.
+      writeFrameHeader(out, 4, 0x6 /* PING */, 0, 0);
+      out.write(new byte[4]);
+      out.flush();
+
+      assertTrue(closer.join(Duration.ofSeconds(5)), "close() did not return");
+      awaitNoWorkers(instrumenter, 5_000);
+      assertEquals(instrumenter.getClosedConnections(), 0);
+    } finally {
+      server.close();
+    }
+  }
+
+  @DataProvider
+  public Object[][] idleShutdowns() {
+    return new Object[][]{
+        {false, SHORT_TAIL_MILLIS},
+        {false, LONG_TAIL_MILLIS},
+        {true, LONG_TAIL_MILLIS}
+    };
   }
 
   @DataProvider
   public Object[][] idleStops() {
     return new Object[][]{
-        {Stop.IdleExpiry},
-        {Stop.MaxAge}
+        {Stop.IdleExpiry, SHORT_TAIL_MILLIS},
+        {Stop.IdleExpiry, LONG_TAIL_MILLIS},
+        {Stop.MaxAge, SHORT_TAIL_MILLIS},
+        {Stop.MaxAge, LONG_TAIL_MILLIS}
     };
   }
 
   @Test(dataProvider = "idleStops", groups = "timeouts")
-  public void idle_stop_ends_cleanly_for_client_starting_an_upload(Stop stop) throws Exception {
+  public void idle_stop_ends_cleanly_for_client_starting_an_upload(Stop stop, int tailMillis) throws Exception {
     // Use case: A client that starts an upload just as the server stops an idle connection on its own reads the GOAWAY
-    // and then a clean end of stream. Its writes are not answered with a reset, and the request it started is never
-    // handled.
-    assertIdleStopEndsCleanly(stop);
+    // and then a clean end of stream. Its writes are not answered with a reset, and its request is never handled.
+    assertIdleStopEndsCleanly(stop, false, tailMillis);
   }
 
   @DataProvider
   public Object[][] inFlightStops() {
     return new Object[][]{
-        {Stop.ServerShutdown},
-        {Stop.MaxRequests}
+        {Stop.ServerShutdown, false, SHORT_TAIL_MILLIS},
+        {Stop.ServerShutdown, false, LONG_TAIL_MILLIS},
+        {Stop.MaxRequests, false, SHORT_TAIL_MILLIS},
+        {Stop.MaxRequests, false, LONG_TAIL_MILLIS},
+        {Stop.MaxRequests, true, LONG_TAIL_MILLIS}
     };
   }
 
   @Test(dataProvider = "inFlightStops")
-  public void stop_ends_cleanly_for_client_sending_on_refused_stream(Stop stop) throws Exception {
+  public void stop_ends_cleanly_for_client_sending_on_refused_stream(Stop stop, boolean tls, int tailMillis)
+      throws Exception {
     // Use case: A client that keeps sending DATA on a refused stream while the connection drains reads the refusal, the
     // in-flight response and every GOAWAY, then a clean end of stream, and its writes are not answered with a reset.
     // Spec: RFC 9113 §6.8.
@@ -74,14 +202,15 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
       }
       res.setStatus(200);
     };
-    var server = makeServer("http", handler, sniffListener()).withShutdownDuration(Duration.ofSeconds(10));
+    var server = makeServer(tls ? "https" : "http", handler, listener(tls));
+    server.withShutdownDuration(Duration.ofSeconds(10));
     if (stop == Stop.MaxRequests) {
       server.withMaxRequestsPerConnection(maxRequests);
     }
     server.start();
 
     Thread closer = null;
-    try (var sock = openH2CConnection(server.getActualPort())) {
+    try (var sock = open(server.getActualPort(), tls)) {
       sock.setSoTimeout(10_000);
       var out = sock.getOutputStream();
       var in = sock.getInputStream();
@@ -117,7 +246,7 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
       assertEquals(readUntilRstStream(in), 0x7 /* REFUSED_STREAM */);
 
       // The client keeps uploading on the refused stream while the in-flight stream finishes and the connection ends.
-      Ending ending = readToEndWhileSending(sock, refusedStreamId, false, release::countDown);
+      Ending ending = readToEndWhileSending(sock, refusedStreamId, false, tailMillis, release::countDown);
 
       assertNull(ending.readFailure(), "The connection did not end cleanly after the frames " + ending.frames());
       assertNull(ending.writeFailure(), "A write was answered with a reset");
@@ -172,7 +301,7 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
 
       // Trickle bytes more often than the pause the teardown waits for, until the server lets go of the connection.
       long start = System.nanoTime();
-      long deadline = start + TimeUnit.SECONDS.toNanos(5);
+      long deadline = start + TimeUnit.SECONDS.toNanos(3);
       boolean writable = true;
       while (instrumenter.getWorkers() != 0 && System.nanoTime() < deadline) {
         if (writable) {
@@ -195,15 +324,16 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
 
   /**
    * Opens a connection that never makes a request, waits for the server to stop it by way of {@code stop}, and then
-   * plays a client that had not seen the GOAWAY and opens a request with a body.
+   * plays a client whose request with a body was already on its way.
    */
-  private void assertIdleStopEndsCleanly(Stop stop) throws Exception {
+  private void assertIdleStopEndsCleanly(Stop stop, boolean tls, int tailMillis) throws Exception {
     var handled = new AtomicInteger();
     HTTPHandler handler = (_, res) -> {
       handled.incrementAndGet();
       res.setStatus(200);
     };
-    var server = makeServer("http", handler, sniffListener()).withShutdownDuration(Duration.ofSeconds(10));
+    var server = makeServer(tls ? "https" : "http", handler, listener(tls));
+    server.withShutdownDuration(Duration.ofSeconds(10));
     if (stop == Stop.IdleExpiry) {
       server.withKeepAliveTimeoutDuration(Duration.ofSeconds(1));
     } else if (stop == Stop.MaxAge) {
@@ -212,7 +342,7 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
     server.start();
 
     Thread closer = null;
-    try (var sock = openH2CConnection(server.getActualPort())) {
+    try (var sock = open(server.getActualPort(), tls)) {
       sock.setSoTimeout(10_000);
       var in = sock.getInputStream();
 
@@ -223,8 +353,8 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
       }
       assertEquals(readGoaway(in), new int[]{0, 0x0});
 
-      // The client opens a request with a body and keeps uploading while the connection ends.
-      Ending ending = readToEndWhileSending(sock, 1, true, () -> {
+      // The client reads the end of the connection, and the request it had sent arrives at the server after that.
+      Ending ending = readToEndWhileSending(sock, 1, true, tailMillis, () -> {
       });
 
       assertNull(ending.readFailure(), "The connection did not end cleanly after the frames " + ending.frames());
@@ -242,23 +372,60 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
   }
 
   /**
+   * Waits until the server has released every connection worker, which it does after closing the connection's socket.
+   */
+  private void awaitNoWorkers(ThreadSafeCountingInstrumenter instrumenter, long timeoutMillis) throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+    while (instrumenter.getWorkers() != 0 && System.nanoTime() < deadline) {
+      Thread.sleep(10);
+    }
+    assertEquals(instrumenter.getWorkers(), 0);
+  }
+
+  /** A loopback listener on an OS-assigned port: TLS with ALPN, or cleartext that sniffs for the h2c preface. */
+  private HTTPListenerConfiguration listener(boolean tls) {
+    if (!tls) {
+      return sniffListener();
+    }
+
+    var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
+    return new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
+  }
+
+  /**
+   * Opens an HTTP/2 connection. Over TLS the tests need TLS 1.3, where a client that has read the server's
+   * close_notify can go on writing. With TLS 1.2 the client's own socket refuses to.
+   */
+  private Socket open(int port, boolean tls) throws Exception {
+    if (!tls) {
+      return openH2CConnection(port);
+    }
+
+    SSLSocket sock = openH2TLSConnection(port);
+    assertEquals(sock.getSession().getProtocol(), "TLSv1.3");
+    return sock;
+  }
+
+  /**
    * Plays a client that is still uploading when the connection ends. A second thread sends a DATA frame on
-   * {@code streamId} every millisecond, first opening the stream when {@code openStream} is set. This thread runs
-   * {@code trigger}, then reads frames until the connection ends. The upload goes on for a short while after that, the
-   * way bytes already on the way do on a real network, and those are the writes a server that closed without lingering
-   * answers with a reset.
+   * {@code streamId} every millisecond. This thread runs {@code trigger}, then reads frames until the connection ends,
+   * and the upload goes on for {@code tailMillis} after that, the way bytes already on the way do on a real network.
+   * Those are the writes a server that closed without lingering answers with a reset.
    *
+   * @param afterEnd When set, the upload starts only once the end of the connection has been read, and it opens the
+   *                 stream first. The server has sent everything by then, so the request can't be mistaken for one
+   *                 that arrived before the server stopped.
    * @return The frames read after {@code trigger}, apart from WINDOW_UPDATE, and the failure of either direction.
    */
-  private Ending readToEndWhileSending(Socket sock, int streamId, boolean openStream, Runnable trigger)
+  private Ending readToEndWhileSending(Socket sock, int streamId, boolean afterEnd, int tailMillis, Runnable trigger)
       throws Exception {
     var out = sock.getOutputStream();
     var in = sock.getInputStream();
     var stopAt = new AtomicLong(Long.MAX_VALUE);
     var writeFailure = new AtomicReference<IOException>();
-    Thread sender = Thread.ofPlatform().name("uploading client").start(() -> {
+    Thread sender = Thread.ofPlatform().name("uploading client").unstarted(() -> {
       try {
-        if (openStream) {
+        if (afterEnd) {
           writeFrameHeader(out, MINIMAL_HPACK_POST.length, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, streamId);
           out.write(MINIMAL_HPACK_POST);
           out.flush();
@@ -277,6 +444,9 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
         writeFailure.set(new IOException(e));
       }
     });
+    if (!afterEnd) {
+      sender.start();
+    }
 
     trigger.run();
 
@@ -320,7 +490,10 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
     }
 
     // The bytes still on their way when the connection ended.
-    stopAt.set(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(20));
+    stopAt.set(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(tailMillis));
+    if (afterEnd) {
+      sender.start();
+    }
     sender.join();
     return new Ending(frames, readFailure, writeFailure.get());
   }

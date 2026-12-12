@@ -8,6 +8,8 @@ import module java.base;
 import module org.lattejava.http;
 import module org.testng;
 
+import java.time.Duration;
+
 import org.lattejava.http.server.internal.h2.HTTP2Frame;
 import org.lattejava.http.server.internal.h2.HTTP2FrameWriter;
 import org.lattejava.http.server.internal.h2.HTTP2WriterThread;
@@ -102,6 +104,31 @@ public class HTTP2WriterCoalescingTest {
     assertEquals(out.flushes, 1, "Expected one flush for the batch of 5 frames; got [" + out.flushes + "]");
     // Sanity: all 5 frames hit the byte stream (9-byte header + 7-byte payload each = 16 bytes per frame).
     assertEquals(out.bytes.size(), 5 * 16, "Expected 5 frames × 16 bytes; got [" + out.bytes.size() + "]");
+  }
+
+  @Test(timeOut = 5_000)
+  public void join_reports_whether_writer_thread_ended() throws Exception {
+    // Use case: Joining the writer reports true when its thread was never started or has finished, and false when the
+    // wait runs out or is interrupted while the thread is still running.
+    var queue = new LinkedBlockingQueue<HTTP2Frame>(128);
+    var frameWriter = new HTTP2FrameWriter(new CountingOutputStream(), new byte[9 + 16384]);
+    var writerThread = new HTTP2WriterThread(frameWriter, new Thread(), queue);
+
+    // Never started.
+    assertTrue(writerThread.join(Duration.ofMillis(10)));
+
+    // Running, waiting for a frame.
+    writerThread.start();
+    assertFalse(writerThread.join(Duration.ofMillis(50)));
+
+    // An interrupted wait reports that the writer is still running and keeps the interrupt.
+    Thread.currentThread().interrupt();
+    assertFalse(writerThread.join(Duration.ofSeconds(4)));
+    assertTrue(Thread.interrupted());
+
+    // Stopped at the sentinel.
+    assertTrue(writerThread.requestStop());
+    assertTrue(writerThread.join(Duration.ofSeconds(4)));
   }
 
   @Test(timeOut = 5_000)
