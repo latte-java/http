@@ -112,7 +112,8 @@ public class HTTP2HandlerDelegate implements Runnable {
       // so the client receives the status code rather than a RST_STREAM(INTERNAL_ERROR).
       logger.log(Level.DEBUG, "h2 handler processing exception on stream [{0}]: [{1}]", stream.streamId(), e.getMessage());
       sendError(e.getStatus(), suppressBody);
-    } catch (Exception e) {
+    } catch (Throwable e) {
+      // Throwable, as on HTTP/1.1: an Error from the handler must still end the stream, or the client waits on it.
       if (stream.sendWindow().isClosed()) {
         // The stream was reset by either side, and RFC 9113 §5.4.2 forbids answering a reset with another RST_STREAM.
         // A failed read or write is what a reset causes, so it isn't a server error. Anything else is the handler's
@@ -152,8 +153,9 @@ public class HTTP2HandlerDelegate implements Runnable {
 
   /**
    * Answers a request whose handler failed. A response that isn't committed is replaced by an empty one with the given
-   * status and none of the headers, cookies or trailers the handler set. A committed response can't be changed, and neither can one that fails to be written, so the stream is reset
-   * with RST_STREAM(INTERNAL_ERROR) to tell the client the response is incomplete.
+   * status and none of the headers, cookies or trailers the handler set. A committed response can't be changed, and
+   * neither can one that fails to be written, so the stream is reset with RST_STREAM(INTERNAL_ERROR) to tell the client
+   * the response is incomplete.
    *
    * @param status       The status of the error response.
    * @param suppressBody Whether the request was a HEAD request.
@@ -167,7 +169,8 @@ public class HTTP2HandlerDelegate implements Runnable {
     if (!response.isCommitted()) {
       try {
         // Drop everything the handler set, as HTTP/1.1 does. The error response has no content, so a length or an
-        // encoding the handler set would be wrong (RFC 9113 §8.1.1), and a header it set for a success has no place here.
+        // encoding the handler set would be wrong (RFC 9113 §8.1.1), and a header it set for a success has no place
+        // here.
         response.reset();
         response.setStatus(status);
         var errorProtocol = new HTTP2OutputProtocol(response, stream, encoder, writer, connectionSendWindow, peerSettings);

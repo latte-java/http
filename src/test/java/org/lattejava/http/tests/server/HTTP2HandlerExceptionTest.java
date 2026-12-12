@@ -120,6 +120,28 @@ public class HTTP2HandlerExceptionTest extends BaseHTTP2RawTest {
   }
 
   @Test
+  public void unexpectedError_respondsAndCallsExceptionHandler() throws Exception {
+    // Use case: A handler that fails with an Error, not an Exception, is treated like any other unexpected failure: the
+    // unexpected exception handler gets it and the stream is answered with a server error, as on HTTP/1.1.
+    var thrown = new StackOverflowError("Too deep");
+    HTTPHandler handler = (_, _) -> {
+      throw thrown;
+    };
+
+    var observed = new AtomicReference<Throwable>();
+    try (var server = makeH2CServer(handler).withUnexpectedExceptionHandler(context -> observed.set(context.getThrowable())).start();
+         var socket = openH2CConnection(server.getActualPort())) {
+      Response response = get(socket, new HPACKDecoder(new HPACKDynamicTable(4096)), 1);
+
+      assertEquals(response.header(":status"), "500");
+      assertEquals(response.dataLength, 0);
+      assertTrue(response.endStream);
+      assertEquals(response.resetCode, -1);
+      assertSame(observed.get(), thrown);
+    }
+  }
+
+  @Test
   public void unexpectedException_afterResponseCommitted_resetsStream() throws Exception {
     // Use case: A handler that flushes part of its response and then throws has the exception reported to the
     // unexpected exception handler, and its stream is reset because the status can no longer change.
