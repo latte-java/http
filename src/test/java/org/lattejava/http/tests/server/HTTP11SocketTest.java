@@ -656,6 +656,13 @@ public class HTTP11SocketTest extends BaseSocketTest {
             Transfer-Encoding:\r
             Content-Length: 5\r
             \r
+            hello"""},
+        {"empty Content-Length alongside a valid Content-Length", """
+            POST / HTTP/1.1\r
+            Host: cyberdyne-systems.com\r
+            Content-Length:\r
+            Content-Length: 5\r
+            \r
             hello"""}
     };
   }
