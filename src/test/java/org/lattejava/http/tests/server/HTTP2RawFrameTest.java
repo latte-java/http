@@ -2975,7 +2975,7 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
 
       // Fill the stream's body pipe with the smallest frames, then end the body.
       writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, postWithContentLength(null));
-      for (int i = 0; i < 16; i++) {
+      for (int i = 0; i < HTTP2Stream.BODY_PIPE_CAPACITY; i++) {
         writeFrame(out, 0x0 /* DATA */, 0, 1, new byte[1]);
       }
       if (trailers) {
@@ -3023,7 +3023,7 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
 
       // Fill the stream's body pipe with the smallest frames, then end the body.
       writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, postWithContentLength(null));
-      for (int i = 0; i < 16; i++) {
+      for (int i = 0; i < HTTP2Stream.BODY_PIPE_CAPACITY; i++) {
         writeFrame(out, 0x0 /* DATA */, 0, 1, new byte[1]);
       }
       if (trailers) {

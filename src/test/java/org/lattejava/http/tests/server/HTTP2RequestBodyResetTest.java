@@ -8,6 +8,8 @@ import module java.base;
 import module org.lattejava.http;
 import module org.testng;
 
+import org.lattejava.http.server.internal.h2.HTTP2Stream;
+
 import static org.testng.Assert.*;
 
 /**
@@ -96,9 +98,9 @@ public class HTTP2RequestBodyResetTest extends BaseHTTP2RawTest {
       socket.setSoTimeout(5_000);
       var out = socket.getOutputStream();
 
-      // Fill the stream's body pipe, which holds 16 DATA frames, then reset the stream.
+      // Fill the stream's body pipe, then reset the stream.
       writePost(out, 1, -1);
-      for (int i = 0; i < 16; i++) {
+      for (int i = 0; i < HTTP2Stream.BODY_PIPE_CAPACITY; i++) {
         writeData(out, 1, 1, false);
       }
       writeRstStream(out, 1, CANCEL);

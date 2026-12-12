@@ -170,7 +170,7 @@ public class HTTP2HeaderFrameHandler {
       // END_STREAM-on-HEADERS is a client protocol violation; the data handler handles a missing pipe by ignoring per §6.1.
       request.setInputStream(EmptyHTTPInputStream.INSTANCE);
     } else {
-      ArrayBlockingQueue<byte[]> pipe = new ArrayBlockingQueue<>(16);
+      ArrayBlockingQueue<byte[]> pipe = new ArrayBlockingQueue<>(HTTP2Stream.BODY_PIPE_CAPACITY);
       stream.setPipe(pipe);
       HTTP2InputStream inputStream = new HTTP2InputStream(pipe);
       long maximumContentLength = HTTPTools.getMaxRequestBodySize(request.getContentType(), configuration.getMaxRequestBodySize());
@@ -251,7 +251,7 @@ public class HTTP2HeaderFrameHandler {
 
     // The handler has the same time to make room for the end of the body as it has for a DATA frame.
     long timeoutMs = configuration.getHTTP2Configuration().getHandlerReadTimeout().toMillis();
-    if (!stream.endBody(timeoutMs)) {
+    if (!stream.offerBody(HTTP2InputStream.eofSentinel(), timeoutMs)) {
       logger.log(Level.DEBUG, "h2 handler on stream [{0}] did not consume body within [{1}ms]; sending RST_STREAM(CANCEL)", stream.streamId(), timeoutMs);
       return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.CANCEL);
     }
