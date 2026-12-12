@@ -38,8 +38,8 @@ public class HTTP2Configuration {
   }
 
   /**
-   * @return The duration the reader waits for a handler to drain a DATA frame from its per-stream pipe before
-   *     cancelling the stream with RST_STREAM(CANCEL). Defaults to 10 seconds.
+   * @return The duration the reader waits for a handler to take a DATA frame, or the end of the body, from its
+   *     per-stream pipe before cancelling the stream with RST_STREAM(CANCEL). Defaults to 10 seconds.
    */
   public Duration getHandlerReadTimeout() {
     return handlerReadTimeout;
