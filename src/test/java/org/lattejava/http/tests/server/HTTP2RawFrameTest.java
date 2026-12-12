@@ -2947,6 +2947,173 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     }
   }
 
+  @Test(dataProvider = "trailersOrNot")
+  public void end_of_body_on_unread_full_pipe_cancels_stream(boolean trailers) throws Exception {
+    // Use case: The end of a request body arrives while the handler has left a full pipe of body data unread. After the
+    // handler read timeout the stream is cancelled, the handler's read fails, and the connection serves other streams.
+    var calls = new AtomicInteger();
+    var release = new CountDownLatch(1);
+    var outcome = new CompletableFuture<Object>();
+    HTTPHandler handler = (req, res) -> {
+      if (calls.incrementAndGet() == 1) {
+        release.await();
+        try {
+          outcome.complete(req.getInputStream().readAllBytes().length);
+        } catch (IOException e) {
+          outcome.complete(e);
+          throw e;
+        }
+      }
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener())
+        .withHTTP2(h2 -> h2.withHandlerReadTimeout(Duration.ofMillis(200))).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Fill the stream's body pipe with the smallest frames, then end the body.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, postWithContentLength(null));
+      for (int i = 0; i < HTTP2Stream.BODY_PIPE_CAPACITY; i++) {
+        writeFrame(out, 0x0 /* DATA */, 0, 1, new byte[1]);
+      }
+      if (trailers) {
+        writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, LITERAL_TRAILER);
+      } else {
+        writeFrame(out, 0x0 /* DATA */, 0x1 /* END_STREAM */, 1, new byte[0]);
+      }
+      out.flush();
+
+      // The stream is cancelled while its handler still has not read.
+      assertEquals(readUntilRstStream(in), 0x8 /* CANCEL */);
+
+      // The connection answers a PING and serves another stream.
+      assertPingAcked(sock);
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3, MINIMAL_HPACK_GET);
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 3);
+
+      // The handler's read of the cancelled body fails.
+      release.countDown();
+      assertTrue(outcome.get(5, TimeUnit.SECONDS) instanceof EOFException, String.valueOf(outcome.get()));
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test(dataProvider = "trailersOrNot")
+  public void end_of_body_on_full_pipe_is_delivered_once_handler_reads(boolean trailers) throws Exception {
+    // Use case: The end of a request body arrives while the body pipe is full, and the handler starts reading within
+    // the handler read timeout. The handler gets the whole body, and its trailers, and the response is sent.
+    var release = new CountDownLatch(1);
+    var bodyLength = new CompletableFuture<Integer>();
+    var trailer = new AtomicReference<String>();
+    HTTPHandler handler = (req, res) -> {
+      release.await();
+      int length = req.getInputStream().readAllBytes().length;
+      trailer.set(req.getTrailer("x-trailer"));
+      bodyLength.complete(length);
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+
+      // Fill the stream's body pipe with the smallest frames, then end the body.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, postWithContentLength(null));
+      for (int i = 0; i < HTTP2Stream.BODY_PIPE_CAPACITY; i++) {
+        writeFrame(out, 0x0 /* DATA */, 0, 1, new byte[1]);
+      }
+      if (trailers) {
+        writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, LITERAL_TRAILER);
+      } else {
+        writeFrame(out, 0x0 /* DATA */, 0x1 /* END_STREAM */, 1, new byte[0]);
+      }
+      out.flush();
+
+      // Give the end of the body time to reach the full pipe before the handler reads.
+      Thread.sleep(200);
+      release.countDown();
+
+      assertEquals(readUntilResponseHeaders(sock.getInputStream()), 1);
+      assertEquals(bodyLength.get(5, TimeUnit.SECONDS), Integer.valueOf(16));
+      assertEquals(trailer.get(), trailers ? "v" : null);
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @DataProvider
+  public Object[][] declaredLengths() {
+    return new Object[][]{
+        {"5"},
+        {null}
+    };
+  }
+
+  @Test(dataProvider = "declaredLengths")
+  public void body_ended_by_trailers_is_delivered(String contentLength) throws Exception {
+    // Use case: A request body that ends with trailers reaches the handler whole, with its trailers, when its length
+    // matches the declared content-length and when no content-length was declared.
+    var bodyLength = new CompletableFuture<Integer>();
+    var trailer = new CompletableFuture<String>();
+    HTTPHandler handler = (req, res) -> {
+      bodyLength.complete(req.getInputStream().readAllBytes().length);
+      trailer.complete(req.getTrailer("x-trailer"));
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, postWithContentLength(contentLength));
+      writeFrame(out, 0x0 /* DATA */, 0, 1, new byte[5]);
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, LITERAL_TRAILER);
+      out.flush();
+
+      assertEquals(readUntilResponseHeaders(sock.getInputStream()), 1);
+      assertEquals(bodyLength.get(5, TimeUnit.SECONDS), Integer.valueOf(5));
+      assertEquals(trailer.get(5, TimeUnit.SECONDS), "v");
+    }
+  }
+
+  @Test
+  public void short_body_ended_by_trailers_is_reset() throws Exception {
+    // Use case: A request that ends with trailers after fewer body bytes than its content-length declares is malformed.
+    // The stream is reset with PROTOCOL_ERROR, the handler's read fails without the trailers, and the connection keeps
+    // serving.
+    var outcome = new CompletableFuture<Object>();
+    var trailer = new AtomicReference<String>();
+    HTTPHandler handler = (req, res) -> {
+      try {
+        outcome.complete(req.getInputStream().readAllBytes().length);
+      } catch (IOException e) {
+        trailer.set(req.getTrailer("x-trailer"));
+        outcome.complete(e);
+        throw e;
+      }
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+
+      // Declare a length, send less, and end the stream with trailers.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, postWithContentLength("10"));
+      writeFrame(out, 0x0 /* DATA */, 0, 1, new byte[5]);
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, LITERAL_TRAILER);
+      out.flush();
+
+      assertEquals(readUntilRstStream(sock.getInputStream()), 0x1 /* PROTOCOL_ERROR */);
+      assertTrue(outcome.get(5, TimeUnit.SECONDS) instanceof EOFException, String.valueOf(outcome.get()));
+      assertNull(trailer.get());
+      assertPingAcked(sock);
+    }
+  }
+
   @Test
   public void settings_ack_as_first_client_frame_triggers_protocol_error() throws Exception {
     // Use case: A client whose first frame after the preface is a SETTINGS ACK instead of its SETTINGS gets a
