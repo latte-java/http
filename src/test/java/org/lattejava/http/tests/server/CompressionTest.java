@@ -902,35 +902,40 @@ public class CompressionTest extends BaseTest {
     }
   }
 
-  @DataProvider
-  public Object[][] contentEncodings() {
-    return new Object[][]{
-        {HTTPValues.ContentEncodings.Deflate},
-        {HTTPValues.ContentEncodings.Gzip}
-    };
-  }
-
-  @Test(dataProvider = "contentEncodings")
+  @Test(dataProvider = "contentEncoding")
   public void emptyChunkedCompressedRequestBody(String contentEncoding) throws Exception {
-    // Use case: A chunked request that names a content encoding and carries no body bytes has nothing to decode, so the
-    // handler reads an empty body without an error. HTTP/2 does the same for a body with no content-length.
-    var bodyLength = new AtomicInteger(-1);
+    // Use case: A chunked request with no body bytes has nothing to decode, whichever content encodings it names, so
+    // the handler reads an empty body without an error and the keep-alive connection serves the next request. HTTP/2
+    // does the same for a body with no content-length.
+    List<Integer> bodyLengths = Collections.synchronizedList(new ArrayList<>());
     HTTPHandler handler = (req, res) -> {
-      bodyLength.set(req.getInputStream().readAllBytes().length);
+      bodyLengths.add(req.getInputStream().readAllBytes().length);
       res.setStatus(200);
     };
 
-    try (var client = makeClient("http", null); var ignore = makeServer("http", handler).start()) {
-      var response = client.send(
-          HttpRequest.newBuilder()
-                     .uri(makeURI("http", ""))
-                     .header(HTTPValues.Headers.ContentEncoding, contentEncoding)
-                     .header(HTTPValues.Headers.ContentType, "application/octet-stream")
-                     .POST(HttpRequest.BodyPublishers.ofInputStream(InputStream::nullInputStream))
-                     .build(),
-          _ -> HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8));
-      assertEquals(response.statusCode(), 200);
-      assertEquals(bodyLength.get(), 0);
+    String requests = """
+        POST / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        {contentEncoding}Transfer-Encoding: chunked\r
+        \r
+        0\r
+        \r
+        GET / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        \r
+        """.replace("{contentEncoding}", contentEncoding.isEmpty() ? "" : "Content-Encoding: " + contentEncoding + "\r\n");
+
+    try (var ignore = makeServer("http", handler).withSendDateHeader(false).start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(5_000);
+
+      // Send the request with the empty body and the next request in one write.
+      socket.getOutputStream().write(requests.getBytes(StandardCharsets.UTF_8));
+
+      // Both requests are answered.
+      String expected = KeepAliveOK + KeepAliveOK;
+      byte[] actual = socket.getInputStream().readNBytes(expected.getBytes(StandardCharsets.UTF_8).length);
+      assertEquals(new String(actual, StandardCharsets.UTF_8), expected);
+      assertEquals(new ArrayList<>(bodyLengths), List.of(0, 0));
     }
   }
 

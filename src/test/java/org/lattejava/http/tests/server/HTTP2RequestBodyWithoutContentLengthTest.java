@@ -58,20 +58,12 @@ public class HTTP2RequestBodyWithoutContentLengthTest extends BaseHTTP2RawTest {
     assertEquals(exchange.status, "200");
   }
 
-  @DataProvider
-  public Object[][] contentEncodings() {
-    return new Object[][]{
-        {HTTPValues.ContentEncodings.Deflate},
-        {HTTPValues.ContentEncodings.Gzip}
-    };
-  }
-
-  @Test(dataProvider = "contentEncodings")
+  @Test(dataProvider = "contentEncoding")
   public void empty_encoded_body_without_content_length_is_empty(String contentEncoding) throws Exception {
-    // Use case: A request that names a content encoding, has no content-length header and ends with an empty DATA
-    // frame has nothing to decode, so the handler reads an empty body without an error.
-    var exchange = post(new byte[0], HTTP2RequestBodyWithoutContentLengthTest::readText, null,
-        "content-encoding", contentEncoding);
+    // Use case: A request that has no content-length header and ends with an empty DATA frame has nothing to decode,
+    // whichever content encodings it names, so the handler reads an empty body without an error.
+    String[] headers = contentEncoding.isEmpty() ? new String[0] : new String[]{"content-encoding", contentEncoding};
+    var exchange = post(new byte[0], HTTP2RequestBodyWithoutContentLengthTest::readText, null, headers);
 
     assertEquals(exchange.outcome, "");
     assertEquals(exchange.status, "200");
