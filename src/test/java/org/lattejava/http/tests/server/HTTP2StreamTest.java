@@ -30,8 +30,6 @@ public class HTTP2StreamTest {
         Thread thread = Thread.ofPlatform().start(() -> {
           if (stream.state() == HTTP2Stream.State.CLOSED) {
             stream.close();
-          } else {
-            stream.deregister();
           }
         });
         handlerThread.set(thread);
