@@ -18,21 +18,44 @@ package org.lattejava.http.util;
 import static org.lattejava.http.util.HTTPTools.*;
 
 /**
- * Finite state machine parser for the start-line (request line) of an HTTP/1.1 request. The header block is parsed
- * separately by {@link HTTPFieldParser}.
+ * Finite state machine parser for the start-line (request line) of an HTTP/1.1 request, and for the empty lines a
+ * client may send before it. The header block is parsed separately by {@link HTTPFieldParser}.
  *
  * @author Brian Pontarelli
  */
 public enum RequestPreambleState {
   /**
    * The initial state. The method must have at least one token character, so a request line that starts with anything
-   * else (including SP) is rejected.
+   * else (including SP) is rejected. The one exception is a CR, which starts an empty line before the request line.
    */
   RequestMethodStart {
     @Override
     public RequestPreambleState next(byte ch) {
       if (HTTPTools.isTokenCharacter(ch)) {
         return RequestMethod;
+      } else if (ch == '\r') {
+        return RequestEmptyLineCR;
+      }
+
+      throw makeParseException(ch, this);
+    }
+
+    @Override
+    public boolean store() {
+      return false;
+    }
+  },
+
+  /**
+   * The CR of an empty line before the request line (RFC 9112 §2.2). Only the LF that completes the empty line is
+   * accepted, and the parser then waits for the request line again. The number of empty lines is limited by
+   * {@link HTTPTools#parseRequestPreamble}.
+   */
+  RequestEmptyLineCR {
+    @Override
+    public RequestPreambleState next(byte ch) {
+      if (ch == '\n') {
+        return RequestMethodStart;
       }
 
       throw makeParseException(ch, this);
