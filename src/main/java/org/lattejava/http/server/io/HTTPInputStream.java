@@ -17,6 +17,7 @@ package org.lattejava.http.server.io;
 
 import java.io.*;
 import java.lang.System.Logger.Level;
+import java.util.*;
 import java.util.zip.*;
 
 import org.lattejava.http.*;
@@ -294,17 +295,16 @@ public class HTTPInputStream extends InputStream {
       // The request may contain more than one value, apply in reverse order.
       // - These are both using the default 512 buffer size.
       // - A body with no bytes at all is an empty body, whatever Content-Encoding it names. Nothing was encoded, so
-      //   there is nothing to decode, and the decoders would fail on the missing header. Jetty, Netty, Apache httpd,
-      //   ASP.NET Core and Envoy read it the same way.
-      java.util.List<String> contentEncodings = request.getContentEncodings();
+      //   there is nothing to decode, and the decoders would fail on the missing header.
+      List<String> contentEncodings = request.getContentEncodings();
       if (!contentEncodings.isEmpty()) {
-        var peekable = new java.io.PushbackInputStream(delegate, 1);
-        int first = peekable.read();
-        if (first == -1) {
-          contentEncodings = java.util.List.of();
+        if (delegate.read(b1) == -1) {
+          contentEncodings = List.of();
         } else {
-          peekable.unread(first);
-          delegate = peekable;
+          // The instrumenter is null because the connection's stream already counted this byte.
+          var peeked = new PushbackInputStream(delegate, null);
+          peeked.push(b1, 0, 1);
+          delegate = peeked;
         }
       }
 
