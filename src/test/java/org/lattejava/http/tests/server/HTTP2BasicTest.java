@@ -261,11 +261,12 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
     // Use case: A handler answers without reading a request body larger than the stream's flow-control window. The
     // client gets the response instead of waiting for window that never comes, and the connection serves another request.
     HTTPHandler handler = (_, res) -> res.setStatus(401);
+    var instrumenter = new CountingInstrumenter();
 
     var certChain = new java.security.cert.Certificate[]{certificate, intermediateCertificate};
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0, certChain, keyPair.getPrivate());
 
-    try (var server = makeServer("https", handler, listener).start();
+    try (var server = makeServer("https", handler, listener).withInstrumenter(instrumenter).start();
          var client = HttpClient.newBuilder()
                                 .sslContext(SecurityTools.clientContext(rootCertificate))
                                 .version(HttpClient.Version.HTTP_2)
@@ -284,6 +285,7 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
       resp = client.send(request, HttpResponse.BodyHandlers.discarding());
       assertEquals(resp.statusCode(), 401);
       assertEquals(resp.version(), HttpClient.Version.HTTP_2);
+      assertEquals(instrumenter.getConnections(), 1);
     }
   }
 
