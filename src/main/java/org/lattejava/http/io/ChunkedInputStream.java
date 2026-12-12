@@ -60,9 +60,11 @@ public class ChunkedInputStream extends InputStream {
 
   private int chunkSize;
 
-  private int metadataBytes;
+  private long extensionBytes;
 
   private ChunkedBodyState state = ChunkedBodyState.ChunkSize;
+
+  private long trailerBytes;
 
   private Map<String, List<String>> trailers;
 
@@ -83,12 +85,14 @@ public class ChunkedInputStream extends InputStream {
    * @param delegate        The stream to read the chunked body from.
    * @param bufferSize      The size of the read buffer.
    * @param maxChunkSize    The maximum size of a single chunk.
-   * @param maxMetadataSize The maximum number of bytes of chunk extensions and trailer section combined, across the
-   *                        whole body, or -1 for no limit. Neither counts toward the body size, so this keeps them from
-   *                        growing without bound. Exceeding it in a chunk extension throws a
-   *                        {@link ContentTooLargeException}, since extensions are part of the body, and exceeding it in
-   *                        the trailer section throws a {@link RequestHeadersTooLargeException}, since trailers are
-   *                        fields.
+   * @param maxMetadataSize The limit in bytes on chunk extensions and on the trailer section, or -1 for no limit.
+   *                        Neither counts toward the body size, so this keeps them from growing without bound. The
+   *                        extension on a single chunk may not be larger than this. Across chunks, the extension bytes
+   *                        may run at most this far ahead of the data bytes: each byte of chunk data pays for one
+   *                        extension byte, and the extension bytes left unpaid carry over to the next chunk. Going
+   *                        over throws a {@link ContentTooLargeException}, since extensions are part of the body. The
+   *                        trailer section has its own total of this size, and going over it throws a
+   *                        {@link RequestHeadersTooLargeException}, since trailers are fields.
    */
   public ChunkedInputStream(PushbackInputStream delegate, int bufferSize, int maxChunkSize, int maxMetadataSize) {
     this.delegate = delegate;
@@ -178,6 +182,10 @@ public class ChunkedInputStream extends InputStream {
           chunkBytesRemaining = chunkSize;
           headerSizeHex.delete(0, headerSizeHex.length());
 
+          // Each byte of data in this chunk pays for one extension byte. Whatever is left unpaid carries over to the
+          // next chunk. A chunk with more data than extension bytes owed doesn't earn credit toward later extensions.
+          extensionBytes = Math.max(0, extensionBytes - chunkSize);
+
           // A chunk size of 0 indicates this is the terminating chunk. Parse the trailer section directly from our own
           // buffer (feeding the shared field parser and reloading from the delegate as needed).
           if (chunkSize == 0) {
@@ -195,8 +203,8 @@ public class ChunkedInputStream extends InputStream {
         } else {
           // Nothing to do, continue to the next state. Chunk extensions are parsed and discarded, but they still count
           // toward the metadata limit so an endless extension can't hold the request open.
-          if (ChunkExtensionStates.contains(nextState)) {
-            countMetadataBytes(1, false);
+          if (maxMetadataSize != -1 && ChunkExtensionStates.contains(nextState)) {
+            countExtensionByte();
           }
 
           state = nextState;
@@ -243,6 +251,22 @@ public class ChunkedInputStream extends InputStream {
     trailers.computeIfAbsent(lower, _ -> new ArrayList<>()).add(value);
   }
 
+  private void countExtensionByte() {
+    extensionBytes++;
+    if (extensionBytes > maxMetadataSize) {
+      String detailedMessage = "The chunk extensions in a chunked request body are too large for the amount of body data received. Extension bytes may run ahead of body data bytes by at most [" + maxMetadataSize + "] bytes.";
+      throw new ContentTooLargeException(maxMetadataSize, detailedMessage);
+    }
+  }
+
+  private void countTrailerBytes(int count) {
+    trailerBytes += count;
+    if (trailerBytes > maxMetadataSize) {
+      String detailedMessage = "The maximum size of the trailer section in a chunked request body has been exceeded. The maximum size is [" + maxMetadataSize + "] bytes.";
+      throw new RequestHeadersTooLargeException(maxMetadataSize, detailedMessage);
+    }
+  }
+
   private void parseTrailers() throws IOException {
     // RFC 9112 §7.1.2: trailer-fields use the same syntax as header-fields. Feed the shared parser from our own buffer,
     // reloading from the delegate when it drains, until the bare CRLF that ends the trailer section.
@@ -260,22 +284,13 @@ public class ChunkedInputStream extends InputStream {
 
       int consumed = parser.feed(buffer, bufferIndex, bufferLength - bufferIndex, consumer);
       bufferIndex += consumed;
-      countMetadataBytes(consumed, true);
+      if (maxMetadataSize != -1) {
+        countTrailerBytes(consumed);
+      }
     }
 
     // Anything past the trailer section's terminating CRLF belongs to the next message; push it back to the delegate.
     pushBackOverReadBytes();
-  }
-
-  private void countMetadataBytes(int count, boolean trailers) {
-    metadataBytes += count;
-    if (maxMetadataSize != -1 && metadataBytes > maxMetadataSize) {
-      String detailedMessage = "The maximum size of the chunk extensions and trailers in a chunked request body has been exceeded. The maximum size is [" + maxMetadataSize + "] bytes.";
-      if (trailers) {
-        throw new RequestHeadersTooLargeException(maxMetadataSize, detailedMessage);
-      }
-      throw new ContentTooLargeException(maxMetadataSize, detailedMessage);
-    }
   }
 
   private void pushBackOverReadBytes() {
