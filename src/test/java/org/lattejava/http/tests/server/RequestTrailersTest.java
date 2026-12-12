@@ -162,20 +162,11 @@ public class RequestTrailersTest extends BaseSocketTest {
         \r
         """;
 
-    var server = makeServer("http", (req, res) -> res.setStatus(200))
-        .withMaxRequestHeaderSize(1024)
-        .withSendDateHeader(false);
-    try (HTTPServer ignore = server.start();
-         Socket socket = makeClientSocket("http")) {
-      socket.setSoTimeout((int) ClientTimeout.toMillis());
+    AtomicInteger handled = new AtomicInteger();
 
-      // Send both requests up front so the second one is waiting behind the unread body of the first.
-      socket.getOutputStream().write((request + request).getBytes(StandardCharsets.US_ASCII));
-      socket.getOutputStream().flush();
-
-      assertEquals(readResponseHead(socket.getInputStream()), expectedResponse, "First response");
-      assertEquals(readResponseHead(socket.getInputStream()), expectedResponse, "Second response");
-    }
+    List<String> responses = sendTwiceToHandlerThatIgnoresBody(request, handled);
+    assertEquals(responses, List.of(expectedResponse, expectedResponse));
+    assertEquals(handled.get(), 2);
   }
 
   @Test
@@ -245,35 +236,18 @@ public class RequestTrailersTest extends BaseSocketTest {
         Transfer-Encoding: chunked\r
         \r
         """ + smallChunksWithLargeExtensions();
+    String firstResponse = """
+        HTTP/1.1 200 \r
+        connection: keep-alive\r
+        content-length: 0\r
+        \r
+        """;
     AtomicInteger handled = new AtomicInteger();
-    HTTPHandler handler = (req, res) -> {
-      handled.incrementAndGet();
-      res.setStatus(200);
-    };
 
-    var server = makeServer("http", handler)
-        .withMaxRequestHeaderSize(1024)
-        .withSendDateHeader(false);
-    try (HTTPServer ignore = server.start();
-         Socket socket = makeClientSocket("http")) {
-      socket.setSoTimeout((int) ClientTimeout.toMillis());
-
-      // Send both requests up front so the second one is waiting behind the unread body of the first.
-      socket.getOutputStream().write((request + request).getBytes(StandardCharsets.US_ASCII));
-      socket.getOutputStream().flush();
-
-      // The first response was written before the server discarded the body.
-      assertEquals(readResponseHead(socket.getInputStream()), """
-          HTTP/1.1 200 \r
-          connection: keep-alive\r
-          content-length: 0\r
-          \r
-          """, "First response");
-
-      // The connection ends with no second response.
-      assertEquals(readResponseHead(socket.getInputStream()), "", "Second response");
-    }
-
+    // The first response was written before the server discarded the body. The connection then ends with no second
+    // response.
+    List<String> responses = sendTwiceToHandlerThatIgnoresBody(request, handled);
+    assertEquals(responses, List.of(firstResponse, ""));
     assertEquals(handled.get(), 1);
   }
 
@@ -304,9 +278,9 @@ public class RequestTrailersTest extends BaseSocketTest {
   @Test(dataProvider = "requestHeaderSizes")
   public void chunked_request_extension_limit_is_request_header_limit(Integer maxRequestHeaderSize, String expectedResponse,
                                                                       String expectedBody) throws Exception {
-    // Use case: The limit on chunk extensions follows the request header limit. A chunk extension larger than the
-    // default limit is rejected with 413 by default, and accepted when the limit is raised past it or turned off.
-    String extension = ";name=" + "a".repeat(130 * 1024);
+    // Use case: The limit on chunk extensions follows the request header limit. A chunk extension one byte larger than
+    // the default limit is rejected with 413 by default, and accepted when the limit is raised past it or turned off.
+    String extension = ";name=" + "a".repeat(128 * 1024 - 5);
     String request = """
         POST /upload HTTP/1.1\r
         Host: cyberdyne-systems.com\r
@@ -347,6 +321,36 @@ public class RequestTrailersTest extends BaseSocketTest {
   private String chunksWithExtension(byte[] body) throws IOException {
     String extension = ";digest=" + "0123456789abcdef".repeat(4);
     return new String(chunkEncode(body, 256, extension), StandardCharsets.US_ASCII);
+  }
+
+  /**
+   * Sends the request twice on one connection to a server whose handler answers without reading the body, and whose
+   * request header limit is small. Both requests are written up front, so the second one is waiting behind the unread
+   * body of the first.
+   *
+   * @param request The request to send twice.
+   * @param handled Counts the requests that reach the handler.
+   * @return The two response heads in order. A response the server never sent is an empty string.
+   */
+  private List<String> sendTwiceToHandlerThatIgnoresBody(String request, AtomicInteger handled) throws Exception {
+    HTTPHandler handler = (req, res) -> {
+      handled.incrementAndGet();
+      res.setStatus(200);
+    };
+
+    var server = makeServer("http", handler)
+        .withMaxRequestHeaderSize(1024)
+        .withSendDateHeader(false);
+    try (HTTPServer ignore = server.start();
+         Socket socket = makeClientSocket("http")) {
+      socket.setSoTimeout((int) ClientTimeout.toMillis());
+      socket.getOutputStream().write((request + request).getBytes(StandardCharsets.US_ASCII));
+      socket.getOutputStream().flush();
+
+      String first = readResponseHead(socket.getInputStream());
+      String second = readResponseHead(socket.getInputStream());
+      return List.of(first, second);
+    }
   }
 
   /**

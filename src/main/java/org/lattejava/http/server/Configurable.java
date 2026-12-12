@@ -243,12 +243,11 @@ public interface Configurable<T extends Configurable<T>> {
    * request headers, essentially everything except the request body. If this maximum limit is exceeded, the connection
    * will be closed. Defaults to 128 Kilobytes.
    * <p>
-   * The same limit also bounds the extra data a chunked request body can carry, separate from the request header. The
-   * extension on a single chunk may not be larger than this limit. Across chunks, the extension bytes may run at most
-   * this far ahead of the body data bytes: each byte of chunk data pays for one extension byte, and the extension bytes
-   * left unpaid carry over to the next chunk. So a small extension on every chunk of a long body is accepted, and small
-   * chunks that each carry a large extension are not. A body that goes over in a chunk extension is answered with a
-   * 413. The trailer section has its own total of this size, and a body that goes over it is answered with a 431.
+   * The same limit also applies, separately from the request header, to the extra data in a chunked request body. A
+   * chunk extension may not be larger than this limit, and across the body the extension bytes may not outrun the body
+   * data by more than this limit. So a small extension on every chunk of a long body is accepted, and small chunks
+   * that each carry a large extension are not. Going over is answered with a 413. The trailer section has its own
+   * limit of this size, and going over it is answered with a 431.
    * <p>
    * Set this to -1 to disable this limitation.
    *

@@ -60,13 +60,13 @@ public class ChunkedInputStream extends InputStream {
 
   private int chunkSize;
 
-  private long extensionBytes;
-
   private ChunkedBodyState state = ChunkedBodyState.ChunkSize;
 
   private long trailerBytes;
 
   private Map<String, List<String>> trailers;
+
+  private long unpaidExtensionBytes;
 
   /**
    * Creates a chunked input stream with no limit on the size of chunk extensions and trailers.
@@ -89,9 +89,10 @@ public class ChunkedInputStream extends InputStream {
    *                        Neither counts toward the body size, so this keeps them from growing without bound. The
    *                        extension on a single chunk may not be larger than this. Across chunks, the extension bytes
    *                        may run at most this far ahead of the data bytes: each byte of chunk data pays for one
-   *                        extension byte, and the extension bytes left unpaid carry over to the next chunk. Going
-   *                        over throws a {@link ContentTooLargeException}, since extensions are part of the body. The
-   *                        trailer section has its own total of this size, and going over it throws a
+   *                        extension byte, and the extension bytes left unpaid carry over to the next chunk. Chunk
+   *                        data beyond what is unpaid isn't kept as credit for later chunks. Going over throws a
+   *                        {@link ContentTooLargeException}, since extensions are part of the body. The trailer
+   *                        section has its own total of this size, and going over it throws a
    *                        {@link RequestHeadersTooLargeException}, since trailers are fields.
    */
   public ChunkedInputStream(PushbackInputStream delegate, int bufferSize, int maxChunkSize, int maxMetadataSize) {
@@ -184,7 +185,7 @@ public class ChunkedInputStream extends InputStream {
 
           // Each byte of data in this chunk pays for one extension byte. Whatever is left unpaid carries over to the
           // next chunk. A chunk with more data than extension bytes owed doesn't earn credit toward later extensions.
-          extensionBytes = Math.max(0, extensionBytes - chunkSize);
+          unpaidExtensionBytes = Math.max(0, unpaidExtensionBytes - chunkSize);
 
           // A chunk size of 0 indicates this is the terminating chunk. Parse the trailer section directly from our own
           // buffer (feeding the shared field parser and reloading from the delegate as needed).
@@ -252,8 +253,8 @@ public class ChunkedInputStream extends InputStream {
   }
 
   private void countExtensionByte() {
-    extensionBytes++;
-    if (extensionBytes > maxMetadataSize) {
+    unpaidExtensionBytes++;
+    if (unpaidExtensionBytes > maxMetadataSize) {
       String detailedMessage = "The chunk extensions in a chunked request body are too large for the amount of body data received. Extension bytes may run ahead of body data bytes by at most [" + maxMetadataSize + "] bytes.";
       throw new ContentTooLargeException(maxMetadataSize, detailedMessage);
     }
