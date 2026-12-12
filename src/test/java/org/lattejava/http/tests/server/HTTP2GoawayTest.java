@@ -604,23 +604,4 @@ public class HTTP2GoawayTest extends BaseHTTP2RawTest {
     assertEquals(rstStreamCode, 0x7 /* REFUSED_STREAM */);
     assertEquals(credit, (long) frames * frameSize);
   }
-
-  /**
-   * Waits until a handler that writes without pause has stopped making progress and its thread is parked, which is the
-   * handler waiting on a full writer queue because the client isn't reading.
-   */
-  private void awaitStalled(AtomicReference<Thread> handlerThread, AtomicLong written) throws InterruptedException {
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-    long last = -1;
-    while (true) {
-      assertTrue(System.nanoTime() < deadline, "The handler never stalled, it wrote [" + written.get() + "] bytes");
-      long current = written.get();
-      Thread thread = handlerThread.get();
-      if (current > 0 && current == last && thread.getState() == Thread.State.WAITING) {
-        return;
-      }
-      last = current;
-      Thread.sleep(500);
-    }
-  }
 }

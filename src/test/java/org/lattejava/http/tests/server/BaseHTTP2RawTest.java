@@ -47,6 +47,25 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
   }
 
   /**
+   * Waits until a handler that writes without pause has stopped making progress and its thread is parked, which is the
+   * handler waiting on a full writer queue because the client isn't reading.
+   */
+  protected static void awaitStalled(AtomicReference<Thread> handlerThread, AtomicLong written) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    long last = -1;
+    while (true) {
+      assertTrue(System.nanoTime() < deadline, "The handler never stalled, it wrote [" + written.get() + "] bytes");
+      long current = written.get();
+      Thread thread = handlerThread.get();
+      if (current > 0 && current == last && thread.getState() == Thread.State.WAITING) {
+        return;
+      }
+      last = current;
+      Thread.sleep(500);
+    }
+  }
+
+  /**
    * Builds an HPACK fragment that is small on the wire and large once decoded: one long literal added to the dynamic
    * table followed by many one-byte references to it. Append it to a header block to push the decoded header list past
    * the server's limit while the block itself stays under it.
