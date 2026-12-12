@@ -170,7 +170,7 @@ public class HTTP2HeaderFrameHandler {
       // END_STREAM-on-HEADERS is a client protocol violation; the data handler handles a missing pipe by ignoring per §6.1.
       request.setInputStream(EmptyHTTPInputStream.INSTANCE);
     } else {
-      ArrayBlockingQueue<byte[]> pipe = new ArrayBlockingQueue<>(16);
+      ArrayBlockingQueue<byte[]> pipe = new ArrayBlockingQueue<>(HTTP2Stream.BODY_PIPE_CAPACITY);
       stream.setPipe(pipe);
       HTTP2InputStream inputStream = new HTTP2InputStream(pipe);
       long maximumContentLength = HTTPTools.getMaxRequestBodySize(request.getContentType(), configuration.getMaxRequestBodySize());
@@ -233,6 +233,12 @@ public class HTTP2HeaderFrameHandler {
       return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
     }
 
+    // RFC 9113 §8.1.1 — a request whose content-length doesn't equal the total DATA length is malformed, whichever
+    // frame ends the stream.
+    if (!stream.dataLengthMatches()) {
+      return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
+    }
+
     // Deliver trailers to the same HTTPRequest the handler is processing, then signal EOF on the body pipe so the
     // handler unblocks from any pending read. Trailers MUST be set before the EOF sentinel so the handler that
     // reads-then-getTrailer sees a populated trailer map.
@@ -242,14 +248,14 @@ public class HTTP2HeaderFrameHandler {
         request.addTrailer(field.name(), field.value());
       }
     }
-    BlockingQueue<byte[]> pipe = stream.pipe();
-    if (pipe != null) {
-      try {
-        pipe.put(HTTP2InputStream.eofSentinel());
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
+
+    // The handler has the same time to make room for the end of the body as it has for a DATA frame.
+    long timeoutMs = configuration.getHTTP2Configuration().getHandlerReadTimeout().toMillis();
+    if (!stream.offerBody(HTTP2InputStream.eofSentinel(), timeoutMs)) {
+      logger.log(Level.DEBUG, "h2 handler on stream [{0}] did not consume body within [{1}ms]; sending RST_STREAM(CANCEL)", stream.streamId(), timeoutMs);
+      return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.CANCEL);
     }
+
     try {
       stream.applyEvent(HTTP2Stream.Event.RECV_HEADERS_END_STREAM);
     } catch (IllegalStateException e) {

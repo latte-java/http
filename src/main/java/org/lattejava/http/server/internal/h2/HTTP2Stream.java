@@ -16,6 +16,11 @@ import module org.lattejava.http;
  * @author Daniel DeGroff
  */
 public class HTTP2Stream implements HTTP2FrameHandler {
+  /**
+   * The number of DATA frames a stream's body pipe holds for a handler that has not read them yet.
+   */
+  public static final int BODY_PIPE_CAPACITY = 16;
+
   private final HTTP2StreamFrameHandlers handlers;
 
   private final HTTP2Window receiveWindow;
@@ -175,6 +180,30 @@ public class HTTP2Stream implements HTTP2FrameHandler {
    */
   public void deregisterReset() {
     registry.reset(streamId);
+  }
+
+  /**
+   * Hands a piece of the request body, or the marker for its end, to the handler, waiting up to {@code timeoutMillis}
+   * for room in the body pipe. The wait is bounded because the caller is the connection's reader thread: a handler that
+   * never reads its body must not hold up every other stream on the connection.
+   *
+   * @param chunk         The data of a DATA frame, or {@link HTTP2InputStream#eofSentinel()} for the end of the body.
+   * @param timeoutMillis How long to wait for the handler to make room, in milliseconds.
+   * @return False when the handler made no room in time, and the caller must reset the stream. True otherwise,
+   *     including when the reader was interrupted because the connection is closing.
+   */
+  public boolean offerBody(byte[] chunk, long timeoutMillis) {
+    BlockingQueue<byte[]> pipe = this.pipe;
+    if (pipe == null) {
+      return true;
+    }
+
+    try {
+      return pipe.offer(chunk, timeoutMillis, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return true;
+    }
   }
 
   /**

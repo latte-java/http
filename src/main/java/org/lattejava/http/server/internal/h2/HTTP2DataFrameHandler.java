@@ -30,8 +30,7 @@ public class HTTP2DataFrameHandler {
   }
 
   public HTTP2Result handle(HTTP2Stream stream, HTTP2Frame.DataFrame frame) {
-    BlockingQueue<byte[]> pipe = stream.pipe();
-    if (pipe == null) {
+    if (stream.pipe() == null) {
       // DATA after END_STREAM-on-HEADERS while OPEN is impossible, but defensive: ignore per §6.1.
       return HTTP2Result.OK;
     }
@@ -49,18 +48,13 @@ public class HTTP2DataFrameHandler {
       }
 
       if (frame.data().length > 0) {
-        try {
-          long timeoutMs = http2Configuration.getHandlerReadTimeout().toMillis();
-          if (!pipe.offer(frame.data(), timeoutMs, TimeUnit.MILLISECONDS)) {
-            // RFC 9113 §5.2 flow control is the intended back-pressure mechanism — but if a handler is not consuming
-            // its body at all (stuck or buggy), the per-stream pipe fills and blocking the reader thread would freeze
-            // every other stream on this connection. Cancel the offending stream instead.
-            logger.log(Level.DEBUG, "h2 handler on stream [{0}] did not consume body within [{1}ms]; sending RST_STREAM(CANCEL)", stream.streamId(), timeoutMs);
-            return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.CANCEL);
-          }
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-          return HTTP2Result.OK;
+        long timeoutMs = http2Configuration.getHandlerReadTimeout().toMillis();
+        if (!stream.offerBody(frame.data(), timeoutMs)) {
+          // RFC 9113 §5.2 flow control is the intended back-pressure mechanism — but if a handler is not consuming
+          // its body at all (stuck or buggy), the per-stream pipe fills and blocking the reader thread would freeze
+          // every other stream on this connection. Cancel the offending stream instead.
+          logger.log(Level.DEBUG, "h2 handler on stream [{0}] did not consume body within [{1}ms]; sending RST_STREAM(CANCEL)", stream.streamId(), timeoutMs);
+          return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.CANCEL);
         }
       }
     }
@@ -70,11 +64,14 @@ public class HTTP2DataFrameHandler {
       if (!stream.dataLengthMatches()) {
         return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
       }
-      try {
-        pipe.put(HTTP2InputStream.eofSentinel());
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
+
+      // The handler has the same time to make room for the end of the body as it has for a DATA frame.
+      long timeoutMs = http2Configuration.getHandlerReadTimeout().toMillis();
+      if (!stream.offerBody(HTTP2InputStream.eofSentinel(), timeoutMs)) {
+        logger.log(Level.DEBUG, "h2 handler on stream [{0}] did not consume body within [{1}ms]; sending RST_STREAM(CANCEL)", stream.streamId(), timeoutMs);
+        return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.CANCEL);
       }
+
       stream.applyEvent(HTTP2Stream.Event.RECV_DATA_END_STREAM);
     }
 
