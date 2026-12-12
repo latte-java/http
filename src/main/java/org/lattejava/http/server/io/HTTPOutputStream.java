@@ -38,6 +38,7 @@ public class HTTPOutputStream extends OutputStream {
   private boolean committed;
   private boolean compress;
   private boolean compressDisabledByHandler;
+  private boolean compressing;
   private OutputStream delegate;
   private boolean suppressBody;
 
@@ -161,6 +162,7 @@ public class HTTPOutputStream extends OutputStream {
     committed = false;
     compress = false;
     compressDisabledByHandler = false;
+    compressing = false;
     delegate = null;
     protocol.reset();
     // suppressBody is intentionally preserved across reset() so HEAD error responses keep suppressing the body.
@@ -192,6 +194,12 @@ public class HTTPOutputStream extends OutputStream {
    *     and the handler hasn't turned compression off.
    */
   public boolean willCompress() {
+    // Once committed the decision is made. The Content-Encoding header can't answer it from here on, because the
+    // server's own coding is in that header now.
+    if (committed) {
+      return compressing;
+    }
+
     if (compressionWanted()) {
       for (String encoding : request.getAcceptEncodings()) {
         if (encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Gzip) || encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Deflate)) {
@@ -278,6 +286,8 @@ public class HTTPOutputStream extends OutputStream {
         }
       }
     }
+
+    compressing = gzip || deflate;
 
     OutputStream sink = protocol.commitHeaders(closing, suppressBody);
 

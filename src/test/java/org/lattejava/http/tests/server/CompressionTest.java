@@ -210,6 +210,41 @@ public class CompressionTest extends BaseTest {
     }
   }
 
+  @DataProvider
+  public Object[][] serverCompressedResponses() {
+    // Compress by default, Accept-Encoding
+    return new Object[][]{
+        {true, "gzip"},
+        {false, "gzip, identity;q=0"}
+    };
+  }
+
+  @Test(dataProvider = "serverCompressedResponses")
+  public void compress_willCompressAfterWrite(boolean compressByDefault, String acceptEncoding) throws Exception {
+    // Use case: the server compresses the body, because compression is on or because the client rules out a body with
+    // no content coding. The handler is told the body will be compressed both before and after it starts writing.
+    var before = new AtomicReference<Boolean>();
+    var after = new AtomicReference<Boolean>();
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(200);
+      before.set(res.willCompress());
+      res.getOutputStream().write("Hello world".getBytes(StandardCharsets.UTF_8));
+      after.set(res.willCompress());
+    };
+
+    try (var client = makeClient("http", null); var ignore = makeServer("http", handler).withCompressByDefault(compressByDefault).start()) {
+      var response = client.send(
+          HttpRequest.newBuilder().uri(makeURI("http", "")).header(HTTPValues.Headers.AcceptEncoding, acceptEncoding).GET().build(),
+          HttpResponse.BodyHandlers.ofByteArray()
+      );
+
+      assertEquals(response.statusCode(), 200);
+      assertEquals(response.headers().allValues(HTTPValues.Headers.ContentEncoding), List.of(HTTPValues.ContentEncodings.Gzip));
+      assertEquals(before.get(), Boolean.TRUE);
+      assertEquals(after.get(), Boolean.TRUE);
+    }
+  }
+
   @Test
   public void acceptEncoding_identityNotAcceptable_resetClearsHandlerSetting() throws Exception {
     // Use case: the handler turns compression off and then resets the response, which discards that setting, so a client
