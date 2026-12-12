@@ -17,8 +17,8 @@ import static org.testng.Assert.*;
 /**
  * Unit tests for the writer-thread loop ({@link HTTP2WriterThread#run()}). Verifies that the loop batches frames already
  * queued at drain time into a single flush, exits cleanly on the sentinel even when other frames are batched ahead of
- * it, and — on a mid-batch write failure — marks the writer closed and interrupts the reader instead of propagating the
- * exception.
+ * it without interrupting the reader, and — on a mid-batch write failure — marks the writer closed and interrupts
+ * the reader instead of propagating the exception.
  */
 public class HTTP2WriterCoalescingTest {
 
@@ -102,6 +102,27 @@ public class HTTP2WriterCoalescingTest {
     assertEquals(out.flushes, 1, "Expected one flush for the batch of 5 frames; got [" + out.flushes + "]");
     // Sanity: all 5 frames hit the byte stream (9-byte header + 7-byte payload each = 16 bytes per frame).
     assertEquals(out.bytes.size(), 5 * 16, "Expected 5 frames × 16 bytes; got [" + out.bytes.size() + "]");
+  }
+
+  @Test(timeOut = 5_000)
+  public void sentinel_exit_closes_writer_without_interrupting_reader() throws Exception {
+    // Use case: A writer that stops at the shutdown sentinel flushes what was queued, marks itself closed and leaves
+    // the reader thread uninterrupted, so the reader can still read from the socket while it tears the connection down.
+    var queue = new LinkedBlockingQueue<HTTP2Frame>(128);
+    var out = new CountingOutputStream();
+    var frameWriter = new HTTP2FrameWriter(out, new byte[9 + 16384]);
+    var readerStub = new Thread();
+    var writerThread = new HTTP2WriterThread(frameWriter, readerStub, queue);
+
+    queue.put(new HTTP2Frame.GoawayFrame(0, 0, new byte[0]));
+    assertTrue(writerThread.requestStop());
+
+    writerThread.run();
+
+    assertEquals(out.bytes.size(), 9 + 8);
+    assertEquals(out.flushes, 1);
+    assertTrue(writerThread.isClosed());
+    assertFalse(readerStub.isInterrupted(), "A clean stop must not interrupt the reader");
   }
 
   @Test(timeOut = 5_000)
