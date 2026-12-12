@@ -54,8 +54,8 @@ public class HTTP2OutputProtocol implements HTTPOutputProtocol {
     // Shared response-splitting choke point with h1.1 (see HTTPTools.validateResponse) — reject CR/LF/NUL before
     // anything is HPACK-encoded. RFC 9113 §8.2.1 forbids these octets in field values, and an unvalidated value
     // could be smuggled through an h2→h1 translating intermediary. The IAE propagates before any frame is enqueued,
-    // so HTTP2HandlerDelegate's catch-all resets the stream with RST_STREAM(INTERNAL_ERROR) and nothing splittable
-    // reaches the wire.
+    // so HTTP2HandlerDelegate's catch-all answers with a server error that carries none of the handler's fields and
+    // nothing splittable reaches the wire.
     HTTPTools.validateResponse(response);
 
     // Build response HEADERS from the response state at first write/flush.
