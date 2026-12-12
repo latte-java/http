@@ -613,6 +613,108 @@ public class HTTP11SocketTest extends BaseSocketTest {
         """);
   }
 
+  @DataProvider
+  public Object[][] emptyFramingHeaders() {
+    return new Object[][]{
+        // Which framing header is empty, the request
+        {"Content-Length with nothing after the colon", """
+            POST / HTTP/1.1\r
+            Host: cyberdyne-systems.com\r
+            Content-Length:\r
+            \r
+            """},
+        {"Content-Length with only spaces and tabs after the colon", """
+            POST / HTTP/1.1\r
+            Host: cyberdyne-systems.com\r
+            Content-Length: \t \r
+            \r
+            """},
+        {"Transfer-Encoding with nothing after the colon", """
+            POST / HTTP/1.1\r
+            Host: cyberdyne-systems.com\r
+            Transfer-Encoding:\r
+            \r
+            """},
+        {"Transfer-Encoding with only spaces and tabs after the colon", """
+            POST / HTTP/1.1\r
+            Host: cyberdyne-systems.com\r
+            Transfer-Encoding: \t \r
+            \r
+            """},
+        {"empty Content-Length alongside a chunked Transfer-Encoding", """
+            POST / HTTP/1.1\r
+            Host: cyberdyne-systems.com\r
+            Content-Length:\r
+            Transfer-Encoding: chunked\r
+            \r
+            0\r
+            \r
+            """},
+        {"empty Transfer-Encoding alongside a valid Content-Length", """
+            POST / HTTP/1.1\r
+            Host: cyberdyne-systems.com\r
+            Transfer-Encoding:\r
+            Content-Length: 5\r
+            \r
+            hello"""},
+        {"empty Content-Length alongside a valid Content-Length", """
+            POST / HTTP/1.1\r
+            Host: cyberdyne-systems.com\r
+            Content-Length:\r
+            Content-Length: 5\r
+            \r
+            hello"""}
+    };
+  }
+
+  @Test(dataProvider = "emptyFramingHeaders")
+  public void empty_framing_header_rejected(String reason, String request) throws Exception {
+    // Use case: A Content-Length or Transfer-Encoding header with no value is invalid framing, alone or next to the
+    // other framing header, so the request is rejected with 400 before the handler runs and the connection is closed.
+    // Spec: RFC 9110 §8.6, RFC 9112 §6.1 and §6.3.
+    var handlerCalled = new AtomicBoolean(false);
+    withRequest(request)
+        .withHandler((_, res) -> {
+          handlerCalled.set(true);
+          res.setStatus(200);
+        })
+        .expectResponse("""
+            HTTP/1.1 400 \r
+            connection: close\r
+            content-length: 0\r
+            \r
+            """);
+    assertFalse(handlerCalled.get(), reason);
+  }
+
+  @Test
+  public void empty_non_framing_header_accepted() throws Exception {
+    // Use case: A header that isn't a framing header and has no value is still ignored, so the request is served and
+    // the handler sees the header as absent.
+    var handlerCalled = new AtomicBoolean(false);
+    var names = new AtomicReference<Set<String>>();
+    withRequest("""
+        GET / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        X-Foo:\r
+        X-Bar: \t \r
+        \r
+        """)
+        .withHandler((req, res) -> {
+          handlerCalled.set(true);
+          names.set(Set.copyOf(req.getHeaders().keySet()));
+          res.setStatus(200);
+        })
+        .expectResponse("""
+            HTTP/1.1 200 \r
+            connection: keep-alive\r
+            content-length: 0\r
+            \r
+            """);
+    assertTrue(handlerCalled.get());
+    assertEquals(names.get(), Set.of("host"));
+  }
+
   /**
    * RFC 6265 section 4.1.1 allows an empty cookie-value, and a user agent sends back the empty value it stored as
    * {@code name=} (section 5.4).
