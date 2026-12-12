@@ -17,6 +17,7 @@ package org.lattejava.http.server.io;
 
 import java.io.*;
 import java.lang.System.Logger.Level;
+import java.util.*;
 import java.util.zip.*;
 
 import org.lattejava.http.*;
@@ -293,7 +294,21 @@ public class HTTPInputStream extends InputStream {
       // Now that we have the InputStream set up to read the body, handle decompression.
       // The request may contain more than one value, apply in reverse order.
       // - These are both using the default 512 buffer size.
-      for (String contentEncoding : request.getContentEncodings().reversed()) {
+      // - A body with no bytes at all is an empty body, whatever Content-Encoding it names. Nothing was encoded, so
+      //   there is nothing to decode, and the decoders would fail on the missing header.
+      List<String> contentEncodings = request.getContentEncodings();
+      if (!contentEncodings.isEmpty()) {
+        if (delegate.read(b1) == -1) {
+          contentEncodings = List.of();
+        } else {
+          // The instrumenter is null because the connection's stream already counted this byte.
+          var peeked = new PushbackInputStream(delegate, null);
+          peeked.push(b1, 0, 1);
+          delegate = peeked;
+        }
+      }
+
+      for (String contentEncoding : contentEncodings.reversed()) {
         boolean deflate = contentEncoding.equalsIgnoreCase(ContentEncodings.Deflate);
         boolean gzip = contentEncoding.equalsIgnoreCase(ContentEncodings.Gzip);
         if ((deflate || gzip) && encodedBody == null) {
