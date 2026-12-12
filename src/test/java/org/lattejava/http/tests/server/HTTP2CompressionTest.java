@@ -293,4 +293,30 @@ public class HTTP2CompressionTest extends BaseTest {
       assertEquals(resp.body(), body);
     }
   }
+
+  @Test
+  public void unsupported_request_content_encoding_h2() throws Exception {
+    // Use case: Over HTTP/2 with TLS, a request that names a content coding the server can't decode is answered with an
+    // empty 415 without calling the handler, the same answer the HTTP/1.1 client gets in CompressionTest.
+    AtomicInteger handlerCalls = new AtomicInteger();
+    HTTPHandler handler = (_, res) -> {
+      handlerCalls.incrementAndGet();
+      res.setStatus(200);
+    };
+
+    try (var server = startServer(handler); var client = h2Client()) {
+      int port = server.getActualPort();
+      var resp = client.send(
+          HttpRequest.newBuilder(URI.create("https://local.lattejava.org:" + port + "/"))
+                     .header(HTTPValues.Headers.ContentEncoding, "br")
+                     .POST(HttpRequest.BodyPublishers.ofByteArray("This body is never decoded.".getBytes(StandardCharsets.UTF_8)))
+                     .build(),
+          HttpResponse.BodyHandlers.ofString());
+
+      assertEquals(resp.statusCode(), 415);
+      assertEquals(resp.version(), HttpClient.Version.HTTP_2);
+      assertEquals(resp.body(), "");
+      assertEquals(handlerCalls.get(), 0);
+    }
+  }
 }

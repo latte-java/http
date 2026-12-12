@@ -300,6 +300,8 @@ public class HTTP11SocketTest extends BaseSocketTest {
             Content-Length: {contentLength}\r
             \r
             {body}""", 415},
+        {"an unsupported content coding is rejected on a request with no body",
+            "GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nContent-Encoding: br\r\n\r\n", 415},
         {"a Content-Length list of identical values is not collapsed", """
             POST / HTTP/1.1\r
             Host: cyberdyne-systems.com\r
