@@ -70,6 +70,15 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
     }
   }
 
+  @Test(dataProvider = "tails")
+  public void connection_error_ends_cleanly_for_client_starting_an_upload(int tailMillis) throws Exception {
+    // Use case: A client that starts an upload just as the server ends the connection for a connection error reads the
+    // GOAWAY with the error code and then a clean end of stream. Its writes are not answered with a reset, and its
+    // request is never handled.
+    // Spec: RFC 9113 §5.4.1.
+    assertIdleStopEndsCleanly(Stop.ConnectionError, false, tailMillis);
+  }
+
   @Test(groups = "timeouts")
   public void eviction_closes_connection_whose_writer_is_stuck() throws Exception {
     // Use case: A connection evicted while its writer is blocked on a client that stopped reading is closed without
@@ -271,6 +280,14 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
   }
 
   @DataProvider
+  public Object[][] tails() {
+    return new Object[][]{
+        {SHORT_TAIL_MILLIS},
+        {LONG_TAIL_MILLIS}
+    };
+  }
+
+  @DataProvider
   public Object[][] teardownPoints() {
     return new Object[][]{
         {false},
@@ -326,8 +343,8 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
   }
 
   /**
-   * Opens a connection that never makes a request, waits for the server to stop it by way of {@code stop}, and then
-   * plays a client whose request with a body was already on its way.
+   * Opens a connection that never makes a request, has the server stop it by way of {@code stop}, and then plays a
+   * client whose request with a body was already on its way.
    */
   private void assertIdleStopEndsCleanly(Stop stop, boolean tls, int tailMillis) throws Exception {
     var handled = new AtomicInteger();
@@ -354,11 +371,20 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
       Upload upload = startUpload(sock, 1, true);
 
       // The server stops the connection and names no stream as processed.
+      int errorCode = 0x0;
       if (stop == Stop.ServerShutdown) {
         closer = Thread.ofVirtual().start(server::close);
         assertEquals(readGoaway(in), new int[]{Integer.MAX_VALUE, 0x0});
+      } else if (stop == Stop.ConnectionError) {
+        // A WINDOW_UPDATE on the connection with an increment of zero. The sender is still waiting, so this thread has
+        // the output to itself.
+        var out = sock.getOutputStream();
+        writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 0);
+        out.write(new byte[4]);
+        out.flush();
+        errorCode = 0x1; // PROTOCOL_ERROR
       }
-      assertEquals(readGoaway(in), new int[]{0, 0x0});
+      assertEquals(readGoaway(in), new int[]{0, errorCode});
 
       // The client reads the end of the connection, and the request it had sent arrives at the server after that.
       Ending ending = readToEnd(sock, upload, tailMillis);
@@ -510,6 +536,7 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
   }
 
   public enum Stop {
+    ConnectionError,
     IdleExpiry,
     MaxAge,
     MaxRequests,
