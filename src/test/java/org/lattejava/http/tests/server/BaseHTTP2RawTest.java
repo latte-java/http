@@ -244,6 +244,14 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
   }
 
   /**
+   * Writes one whole frame: its header and payload.
+   */
+  protected void writeFrame(OutputStream out, int type, int flags, int streamId, byte[] payload) throws Exception {
+    writeFrameHeader(out, payload.length, type, flags, streamId);
+    out.write(payload);
+  }
+
+  /**
    * Write a 9-byte frame header.
    */
   protected void writeFrameHeader(OutputStream out, int length, int type, int flags, int streamId) throws Exception {

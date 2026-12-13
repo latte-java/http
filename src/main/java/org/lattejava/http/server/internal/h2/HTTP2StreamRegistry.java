@@ -61,32 +61,28 @@ public class HTTP2StreamRegistry {
   }
 
   /**
-   * @return True when any live stream's request side is still open (the client has not sent END_STREAM or been
-   *     reset) - the client owes us bytes.
+   * Records that the client acknowledged the server's SETTINGS frame, and applies the server's
+   * SETTINGS_INITIAL_WINDOW_SIZE to the streams that opened before it did. Only the first call does anything.
+   * Reader-thread-only.
+   * <p>
+   * RFC 9113 §6.9.2 — until the client has the server's SETTINGS, it sends against the protocol's default window, so a
+   * stream that opens before the acknowledgment starts with at least that much (see {@link #materialize}). The client
+   * changed the window of each of its open streams by the difference when it applied the setting, and the same change
+   * is made here. A smaller window can leave a stream's window negative: the client may send nothing more on that
+   * stream until the handler has read the excess, and the credit for it has been returned (§6.9.3).
    */
-  public boolean anyRequestSideOpen() {
-    for (HTTP2Stream stream : openStreams.values()) {
-      HTTP2Stream.State s = stream.state();
-      if (s == HTTP2Stream.State.OPEN || s == HTTP2Stream.State.HALF_CLOSED_LOCAL) {
-        return true;
-      }
+  public void acknowledgeLocalSettings() {
+    if (localSettingsAcknowledged) {
+      return;
     }
-    return false;
-  }
 
-  /**
-   * @return True when any live stream's request side is still open and its receive window has room - the client owes
-   *     us bytes and is allowed to send them. A stream whose window is spent waits on its handler, not on the client.
-   */
-  public boolean anyRequestWindowOpen() {
-    for (HTTP2Stream stream : openStreams.values()) {
-      HTTP2Stream.State s = stream.state();
-      if ((s == HTTP2Stream.State.OPEN || s == HTTP2Stream.State.HALF_CLOSED_LOCAL)
-          && stream.receiveWindow().available() > 0) {
-        return true;
+    localSettingsAcknowledged = true;
+    int delta = localSettings.initialWindowSize() - HTTP2Settings.DEFAULT_INITIAL_WINDOW_SIZE;
+    if (delta < 0) {
+      for (HTTP2Stream stream : openStreams.values()) {
+        stream.receiveWindow().increment(delta);
       }
     }
-    return false;
   }
 
   /**
@@ -188,30 +184,6 @@ public class HTTP2StreamRegistry {
   }
 
   /**
-   * Records that the client acknowledged the server's SETTINGS frame, and applies the server's
-   * SETTINGS_INITIAL_WINDOW_SIZE to the streams that opened before it did. Reader-thread-only.
-   * <p>
-   * RFC 9113 §6.9.2 — until the client has the server's SETTINGS, it sends against the protocol's default window, so a
-   * stream that opens before the acknowledgment starts with at least that much (see {@link #materialize}). The client
-   * changed the window of each of its open streams by the difference when it applied the setting, and the same change
-   * is made here. A smaller window can leave a stream's window negative: the client may send nothing more on that
-   * stream until the handler has read the excess, and the credit for it has been returned (§6.9.3).
-   */
-  public void localSettingsAcknowledged() {
-    if (localSettingsAcknowledged) {
-      return;
-    }
-
-    localSettingsAcknowledged = true;
-    int delta = localSettings.initialWindowSize() - HTTP2Settings.DEFAULT_INITIAL_WINDOW_SIZE;
-    if (delta < 0) {
-      for (HTTP2Stream stream : openStreams.values()) {
-        stream.receiveWindow().increment(delta);
-      }
-    }
-  }
-
-  /**
    * Returns the stream for {@code streamId}: the live one, or a transient flyweight in the RFC 9113 state the ID is in
    * — CLOSED (remembered) if recently closed, CLOSED (forgotten) if at-or-below the highest seen ID, IDLE above it.
    */
@@ -287,6 +259,26 @@ public class HTTP2StreamRegistry {
   }
 
   /**
+   * Answers, in one pass over the live streams, what the connection is waiting on for the request bodies that have
+   * not ended. The reader thread asks before each frame and the reaper asks on each check, so both see the same thing.
+   *
+   * @return The state of the open request sides. See {@link RequestState}.
+   */
+  public RequestState requestState() {
+    boolean open = false;
+    for (HTTP2Stream stream : openStreams.values()) {
+      HTTP2Stream.State s = stream.state();
+      if (s == HTTP2Stream.State.OPEN || s == HTTP2Stream.State.HALF_CLOSED_LOCAL) {
+        if (stream.receiveWindow().available() > 0 || stream.writingResponse()) {
+          return RequestState.WAITING_ON_CLIENT;
+        }
+        open = true;
+      }
+    }
+    return open ? RequestState.WAITING_ON_HANDLER : RequestState.NONE;
+  }
+
+  /**
    * Removes {@code streamId} from the roster after the server sent RST_STREAM on it, and remembers it as recently reset
    * so that {@link #consumeReset} can excuse a header block the peer already had in flight. It gains no closed-stream
    * memory, so late DATA is ignored too. A no-op when the stream is no longer in the roster. May be called from the
@@ -318,10 +310,34 @@ public class HTTP2StreamRegistry {
 
   private HTTP2Stream materialize(int streamId, HTTP2Stream.State state, boolean remembered) {
     // RFC 9113 §6.9.2 — a client that doesn't have the server's SETTINGS yet may send a whole default window, however
-    // small the configured one is. See localSettingsAcknowledged().
+    // small the configured one is. See acknowledgeLocalSettings().
     int receiveWindow = localSettingsAcknowledged
         ? localSettings.initialWindowSize()
         : Math.max(localSettings.initialWindowSize(), HTTP2Settings.DEFAULT_INITIAL_WINDOW_SIZE);
     return new HTTP2Stream(streamId, state, remembered, receiveWindow, peerSettings.initialWindowSize(), handlers, this);
+  }
+
+  /**
+   * What a connection is waiting on for its request bodies that have not ended.
+   */
+  public enum RequestState {
+    /**
+     * No live stream has its request side open: the client owes no request bytes.
+     */
+    NONE,
+
+    /**
+     * The client owes request bytes and is the one being waited on. It has room to send in some stream's window, or a
+     * handler is in a write of its response, where the client decides how long it stays: by withholding send credit or
+     * by not reading. The second case counts however full the request's own window is, or a client could stop a handler
+     * in a write, fill the request's window, and be held to no rate at all.
+     */
+    WAITING_ON_CLIENT,
+
+    /**
+     * The client owes request bytes and can't send any: every open request's window is spent and no handler is in a
+     * write. The next bytes wait on a handler reading.
+     */
+    WAITING_ON_HANDLER
   }
 }

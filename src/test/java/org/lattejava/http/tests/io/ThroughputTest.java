@@ -130,7 +130,7 @@ public class ThroughputTest {
 
   @Test
   public void readUnblocked_roomGivenDuringAReadShortensItsWait() throws Exception {
-    // Use case: A client that had some room is given more while a read waits on it. The wait counts from the instant
+    // Use case: A client that had some room is given more while a read waits on it, so the wait counts from the instant
     // the room was given. Room given before a read started changes nothing for that read.
     var t = new Throughput(0, 0);
     read(t, 1_000, 0);

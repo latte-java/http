@@ -3082,7 +3082,9 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
       }
       res.setStatus(200);
     };
-    try (var server = makeServer("http", handler, sniffListener()).start();
+    // The write floor is off: the PING answered while the first response is pending would start its clock, and this
+    // test is not about how long the handler takes.
+    try (var server = makeServer("http", handler, sniffListener()).withMinimumWriteThroughput(-1).start();
          var sock = openH2CConnection(server.getActualPort())) {
       sock.setSoTimeout(5000);
       var out = sock.getOutputStream();
@@ -3214,11 +3216,6 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     return new byte[]{(byte) (value >> 24), (byte) (value >> 16), (byte) (value >> 8), (byte) value};
   }
 
-  /** Writes one whole frame: its header and payload. */
-  private void writeFrame(OutputStream out, int type, int flags, int streamId, byte[] payload) throws Exception {
-    writeFrameHeader(out, payload.length, type, flags, streamId);
-    out.write(payload);
-  }
 
   @FunctionalInterface
   private interface FrameScript {
@@ -3248,5 +3245,4 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
       }
     }
   }
-
 }

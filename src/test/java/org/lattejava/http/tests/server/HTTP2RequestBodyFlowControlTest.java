@@ -40,6 +40,15 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
   private static final int STREAM_WINDOW = 65_535;
 
   @DataProvider
+  public Object[][] acknowledgments() {
+    // How many times the client acknowledges the server's settings.
+    return new Object[][]{
+        {1},
+        {2}
+    };
+  }
+
+  @DataProvider
   public Object[][] bodyEndings() {
     // Whether the client resets the stream instead of ending the body.
     return new Object[][]{
@@ -183,14 +192,68 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
             }
           }
 
-          // Sit on the credit for longer than the read throughput delay.
+          // Sit on the credit for longer than the read throughput delay. A server that checks late only takes more
+          // rounds to evict, and the rounds allow for several checks.
           Thread.sleep(1_500);
         }
       } catch (SocketTimeoutException e) {
         // The server neither evicted the connection nor answered, which is not what this test is waiting for.
         throw e;
-      } catch (IOException | AssertionError e) {
+      } catch (IOException e) {
         // The server closed the connection: a plain close or reset when a burst races the eviction.
+        closed = true;
+      }
+
+      assertTrue(closed || Integer.valueOf(ENHANCE_YOUR_CALM).equals(goawayCode),
+          "Expected ENHANCE_YOUR_CALM or a plain close, got GOAWAY code [" + goawayCode + "]");
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void client_that_stalls_response_and_fills_request_window_is_evicted() throws Exception {
+    // Use case: A client gives a handler no window to send its response in, fills the request's window while the
+    // handler is held in that write, and then sends only PINGs. The connection is waiting on the client and not on the
+    // handler, so it is evicted as a slow reader.
+    HTTPHandler handler = (req, res) -> {
+      res.setStatus(200);
+      OutputStream body = res.getOutputStream();
+      body.write(new byte[1_024]);
+      body.flush();
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = new Socket("127.0.0.1", server.getActualPort())) {
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Open the connection with a stream window of zero for what the server sends.
+      out.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+      writeFrame(out, 0x4 /* SETTINGS */, 0, 0, new byte[]{0, 0x4 /* INITIAL_WINDOW_SIZE */, 0, 0, 0, 0});
+
+      // Fill the request's window. The handler is answering and never reads it.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, post());
+      writeBody(out, 1, STREAM_WINDOW, 16_384);
+      out.flush();
+
+      // Send a PING whenever the server has been quiet for a while. The server checks for slow readers every two
+      // seconds, so the deadline allows for several checks.
+      sock.setSoTimeout(500);
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
+      Integer goawayCode = null;
+      boolean closed = false;
+      try {
+        while (goawayCode == null && System.nanoTime() < deadline) {
+          try {
+            Frame frame = readFrame(in);
+            if (frame.type() == 0x7 /* GOAWAY */) {
+              goawayCode = goawayErrorCode(frame.payload());
+            }
+          } catch (SocketTimeoutException e) {
+            writeFrame(out, 0x6 /* PING */, 0, 0, new byte[8]);
+            out.flush();
+          }
+        }
+      } catch (IOException e) {
+        // The server closed the connection: a plain close or reset when a PING races the eviction.
         closed = true;
       }
 
@@ -207,7 +270,7 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
     var calls = new AtomicInteger();
     HTTPHandler handler = (req, res) -> {
       if (calls.incrementAndGet() == 1) {
-        Thread.sleep(3_500);
+        Thread.sleep(5_000);
       }
       res.setStatus(200);
     };
@@ -225,7 +288,8 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
       writeBody(out, 1, STREAM_WINDOW - 32_000, 16_384);
       out.flush();
 
-      // The server checks for slow readers every two seconds, so it looks at this connection while the handler pauses.
+      // The server checks for slow readers every two seconds, so it looks at this connection at least twice while the
+      // handler pauses. If it never looked in that time, this test would pass without having checked anything.
       assertEquals(awaitFrameOn(in, 1, 0x1 /* HEADERS */).payload()[0], (byte) 0x88 /* :status 200 */);
       assertEquals(errorCode(awaitFrameOn(in, 1, 0x3 /* RST_STREAM */)), NO_ERROR);
 
@@ -385,7 +449,8 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
       int code = readUntilGoaway(sock.getInputStream());
       long elapsed = System.currentTimeMillis() - start;
       assertTrue(code == ENHANCE_YOUR_CALM || code == -1, "Expected ENHANCE_YOUR_CALM or a plain close, got GOAWAY code [" + code + "]");
-      assertTrue(elapsed >= 1_500 && elapsed < 10_000, "The eviction landed at [" + elapsed + "] ms");
+      // The lower bound shows it was the processing timeout. The upper one only allows for a server that checks late.
+      assertTrue(elapsed >= 1_500 && elapsed < 13_000, "The eviction landed at [" + elapsed + "] ms");
     } finally {
       release.countDown();
     }
@@ -407,7 +472,9 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
       }
       res.setStatus(200);
     };
-    try (var server = makeServer("http", handler, sniffListener()).start();
+    // The write floor is off: the PING answered while the response is pending would start its clock, and this test is
+    // not about how long the handler takes.
+    try (var server = makeServer("http", handler, sniffListener()).withMinimumWriteThroughput(-1).start();
          var sock = openH2CConnection(server.getActualPort())) {
       sock.setSoTimeout(10_000);
       var out = sock.getOutputStream();
@@ -428,6 +495,7 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
       Object result = outcome.get(30, TimeUnit.SECONDS);
       if (reset) {
         assertTrue(result instanceof EOFException, String.valueOf(result));
+        assertEquals(((EOFException) result).getMessage(), "The HTTP/2 stream was reset before the end of the request body.");
       } else {
         assertEquals(result, STREAM_WINDOW);
       }
@@ -499,8 +567,9 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
 
   @Test
   public void second_stream_uploads_while_first_stream_window_is_closed() throws Exception {
-    // Use case: One stream's window is spent on a body its handler is not reading. A second stream on the connection
-    // uploads several windows to a handler that reads, and completes. The first stream completes once its handler reads.
+    // Use case: One stream's window is spent on a body its handler is not reading, and a second stream on the
+    // connection uploads several windows to a handler that reads. The second completes at once, and the first once its
+    // handler reads.
     byte[] body = body(3 * STREAM_WINDOW + 17);
     var calls = new AtomicInteger();
     var release = new CountDownLatch(1);
@@ -547,9 +616,9 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
   @Test(groups = "timeouts")
   public void slow_handler_reading_multi_window_upload_is_not_evicted() throws Exception {
     // Use case: A client uploads as fast as stream credit allows to a handler that pauses between reads for longer than
-    // the read throughput delay. The client sends a PING while it waits for credit, and holds its last frame back for a
-    // few seconds with credit in hand. The time it spent waiting for credit is not counted against it, so the
-    // connection is not evicted as a slow reader, and the upload completes.
+    // the read throughput delay, sends a PING while it waits for credit, and holds its last frame back for a few seconds
+    // with credit in hand. The time it spent waiting for credit is not counted against it, so the connection is not
+    // evicted as a slow reader, and the upload completes.
     byte[] body = body(2 * STREAM_WINDOW + 1_024);
     var received = new CompletableFuture<byte[]>();
     HTTPHandler handler = (req, res) -> {
@@ -561,7 +630,7 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
           break;
         }
         bytes.write(part);
-        Thread.sleep(1_500);
+        Thread.sleep(2_500);
       }
       received.complete(bytes.toByteArray());
       res.setStatus(200);
@@ -576,20 +645,21 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
       // The handler reads the first window at once and pauses, so the second window is the one that waits on it.
       int credit = upload(sock, 1, Arrays.copyOf(body, 2 * STREAM_WINDOW), STREAM_WINDOW, 16_384, false);
 
-      // A PING arrives while the client has no credit and the handler is still pausing.
+      // A PING arrives while the client has no credit and the handler is still pausing. If the PING were late and
+      // arrived after the pause, this test would pass without having checked that the wait for it is not counted.
       Thread.sleep(1_200);
       for (Frame frame : framesUntilPingAck(sock)) {
         credit += creditOn(frame, 1);
       }
 
       // The handler reads the second window, and the client then has credit it does not use for a while. The server
-      // checks for slow readers every two seconds, so it looks at this connection at least once in that time.
+      // checks for slow readers every two seconds, so it looks at this connection at least twice in that time.
       while (credit < 1_024) {
         Frame frame = readFrame(in);
         assertNotGoaway(frame);
         credit += creditOn(frame, 1);
       }
-      Thread.sleep(3_000);
+      Thread.sleep(4_500);
       writeFrame(out, 0x0 /* DATA */, 0x1 /* END_STREAM */, 1, Arrays.copyOfRange(body, 2 * STREAM_WINDOW, body.length));
       out.flush();
 
@@ -601,10 +671,10 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
 
   @Test(groups = "timeouts")
   public void steadily_reading_handler_is_not_hit_by_processing_timeout() throws Exception {
-    // Use case: A whole body arrives at once and its handler reads it a little at a time, taking several times the
+    // Use case: A whole body arrives at once and its handler reads it a little at a time, taking more than twice the
     // processing timeout, with no frame sent in either direction meanwhile. Each read is progress, so the connection is
     // not evicted and the handler answers.
-    byte[] body = body(40 * 1_024);
+    byte[] body = body(56 * 1_024);
     var received = new CompletableFuture<byte[]>();
     HTTPHandler handler = (req, res) -> {
       var bytes = new ByteArrayOutputStream();
@@ -613,13 +683,15 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
       int read;
       while ((read = in.read(piece)) != -1) {
         bytes.write(piece, 0, read);
-        Thread.sleep(300);
+        Thread.sleep(250);
       }
       received.complete(bytes.toByteArray());
       res.setStatus(200);
     };
+    // The reads are a quarter of a second apart against a timeout of three seconds, and they go on for four seconds
+    // past the timeout, so the server checks at least twice in that time.
     try (var server = makeServer("http", handler, sniffListener())
-        .withProcessingTimeoutDuration(Duration.ofSeconds(2)).start();
+        .withProcessingTimeoutDuration(Duration.ofSeconds(3)).start();
          var sock = openH2CConnection(server.getActualPort())) {
       sock.setSoTimeout(15_000);
       var out = sock.getOutputStream();
@@ -681,13 +753,21 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
     }
   }
 
-  @Test
-  public void stream_window_shrinks_when_settings_are_acknowledged() throws Exception {
-    // Use case: A server is configured with a stream window below the protocol's default. A client sends more than the
-    // configured window before it has the server's settings, which is accepted, and then acknowledges the settings.
-    // From then on the configured window applies to the stream, so one more byte overruns it.
+  @Test(dataProvider = "acknowledgments")
+  public void stream_window_shrinks_when_settings_are_acknowledged(int acknowledgments) throws Exception {
+    // Use case: A client sends more than a stream window configured below the protocol's default before it has the
+    // server's settings, which is accepted, and then acknowledges them once or twice. From the first acknowledgment on
+    // the configured window applies to the stream: once the handler has read the excess, the client can send exactly
+    // that window and one more byte overruns it.
+    var finish = new CountDownLatch(1);
+    var read = new CountDownLatch(1);
     var release = new CountDownLatch(1);
-    HTTPHandler handler = (req, res) -> release.await();
+    HTTPHandler handler = (req, res) -> {
+      release.await();
+      req.getInputStream().readNBytes(30_001);
+      read.countDown();
+      finish.await();
+    };
     try (var server = makeServer("http", handler, sniffListener()).withHTTP2(h2 -> h2.withInitialWindowSize(1_000)).start();
          var sock = new Socket("127.0.0.1", server.getActualPort())) {
       sock.setSoTimeout(10_000);
@@ -706,13 +786,33 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
       out.flush();
       assertNoFramesOn(framesUntilPingAck(sock), 1);
 
-      // After it, the stream has none.
-      writeFrame(out, 0x4 /* SETTINGS */, 0x1 /* ACK */, 0, new byte[0]);
+      // The acknowledgment leaves the stream over its window by what was sent early. The handler reads that, and the
+      // credit for it leaves the client with the configured window, less any credit the server is still holding.
+      for (int i = 0; i < acknowledgments; i++) {
+        writeFrame(out, 0x4 /* SETTINGS */, 0x1 /* ACK */, 0, new byte[0]);
+      }
+      out.flush();
+      release.countDown();
+      assertTrue(read.await(10, TimeUnit.SECONDS));
+      int credit = 0;
+      for (Frame frame : framesUntilPingAck(sock)) {
+        credit += creditOn(frame, 1);
+      }
+      int room = 1_000 - 30_001 + credit;
+      assertTrue(room > 500 && room <= 1_000, "The client's window is [" + room + "]");
+
+      // The stream takes all of that window.
+      writeBody(out, 1, room, 16_384);
+      out.flush();
+      assertNoFramesOn(framesUntilPingAck(sock), 1);
+
+      // It has no room for another byte.
       writeBody(out, 1, 1, 1);
       out.flush();
       assertEquals(errorCode(awaitFrameOn(sock.getInputStream(), 1, 0x3 /* RST_STREAM */)), FLOW_CONTROL_ERROR);
     } finally {
       release.countDown();
+      finish.countDown();
     }
   }
 
@@ -809,7 +909,9 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
       received.complete(req.getInputStream().readAllBytes());
       res.setStatus(200);
     };
-    try (var server = makeServer("http", handler, sniffListener()).withHTTP2(h2 -> h2.withInitialWindowSize(window)).start();
+    // The read floor is off: a body sent a byte at a time, each byte waiting for its credit, is slower than the floor.
+    try (var server = makeServer("http", handler, sniffListener()).withHTTP2(h2 -> h2.withInitialWindowSize(window))
+        .withMinimumReadThroughput(-1).start();
          var sock = openH2CConnection(server.getActualPort())) {
       sock.setSoTimeout(10_000);
       var out = sock.getOutputStream();
@@ -938,11 +1040,23 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
     }
   }
 
-  private Frame readFrame(InputStream in) throws Exception {
-    int[] header = readFrameHeader(in);
-    byte[] payload = in.readNBytes(header[3]);
-    assertEquals(payload.length, header[3], "EOF while reading a frame payload");
-    return new Frame(header[0], header[1], header[2], payload);
+  /** Reads one frame. Throws an EOFException when the server has closed the connection. */
+  private Frame readFrame(InputStream in) throws IOException {
+    byte[] header = in.readNBytes(9);
+    if (header.length < 9) {
+      throw new EOFException("The server closed the connection");
+    }
+
+    ByteBuffer buffer = ByteBuffer.wrap(header);
+    int length = ((buffer.get() & 0xFF) << 16) | (buffer.getShort() & 0xFFFF);
+    int type = buffer.get() & 0xFF;
+    int flags = buffer.get() & 0xFF;
+    int streamId = buffer.getInt() & 0x7FFFFFFF;
+    byte[] payload = in.readNBytes(length);
+    if (payload.length < length) {
+      throw new EOFException("The server closed the connection");
+    }
+    return new Frame(type, flags, streamId, payload);
   }
 
   /** Uploads all of {@code body} and ends the stream. See {@link #upload(Socket, int, byte[], int, int, boolean)}. */
@@ -987,12 +1101,6 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
     for (int sent = 0; sent < length; sent += frameSize) {
       writeFrame(out, 0x0 /* DATA */, 0, streamId, new byte[Math.min(frameSize, length - sent)]);
     }
-  }
-
-  /** Writes one whole frame: its header and payload. */
-  private void writeFrame(OutputStream out, int type, int flags, int streamId, byte[] payload) throws Exception {
-    writeFrameHeader(out, payload.length, type, flags, streamId);
-    out.write(payload);
   }
 
   private record Frame(int type, int flags, int streamId, byte[] payload) {

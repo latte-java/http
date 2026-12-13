@@ -247,19 +247,19 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
           }
 
           // Read-epoch reset (design section 6, rising-edge rule): because check() is gate-only, the reader resets the
-          // read epoch in real time. When the read gate is closed (no request side open — between frames the mid-frame
-          // marker is necessarily clear) the next blocking read begins a fresh read phase, so its first byte lands in a
-          // fresh epoch. Repeated resets across idle iterations are harmless (the counters are already empty); resetting
-          // while the gate is OPEN would wipe an in-flight phase, so we do not.
-          boolean requestSideOpen = registry.anyRequestSideOpen();
-          if (!requestSideOpen) {
+          // read epoch in real time. When no request side is open (between frames the mid-frame marker is necessarily
+          // clear) the next blocking read begins a fresh read phase, so its first byte lands in a fresh epoch. Repeated
+          // resets across idle iterations are harmless (the counters are already empty); resetting while a request side
+          // is open would wipe an in-flight phase, so we do not.
+          HTTP2StreamRegistry.RequestState requestState = registry.requestState();
+          if (requestState == HTTP2StreamRegistry.RequestState.NONE) {
             throughput.resetRead();
           }
 
           // A client that owes request bytes and has no stream window left to send them in is waiting on a handler to
           // read. The wait for its next frame is then the server's, until a handler returns credit. The epoch is not
           // reset for this, or a client could sit on its credit, spend all of it at once and never be measured.
-          throughput.readBlocked(requestSideOpen && !registry.anyRequestWindowOpen());
+          throughput.readBlocked(requestState == HTTP2StreamRegistry.RequestState.WAITING_ON_HANDLER);
 
           HTTP2Frame frame;
           try {
@@ -533,10 +533,11 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   protected boolean readingRequest() {
     HTTP2FrameReader fr = reader;
     HTTP2StreamRegistry r = registry;
-    // Mid-frame, the client owes the rest of the frame. Between frames it owes request bytes only on a stream it has
-    // the window to send on: with every window spent, the next bytes wait on a handler, and the slow-reader floor would
-    // measure the handler.
-    return (fr != null && fr.frameStartInstant() != 0) || (r != null && r.anyRequestWindowOpen());
+    // Mid-frame, the client owes the rest of the frame. Between frames it owes request bytes only while it is the one
+    // being waited on: with every window spent and no handler held in a write, the next bytes wait on a handler, and
+    // the slow-reader floor would measure the handler.
+    return (fr != null && fr.frameStartInstant() != 0)
+        || (r != null && r.requestState() == HTTP2StreamRegistry.RequestState.WAITING_ON_CLIENT);
   }
 
   @Override

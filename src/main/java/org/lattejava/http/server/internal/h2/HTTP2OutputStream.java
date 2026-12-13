@@ -93,12 +93,24 @@ public class HTTP2OutputStream extends OutputStream {
     return new IOException("HTTP/2 stream [" + stream.streamId() + "] was reset");
   }
 
+  private void flushAndFragment(boolean endStream) throws IOException {
+    // The stream is marked for as long as this write takes, because a client can hold it here for as long as it likes:
+    // by granting no send credit, or by not reading what the writer has queued. While it does, the client is what the
+    // connection waits on, whatever the state of the request body's window. See HTTP2StreamRegistry#requestState().
+    stream.setWritingResponse(true);
+    try {
+      fragment(endStream);
+    } finally {
+      stream.setWritingResponse(false);
+    }
+  }
+
   // Ordering of the END_STREAM frame: at each of the three places below that end the stream, the frame is queued first
   // and the stream leaves the roster second (applySendEndStream). A server shutdown sends its final GOAWAY and stops
   // the writer as soon as it finds the roster empty, so an empty roster has to mean that every final frame is already
   // in the writer queue ahead of them. If the enqueue is interrupted, the stream is not marked ended and the handler's
   // failure path resets it.
-  private void flushAndFragment(boolean endStream) throws IOException {
+  private void fragment(boolean endStream) throws IOException {
     int size = buffer.size();
     // Fast path: the buffered payload fits in a single DATA frame AND the full credit is available right now in BOTH
     // the stream and connection windows. The all-or-nothing tryAcquire calls make each check+consume one atomic step,

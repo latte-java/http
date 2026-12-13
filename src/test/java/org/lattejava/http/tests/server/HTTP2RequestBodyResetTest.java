@@ -143,6 +143,7 @@ public class HTTP2RequestBodyResetTest extends BaseHTTP2RawTest {
 
       assertEquals(readUntilResponseHeaders(socket.getInputStream()), 1);
       assertTrue(outcome.get(5, TimeUnit.SECONDS) instanceof EOFException, String.valueOf(outcome.get()));
+      assertEquals(((EOFException) outcome.get()).getMessage(), "The HTTP/2 stream was reset before the end of the request body.");
     }
   }
 

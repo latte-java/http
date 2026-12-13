@@ -20,6 +20,15 @@ public class HTTP2InputStreamTest {
   private static final int STREAM_ID = 7;
 
   @DataProvider
+  public Object[][] bodyLengths() {
+    // The length of a body: none, and some.
+    return new Object[][]{
+        {0},
+        {10}
+    };
+  }
+
+  @DataProvider
   public Object[][] wakeUps() {
     // How a handler waiting for body data is woken, and what its read does then.
     return new Object[][]{
@@ -70,6 +79,27 @@ public class HTTP2InputStreamTest {
 
     harness.body.abort();
     assertEquals(harness.body.read(), -1);
+  }
+
+  @Test(dataProvider = "bodyLengths")
+  public void body_read_to_its_end_stays_at_its_end(int length) throws Exception {
+    // Use case: A body has ended and the handler has read all of it, which lets go of the memory that held it. Every
+    // later read still reports the end of the body, whatever arrives for the stream afterwards.
+    var harness = new Harness(100, 200);
+    harness.feed(length, 0);
+    harness.body.end();
+    byte[] bytes = harness.body.readAllBytes();
+    assertEquals(bytes.length, length);
+    harness.consumed(bytes, length);
+    assertEquals(harness.body.read(), -1);
+
+    // Data, a second end and a reset that arrive late change nothing.
+    harness.body.append(new byte[5], 0);
+    assertEquals(harness.body.read(new byte[5]), -1);
+    harness.body.end();
+    harness.body.abort();
+    assertEquals(harness.body.read(new byte[5]), -1);
+    assertTrue(harness.frames.isEmpty());
   }
 
   @Test(dataProvider = "wakeUps")
@@ -127,6 +157,77 @@ public class HTTP2InputStreamTest {
   }
 
   @Test
+  public void credit_return_tells_the_throughput_the_client_has_room() throws Exception {
+    // Use case: The connection's next read began with the client out of stream window, and a handler's read then
+    // returns credit. The wait for that read counts against the client from the instant of the credit, and not at all
+    // when the handler's read returned none.
+    var throughput = new Throughput(0, 0);
+    var window = new HTTP2Window(100);
+    var body = new HTTP2InputStream(STREAM_ID, window, 50, throughput, HTTP2WriterThread.forQueue(new LinkedBlockingQueue<>()));
+    assertTrue(window.decrement(100));
+    body.append(new byte[100], 0);
+    long longAgo = System.nanoTime() - TimeUnit.SECONDS.toNanos(60);
+
+    // The connection's first read starts the clock, and its next one begins with the client out of room.
+    throughput.readFinished(1_000, System.nanoTime());
+    throughput.readBlocked(true);
+
+    // A read short of the threshold returns no credit, so none of that wait is the client's.
+    assertEquals(body.read(new byte[49]), 49);
+    throughput.readFinished(1_000, longAgo);
+    assertEquals(throughput.readThroughput(System.currentTimeMillis()), Long.MAX_VALUE);
+
+    // The read that returns credit starts the client's share of the next wait, which is a moment and not a minute.
+    throughput.readBlocked(true);
+    awaitClockTick();
+    assertEquals(body.read(new byte[1]), 1);
+    awaitClockTick();
+    throughput.readFinished(1_000, longAgo);
+    long rate = throughput.readThroughput(System.currentTimeMillis());
+    assertTrue(rate > 1_000 && rate < Long.MAX_VALUE, "Expected the wait since the credit, got [" + rate + "]");
+  }
+
+  @Test
+  public void credit_return_waiting_on_a_full_writer_queue_holds_up_nothing() throws Exception {
+    // Use case: A handler's read has credit to return and the writer's queue is full, so the read waits for room in it.
+    // The stream's window is already reopened by then, and the reader thread can still add data, end the body and
+    // abort it while the read waits.
+    var queue = new ArrayBlockingQueue<HTTP2Frame>(1);
+    var ping = new HTTP2Frame.PingFrame(0, new byte[8]);
+    queue.add(ping);
+    var window = new HTTP2Window(100);
+    var body = new HTTP2InputStream(STREAM_ID, window, 50, new Throughput(0, 0), HTTP2WriterThread.forQueue(queue));
+    assertTrue(window.decrement(100));
+    body.append(new byte[100], 0);
+
+    // The handler's read crosses the threshold and waits for room in the queue.
+    var result = new CompletableFuture<>();
+    Thread handler = Thread.ofVirtual().start(() -> {
+      try {
+        result.complete(body.read(new byte[60]));
+      } catch (Throwable t) {
+        result.complete(t);
+      }
+    });
+    awaitState(handler, Thread.State.TIMED_WAITING);
+
+    // The window is reopened before the frame is queued.
+    assertEquals(window.available(), 60);
+
+    // The reader thread is not held up by the waiting read.
+    assertTrue(window.decrement(10));
+    body.append(new byte[10], 0);
+    body.end();
+    body.abort();
+    assertFalse(result.isDone());
+
+    // With room in the queue the read returns what it read, and its credit is queued.
+    assertSame(queue.take(), ping);
+    assertEquals(result.get(10, TimeUnit.SECONDS), 60);
+    assertEquals(queue.poll(), new HTTP2Frame.WindowUpdateFrame(STREAM_ID, 60));
+  }
+
+  @Test
   public void failure_to_return_credit_fails_the_read() throws Exception {
     // Use case: The connection's writer has closed when a read has credit to return. The read fails instead of leaving
     // the client waiting for a WINDOW_UPDATE that was never sent.
@@ -144,6 +245,39 @@ public class HTTP2InputStreamTest {
 
     var e = expectThrows(IOException.class, () -> body.read(new byte[10]));
     assertEquals(e.getMessage(), "Unable to return flow-control credit on HTTP/2 stream [7] because the connection's writer is closed.");
+  }
+
+  @Test
+  public void interrupt_while_returning_credit_is_an_interrupted_read() throws Exception {
+    // Use case: A handler's read is waiting for room in a full writer queue to return its credit when the handler's
+    // thread is interrupted. The read fails as an interrupted read with the thread's interrupt status kept, and the
+    // writer is not reported as closed.
+    var queue = new ArrayBlockingQueue<HTTP2Frame>(1);
+    queue.add(new HTTP2Frame.PingFrame(0, new byte[8]));
+    var writer = HTTP2WriterThread.forQueue(queue);
+    var window = new HTTP2Window(100);
+    var body = new HTTP2InputStream(STREAM_ID, window, 50, new Throughput(0, 0), writer);
+    assertTrue(window.decrement(100));
+    body.append(new byte[100], 0);
+
+    // The handler's read crosses the threshold and waits for room in the queue.
+    var interrupted = new AtomicBoolean();
+    var result = new CompletableFuture<>();
+    Thread handler = Thread.ofVirtual().start(() -> {
+      try {
+        result.complete(body.read(new byte[60]));
+      } catch (Throwable t) {
+        interrupted.set(Thread.currentThread().isInterrupted());
+        result.complete(t);
+      }
+    });
+    awaitState(handler, Thread.State.TIMED_WAITING);
+
+    handler.interrupt();
+    Object outcome = result.get(10, TimeUnit.SECONDS);
+    assertEquals(outcome.getClass(), InterruptedIOException.class, String.valueOf(outcome));
+    assertTrue(interrupted.get());
+    assertFalse(writer.isClosed());
   }
 
   @Test
@@ -269,13 +403,26 @@ public class HTTP2InputStreamTest {
   }
 
   /** Waits until {@code thread} is parked in a wait. Fails if the thread ends or never parks. */
-  private static void awaitWaiting(Thread thread) throws InterruptedException {
+  /** Returns once the clock has moved on, so that two instants taken either side of this call differ. */
+  private static void awaitClockTick() {
+    long start = System.nanoTime();
+    while (System.nanoTime() == start) {
+      Thread.onSpinWait();
+    }
+  }
+
+  /** Waits until {@code thread} is parked in {@code state}. Fails if the thread ends or never gets there. */
+  private static void awaitState(Thread thread, Thread.State state) throws InterruptedException {
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-    while (thread.getState() != Thread.State.WAITING) {
+    while (thread.getState() != state) {
       assertNotEquals(thread.getState(), Thread.State.TERMINATED, "The thread ended without parking");
       assertTrue(System.nanoTime() < deadline, "The thread never parked, its state is [" + thread.getState() + "]");
       Thread.sleep(1);
     }
+  }
+
+  private static void awaitWaiting(Thread thread) throws InterruptedException {
+    awaitState(thread, Thread.State.WAITING);
   }
 
   /**

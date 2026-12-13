@@ -42,6 +42,9 @@ public class HTTP2Stream implements HTTP2FrameHandler {
 
   private State state;
 
+  // Set by the handler's thread around each write of the response body, read by the reader thread and the reaper.
+  private volatile boolean writingResponse;
+
   /**
    * Full constructor used by {@link HTTP2StreamRegistry} and the new frame-handler path (Task 5+).
    */
@@ -254,12 +257,27 @@ public class HTTP2Stream implements HTTP2FrameHandler {
     this.request = request;
   }
 
+  /**
+   * Marks whether the handler is inside a write of the response body. A handler there may be parked on the client: for
+   * send credit, or for room in a writer queue the client is not draining.
+   */
+  public void setWritingResponse(boolean writingResponse) {
+    this.writingResponse = writingResponse;
+  }
+
   public synchronized State state() {
     return state;
   }
 
   public int streamId() {
     return streamId;
+  }
+
+  /**
+   * @return True while the handler is inside a write of the response body. See {@link #setWritingResponse(boolean)}.
+   */
+  public boolean writingResponse() {
+    return writingResponse;
   }
 
   private HTTP2Result handleData(HTTP2Frame.DataFrame frame) {

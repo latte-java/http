@@ -143,6 +143,9 @@ public class HTTP2InputStream extends InputStream {
     lock.lock();
     try {
       ended = true;
+      if (count == 0) {
+        buffer = null;
+      }
       changed.signalAll();
     } finally {
       lock.unlock();
@@ -170,48 +173,50 @@ public class HTTP2InputStream extends InputStream {
       return 0;
     }
 
+    // The loop is for a handler woken only to return the credit for padding: it has nothing to hand back, so it returns
+    // the credit and waits again.
     while (true) {
       int credit = 0;
       long creditNanos = 0;
       int read = 0;
       lock.lock();
       try {
-        while (true) {
-          if (aborted) {
-            throw new EOFException("The HTTP/2 stream was reset before the end of the request body.");
-          }
-
-          if (count > 0) {
-            read = Math.min(len, count);
-            int first = Math.min(read, buffer.length - position);
-            System.arraycopy(buffer, position, dst, off, first);
-            System.arraycopy(buffer, 0, dst, off + first, read - first);
-            count -= read;
-            position += first;
-            if (count == 0) {
-              position = 0;
-            } else if (position == buffer.length) {
-              position = read - first;
-            }
-
-            pendingCredit += read;
-          } else if (ended) {
-            return -1;
-          }
-
-          // Checked before every wait as well as after every read: the credit for padding arrives while the handler
-          // waits for data.
-          if (!ended && pendingCredit >= creditThreshold) {
-            credit = pendingCredit;
-            creditNanos = System.nanoTime();
-            pendingCredit = 0;
-          }
-
-          if (read > 0 || credit > 0) {
-            break;
-          }
-
+        // The threshold is part of what a read waits for: the credit for padding arrives while the handler waits for
+        // data.
+        while (!aborted && count == 0 && !ended && pendingCredit < creditThreshold) {
           changed.await();
+        }
+
+        if (aborted) {
+          throw new EOFException("The HTTP/2 stream was reset before the end of the request body.");
+        }
+
+        if (count > 0) {
+          read = Math.min(len, count);
+          int first = Math.min(read, buffer.length - position);
+          System.arraycopy(buffer, position, dst, off, first);
+          System.arraycopy(buffer, 0, dst, off + first, read - first);
+          count -= read;
+          position += first;
+          if (count == 0) {
+            position = 0;
+            if (ended) {
+              // Nothing more will be held here, and the response may go on for a long time.
+              buffer = null;
+            }
+          } else if (position == buffer.length) {
+            position = read - first;
+          }
+
+          pendingCredit += read;
+        } else if (ended) {
+          return -1;
+        }
+
+        if (!ended && pendingCredit >= creditThreshold) {
+          credit = pendingCredit;
+          creditNanos = System.nanoTime();
+          pendingCredit = 0;
         }
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
@@ -270,6 +275,11 @@ public class HTTP2InputStream extends InputStream {
     receiveWindow.increment(credit);
     throughput.readUnblocked(creditNanos);
     if (!writer.enqueueOrCloseWriter(new HTTP2Frame.WindowUpdateFrame(streamId, credit))) {
+      // The writer reports an interrupted wait the same way as a closed writer, with the thread's interrupt status set.
+      if (Thread.currentThread().isInterrupted()) {
+        throw new InterruptedIOException();
+      }
+
       throw new IOException("Unable to return flow-control credit on HTTP/2 stream [" + streamId
           + "] because the connection's writer is closed.");
     }
