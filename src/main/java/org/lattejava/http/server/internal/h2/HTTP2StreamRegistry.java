@@ -260,7 +260,8 @@ public class HTTP2StreamRegistry {
 
   /**
    * Answers, in one pass over the live streams, what the connection is waiting on for the request bodies that have
-   * not ended. The reader thread asks before each frame and the reaper asks on each check, so both see the same thing.
+   * not ended. The reader thread asks before each frame and the reaper asks on each check, so both use the same
+   * definition. They ask at different instants, so their answers can differ.
    *
    * @return The state of the open request sides. See {@link RequestState}.
    */
@@ -269,7 +270,7 @@ public class HTTP2StreamRegistry {
     for (HTTP2Stream stream : openStreams.values()) {
       HTTP2Stream.State s = stream.state();
       if (s == HTTP2Stream.State.OPEN || s == HTTP2Stream.State.HALF_CLOSED_LOCAL) {
-        if (stream.receiveWindow().available() > 0 || stream.writingResponse()) {
+        if (stream.receiveWindow().available() > 0 || stream.inResponseWrite()) {
           return RequestState.WAITING_ON_CLIENT;
         }
         open = true;
@@ -331,6 +332,10 @@ public class HTTP2StreamRegistry {
      * handler is in a write of its response, where the client decides how long it stays: by withholding send credit or
      * by not reading. The second case counts however full the request's own window is, or a client could stop a handler
      * in a write, fill the request's window, and be held to no rate at all.
+     * <p>
+     * The second case can't tell a client that stalls the write from one that paces it, so it also holds while the
+     * client is reading the response. The minimum read throughput then applies to the bytes the client sends, and the
+     * response bytes it takes don't count toward it.
      */
     WAITING_ON_CLIENT,
 

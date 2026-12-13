@@ -87,21 +87,15 @@ public class HTTP2OutputStream extends OutputStream {
     writer.enqueueBlocking(frame);
   }
 
-  // The stream's send window is closed when either side resets the stream; the handler's write fails instead of waiting
-  // for credit that will never come.
-  private IOException streamReset() {
-    return new IOException("HTTP/2 stream [" + stream.streamId() + "] was reset");
-  }
-
   private void flushAndFragment(boolean endStream) throws IOException {
     // The stream is marked for as long as this write takes, because a client can hold it here for as long as it likes:
     // by granting no send credit, or by not reading what the writer has queued. While it does, the client is what the
     // connection waits on, whatever the state of the request body's window. See HTTP2StreamRegistry#requestState().
-    stream.setWritingResponse(true);
+    stream.setInResponseWrite(true);
     try {
       fragment(endStream);
     } finally {
-      stream.setWritingResponse(false);
+      stream.setInResponseWrite(false);
     }
   }
 
@@ -188,5 +182,11 @@ public class HTTP2OutputStream extends OutputStream {
       enqueue(new HTTP2Frame.DataFrame(stream.streamId(), HTTP2Frame.FLAG_END_STREAM, new byte[0]));
       stream.applySendEndStream(HTTP2Stream.Event.SEND_DATA_END_STREAM);
     }
+  }
+
+  // The stream's send window is closed when either side resets the stream; the handler's write fails instead of waiting
+  // for credit that will never come.
+  private IOException streamReset() {
+    return new IOException("HTTP/2 stream [" + stream.streamId() + "] was reset");
   }
 }

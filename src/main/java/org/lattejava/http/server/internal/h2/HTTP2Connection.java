@@ -257,8 +257,9 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
           }
 
           // A client that owes request bytes and has no stream window left to send them in is waiting on a handler to
-          // read. The wait for its next frame is then the server's, until a handler returns credit. The epoch is not
-          // reset for this, or a client could sit on its credit, spend all of it at once and never be measured.
+          // read, as long as no handler is in a write of its response. The wait for its next frame is then the
+          // server's, until a handler returns credit. The epoch is not reset for this, or a client could sit on its
+          // credit, spend all of it at once and never be measured.
           throughput.readBlocked(requestState == HTTP2StreamRegistry.RequestState.WAITING_ON_HANDLER);
 
           HTTP2Frame frame;

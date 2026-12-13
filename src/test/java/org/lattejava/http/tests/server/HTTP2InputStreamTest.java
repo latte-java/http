@@ -402,7 +402,6 @@ public class HTTP2InputStreamTest {
     assertEquals(harness.window.available(), window - (total - harness.credited));
   }
 
-  /** Waits until {@code thread} is parked in a wait. Fails if the thread ends or never parks. */
   /** Returns once the clock has moved on, so that two instants taken either side of this call differ. */
   private static void awaitClockTick() {
     long start = System.nanoTime();
@@ -421,6 +420,7 @@ public class HTTP2InputStreamTest {
     }
   }
 
+  /** Waits until {@code thread} is parked in a wait. Fails if the thread ends or never parks. */
   private static void awaitWaiting(Thread thread) throws InterruptedException {
     awaitState(thread, Thread.State.WAITING);
   }

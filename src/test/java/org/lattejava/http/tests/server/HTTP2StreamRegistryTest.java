@@ -52,35 +52,28 @@ public class HTTP2StreamRegistryTest {
     assertTrue(stream.receiveWindow().decrement((int) stream.receiveWindow().available()));
     assertEquals(registry.requestState(), RequestState.WAITING_ON_HANDLER);
 
-    // The handler writes its response and is held in the write. That wait is the client's.
-    var queue = new ArrayBlockingQueue<HTTP2Frame>(1);
+    // The queue has room for each write's frame when the write waits for credit, and is full when it doesn't.
+    var queue = new ArrayBlockingQueue<HTTP2Frame>(2);
     if (!waitsForCredit) {
       queue.add(new HTTP2Frame.PingFrame(0, new byte[8]));
-    }
-    var output = new HTTP2OutputStream(stream, HTTP2WriterThread.forQueue(queue), 16_384);
-    var written = new CompletableFuture<Throwable>();
-    Thread.ofVirtual().start(() -> {
-      try {
-        output.write(new byte[10]);
-        output.flush();
-        written.complete(null);
-      } catch (Throwable t) {
-        written.complete(t);
-      }
-    });
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-    while (registry.requestState() != RequestState.WAITING_ON_CLIENT) {
-      assertFalse(written.isDone(), "The write returned without being let go");
-      assertTrue(System.nanoTime() < deadline, "The write never started");
-      Thread.sleep(1);
+      queue.add(new HTTP2Frame.PingFrame(0, new byte[8]));
     }
 
+    // A write held on the stream whose request has ended changes nothing: no request bytes are owed on that stream, so
+    // a download on it does not make the client answer for the other stream's spent window.
+    var endedWrite = startWrite(ended, queue);
+    awaitInResponseWrite(ended, endedWrite);
+    assertEquals(registry.requestState(), RequestState.WAITING_ON_HANDLER);
+    letGo(ended, queue, waitsForCredit);
+    assertNull(endedWrite.get(10, TimeUnit.SECONDS));
+
+    // The handler of the open request writes its response and is held in the write. That wait is the client's.
+    var written = startWrite(stream, queue);
+    awaitInResponseWrite(stream, written);
+    assertEquals(registry.requestState(), RequestState.WAITING_ON_CLIENT);
+
     // Once the client lets the write go it returns, and the wait is the handler's again.
-    if (waitsForCredit) {
-      stream.sendWindow().increment(10);
-    } else {
-      queue.take();
-    }
+    letGo(stream, queue, waitsForCredit);
     assertNull(written.get(10, TimeUnit.SECONDS));
     assertEquals(registry.requestState(), RequestState.WAITING_ON_HANDLER);
 
@@ -134,5 +127,41 @@ public class HTTP2StreamRegistryTest {
     registry.reset(3);
     assertTrue(registry.sealIfEmpty());
     assertFalse(registry.lookup(5).open());
+  }
+
+  /** Waits until the handler of {@code stream} is inside the write that {@code written} reports on. */
+  private static void awaitInResponseWrite(HTTP2Stream stream, Future<Throwable> written) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    while (!stream.inResponseWrite()) {
+      assertFalse(written.isDone(), "The write returned without being let go");
+      assertTrue(System.nanoTime() < deadline, "The write never started");
+      Thread.sleep(1);
+    }
+  }
+
+  /** Does what a client does to let a held write go: grants send credit, or reads a frame off the writer's queue. */
+  private static void letGo(HTTP2Stream stream, BlockingQueue<HTTP2Frame> queue, boolean waitsForCredit)
+      throws InterruptedException {
+    if (waitsForCredit) {
+      stream.sendWindow().increment(10);
+    } else {
+      queue.take();
+    }
+  }
+
+  /** Starts a handler's write of a response body on {@code stream}. The result is null once the write has returned. */
+  private static CompletableFuture<Throwable> startWrite(HTTP2Stream stream, BlockingQueue<HTTP2Frame> queue) {
+    var output = new HTTP2OutputStream(stream, HTTP2WriterThread.forQueue(queue), 16_384);
+    var written = new CompletableFuture<Throwable>();
+    Thread.ofVirtual().start(() -> {
+      try {
+        output.write(new byte[10]);
+        output.flush();
+        written.complete(null);
+      } catch (Throwable t) {
+        written.complete(t);
+      }
+    });
+    return written;
   }
 }
