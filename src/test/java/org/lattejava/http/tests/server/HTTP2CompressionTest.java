@@ -131,6 +131,38 @@ public class HTTP2CompressionTest extends BaseTest {
   }
 
   @Test
+  public void unsupported_content_encoding_set_by_handler_h2() throws Exception {
+    // Use case: An HTTP/2 handler that changes the Content-Encoding to a coding the server can't decode, after the
+    // request passed validation, gets a ContentDecodingException when it reads the body instead of bytes that are
+    // still encoded, and the request is answered with 400.
+    var thrown = new AtomicReference<Throwable>();
+    HTTPHandler handler = (req, res) -> {
+      req.setHeader(HTTPValues.Headers.ContentEncoding, "gzip, br");
+      try {
+        req.getInputStream().readAllBytes();
+      } catch (Throwable t) {
+        thrown.set(t);
+        throw t;
+      }
+      res.setStatus(200);
+    };
+
+    try (var server = startServer(handler); var client = h2Client()) {
+      var resp = client.send(
+          HttpRequest.newBuilder(URI.create("https://local.lattejava.org:" + server.getActualPort() + "/"))
+                     .header(HTTPValues.Headers.ContentEncoding, HTTPValues.ContentEncodings.Gzip)
+                     .POST(HttpRequest.BodyPublishers.ofByteArray(gzip("Hello World".getBytes(StandardCharsets.UTF_8))))
+                     .build(),
+          HttpResponse.BodyHandlers.ofString());
+
+      assertEquals(resp.statusCode(), 400);
+      assertEquals(resp.version(), HttpClient.Version.HTTP_2);
+      assertTrue(thrown.get() instanceof ContentDecodingException, String.valueOf(thrown.get()));
+      assertEquals(thrown.get().getMessage(), "Unable to decode the request body. The server can't decode the Content-Encoding [br].");
+    }
+  }
+
+  @Test
   public void gzip_compresses_h2_response() throws Exception {
     String body = "Hello world! ".repeat(500);
     HTTPHandler handler = (_, res) -> {
