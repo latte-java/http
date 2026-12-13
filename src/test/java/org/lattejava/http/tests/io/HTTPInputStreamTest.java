@@ -36,6 +36,31 @@ public class HTTPInputStreamTest extends BaseTest {
       """;
 
   @Test
+  public void drain_afterFailedRead() throws Exception {
+    // Use case: Draining a body after a read of it failed to decode drains the rest of the framed body and leaves the
+    // next request unread, so the connection can be reused.
+    byte[] body = "This is not gzip data.".getBytes(StandardCharsets.US_ASCII);
+    byte[] nextRequest = "GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    out.write(body);
+    out.write(nextRequest);
+
+    HTTPRequest request = new HTTPRequest();
+    request.setHeader(HTTPValues.Headers.ContentEncoding, HTTPValues.ContentEncodings.Gzip);
+    request.setHeader(HTTPValues.Headers.ContentLength, body.length + "");
+    var pushback = new PushbackInputStream(new ByteArrayInputStream(out.toByteArray()), null);
+    var stream = new HTTPInputStream(new HTTPServerConfiguration(), request, pushback, -1);
+
+    expectThrows(ContentDecodingException.class, stream::read);
+    stream.drain();
+    assertTrue(stream.isFinished());
+    assertFalse(stream.isTruncated());
+
+    // Only the next request is left on the connection.
+    assertEquals(pushback.readAllBytes(), nextRequest);
+  }
+
+  @Test
   public void drain_atMaximum() throws Exception {
     // Use case: An unread body exactly the size of the drain limit is fully drained and the byte count is returned.
     var stream = unreadBody(1024, 1024);
@@ -100,6 +125,51 @@ public class HTTPInputStreamTest extends BaseTest {
     var e = expectThrows(TooManyBytesToDrainException.class, stream::drain);
     assertEquals(e.getMaximumDrainedBytes(), 1024);
     assertEquals(e.getDrainedBytes(), 1025);
+  }
+
+  @Test
+  public void drain_socket_afterFailedRead() throws Exception {
+    // Use case: When a handler catches a failed read of a body it can't decode and reads again, the second read fails
+    // the same way, the server drains the body, and the keep-alive connection serves the next request.
+    List<String> outcomes = Collections.synchronizedList(new ArrayList<>());
+    HTTPHandler handler = (req, res) -> {
+      if (req.getMethod() == HTTPMethod.POST) {
+        for (int i = 0; i < 2; i++) {
+          try {
+            outcomes.add("Read [" + req.getInputStream().read() + "]");
+          } catch (ContentDecodingException e) {
+            outcomes.add(e.getClass().getSimpleName());
+          }
+        }
+      }
+
+      res.setStatus(200);
+    };
+
+    try (var ignore = makeServer("http", handler).withSendDateHeader(false).start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(5_000);
+
+      // Send a body that claims to be gzip but isn't.
+      String body = "This is not gzip data.";
+      String post = """
+          POST / HTTP/1.1\r
+          Host: cyberdyne-systems.com\r
+          Content-Type: text/plain\r
+          Content-Encoding: gzip\r
+          Content-Length: {length}\r
+          \r
+          """.replace("{length}", body.length() + "") + body;
+      socket.getOutputStream().write(post.getBytes(StandardCharsets.US_ASCII));
+      assertHTTPResponseEquals(socket, KeepAliveOK);
+
+      // Both reads failed.
+      assertEquals(new ArrayList<>(outcomes), List.of("ContentDecodingException", "ContentDecodingException"));
+
+      // The same connection still handles a request.
+      byte[] get = "GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n".getBytes(StandardCharsets.UTF_8);
+      socket.getOutputStream().write(get);
+      assertHTTPResponseEquals(socket, KeepAliveOK);
+    }
   }
 
   @Test
@@ -314,6 +384,42 @@ public class HTTPInputStreamTest extends BaseTest {
       // The handler saw only the body of the first request and no body on the next.
       assertEquals(new ArrayList<>(received), List.of("X".repeat(64), ""));
     }
+  }
+
+  @Test(dataProvider = "failedReads")
+  public void read_afterFailedRead(String contentEncoding, byte[] body, long maximumContentLength,
+                                   Class<? extends Exception> expected) throws Exception {
+    // Use case: A read after a failed read fails the same way, instead of returning body bytes that were never decoded
+    // or checked against the maximum request size.
+    //
+    // Why: A handler may catch the failure and read again. When the failure came while the stream was being set up, the
+    // stream was left part way built, and a later read went straight to the raw body. The second read is a single byte
+    // so the size check on bytes read can't trip on its own.
+    HTTPRequest request = new HTTPRequest();
+    if (contentEncoding != null) {
+      request.setHeader(HTTPValues.Headers.ContentEncoding, contentEncoding);
+    }
+    request.setHeader(HTTPValues.Headers.ContentLength, body.length + "");
+    var pushback = new PushbackInputStream(new ByteArrayInputStream(body), null);
+    var stream = new HTTPInputStream(new HTTPServerConfiguration(), request, pushback, maximumContentLength);
+
+    expectThrows(expected, () -> stream.read(new byte[1024]));
+    expectThrows(expected, stream::read);
+  }
+
+  @DataProvider(name = "failedReads")
+  public Object[][] failedReads() throws Exception {
+    // A valid gzip header followed by deflate data with an invalid block type.
+    byte[] corruptGzip = Arrays.copyOf(gzip("Hello".getBytes(StandardCharsets.US_ASCII)), 26);
+    Arrays.fill(corruptGzip, 10, corruptGzip.length, (byte) 0xFF);
+
+    byte[] notEncoded = "This is not encoded data.".getBytes(StandardCharsets.US_ASCII);
+    return new Object[][]{
+        {HTTPValues.ContentEncodings.Gzip, notEncoded, -1L, ContentDecodingException.class},    // Invalid gzip header
+        {HTTPValues.ContentEncodings.Gzip, corruptGzip, -1L, ContentDecodingException.class},   // Corrupt data after a valid gzip header
+        {HTTPValues.ContentEncodings.Deflate, notEncoded, -1L, ContentDecodingException.class}, // Invalid deflate data
+        {null, notEncoded, 10L, ContentTooLargeException.class}                                // Content-Length over the maximum
+    };
   }
 
   @Test

@@ -72,6 +72,10 @@ public class HTTPInputStream extends InputStream {
 
   private InputStream framedDelegate;
 
+  // The failure that stopped initialize() part way through. The decoders it was building may be missing, so a later
+  // read would return the body as it arrived. Every later read throws this again instead.
+  private Exception initializeFailure;
+
   private boolean initialized;
 
   private boolean trailersCopied;
@@ -220,15 +224,27 @@ public class HTTPInputStream extends InputStream {
       return 0;
     }
 
-    // When a maximum content length has been specified, read at most one byte past the maximum so the streaming check
-    // below can trip with a single boundary read. maximumContentLength is a long so the +1 cannot overflow at the int
-    // boundary, but we still clamp against len via Math.min before casting back to int.
     int read;
     try {
-      if (!initialized) {
-        initialize();
+      // Thrown again inside this try so it's converted the same way it was the first time.
+      if (initializeFailure instanceof IOException e) {
+        throw e;
+      } else if (initializeFailure instanceof RuntimeException e) {
+        throw e;
       }
 
+      if (!initialized) {
+        try {
+          initialize();
+        } catch (IOException | RuntimeException e) {
+          initializeFailure = e;
+          throw e;
+        }
+      }
+
+      // When a maximum content length has been specified, read at most one byte past the maximum so the streaming check
+      // below can trip with a single boundary read. maximumContentLength is a long so the +1 cannot overflow at the int
+      // boundary, but we still clamp against len via Math.min before casting back to int.
       int maxReadLen = maximumContentLength == -1
           ? len
           : (int) Math.min(len, maximumContentLength - bytesRead + 1L);
