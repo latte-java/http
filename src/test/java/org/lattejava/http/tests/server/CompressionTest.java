@@ -1098,7 +1098,8 @@ public class CompressionTest extends BaseTest {
 
   @Test(dataProvider = "schemes")
   public void unsupportedContentType(String scheme) throws Exception {
-    // Use case: Tell the server we encoded the request using 'br'
+    // Use case: A request that names a content coding the server can't decode is answered with an empty 415 that
+    // lists the codings the server decodes.
     HTTPHandler handler = (_, res) -> {
       res.setHeader(HTTPValues.Headers.ContentType, "text/plain");
       res.setStatus(200);
@@ -1123,6 +1124,7 @@ public class CompressionTest extends BaseTest {
 
       // Expect a 415 w/ an empty body response
       assertEquals(response.statusCode(), 415);
+      assertEquals(response.headers().allValues(HTTPValues.Headers.AcceptEncoding), List.of("gzip, deflate"));
       assertEquals(response.body(), "");
     }
   }

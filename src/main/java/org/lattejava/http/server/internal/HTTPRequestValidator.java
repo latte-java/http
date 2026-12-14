@@ -4,12 +4,16 @@
  */
 package org.lattejava.http.server.internal;
 
+import module java.base;
 import module org.lattejava.http;
 
 /**
  * Request checks that every protocol version applies the same way.
  */
 public final class HTTPRequestValidator {
+  // The one list of the codings the server decodes. HTTPInputStream has a decoder for each of them.
+  private static final List<String> SUPPORTED_CONTENT_ENCODINGS = List.of(HTTPValues.ContentEncodings.Gzip, HTTPValues.ContentEncodings.Deflate);
+
   private HTTPRequestValidator() {
   }
 
@@ -33,8 +37,27 @@ public final class HTTPRequestValidator {
     return null;
   }
 
-  // The one list of the codings the server decodes. HTTPInputStream has a decoder for each of them.
+  /**
+   * Lists the content codings the server decodes in the {@code Accept-Encoding} header of a
+   * {@code 415 Unsupported Media Type} that answers a request naming a coding it can't decode (RFC 9110 §15.5.16). Any
+   * other response is left alone, because §12.5.3 forbids the header on a 415 that isn't about the content coding.
+   *
+   * @param request  The request being answered.
+   * @param response The error response, with its status set.
+   */
+  public static void setAcceptEncoding(HTTPRequest request, HTTPResponse response) {
+    if (response.getStatus() == HTTPValues.Status.UnsupportedMediaType && findUnsupportedContentEncoding(request) != null) {
+      response.setHeader(HTTPValues.Headers.AcceptEncoding, String.join(", ", SUPPORTED_CONTENT_ENCODINGS));
+    }
+  }
+
   private static boolean isSupportedContentEncoding(String encoding) {
-    return encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Gzip) || encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Deflate);
+    for (String supported : SUPPORTED_CONTENT_ENCODINGS) {
+      if (supported.equalsIgnoreCase(encoding)) {
+        return true;
+      }
+    }
+
+    return false;
   }
 }

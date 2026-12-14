@@ -194,6 +194,7 @@ public class HTTP2HandlerDelegate implements Runnable {
         // here.
         response.reset();
         response.setStatus(status);
+        HTTPRequestValidator.setAcceptEncoding(request, response);
         response.close();
       } catch (Exception e) {
         logger.log(Level.DEBUG, MessageFormat.format("Failed to write error response for stream [{0}]", stream.streamId()), e);
