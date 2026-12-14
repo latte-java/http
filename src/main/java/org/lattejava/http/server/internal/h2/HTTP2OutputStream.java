@@ -5,6 +5,7 @@
 package org.lattejava.http.server.internal.h2;
 
 import module java.base;
+import module org.lattejava.http;
 
 /**
  * Per-stream output. Buffers writes locally; on flush/close, fragments against the peer-negotiated MAX_FRAME_SIZE and
@@ -26,6 +27,8 @@ public class HTTP2OutputStream extends OutputStream {
 
   private final HTTP2Stream stream;
 
+  private final Throughput throughput;
+
   private final HTTP2WriterThread writer;
 
   private boolean closed;
@@ -35,17 +38,19 @@ public class HTTP2OutputStream extends OutputStream {
   /**
    * Test/standalone constructor with no connection-level flow control. Uses an effectively unbounded connection window,
    * so only the per-stream window throttles output. Production code must use the
-   * {@link #HTTP2OutputStream(HTTP2Stream, HTTP2WriterThread, HTTP2Window, int)} overload.
+   * {@link #HTTP2OutputStream(HTTP2Stream, HTTP2WriterThread, HTTP2Window, int, Throughput)} overload.
    */
   public HTTP2OutputStream(HTTP2Stream stream, HTTP2WriterThread writer, int peerMaxFrameSize) {
-    this(stream, writer, new HTTP2Window(Integer.MAX_VALUE), peerMaxFrameSize);
+    this(stream, writer, new HTTP2Window(Integer.MAX_VALUE), peerMaxFrameSize, new Throughput(0, 0));
   }
 
-  public HTTP2OutputStream(HTTP2Stream stream, HTTP2WriterThread writer, HTTP2Window connectionWindow, int peerMaxFrameSize) {
+  public HTTP2OutputStream(HTTP2Stream stream, HTTP2WriterThread writer, HTTP2Window connectionWindow, int peerMaxFrameSize,
+                           Throughput throughput) {
     this.stream = stream;
     this.writer = writer;
     this.connectionWindow = connectionWindow;
     this.peerMaxFrameSize = peerMaxFrameSize;
+    this.throughput = throughput;
   }
 
   @Override
@@ -130,19 +135,26 @@ public class HTTP2OutputStream extends OutputStream {
       // atomic wait+consume, closing the lost-wakeup (WINDOW_UPDATE notify racing an unlocked read+wait; fixed in
       // commit 2829cc4) and the consume-underflow race. If the connection window is the tighter bound, return the
       // surplus stream credit so accounting stays exact.
+      //
+      // A client that grants no credit holds the response back as surely as one that does not read from the socket, so
+      // each wait for credit is reported as a wait on the client.
       int want = Math.min(peerMaxFrameSize, all.length - off);
       int streamGrant;
+      throughput.writeStarted();
       try {
         streamGrant = stream.sendWindow().acquire(want, 100);
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
         throw new InterruptedIOException();
+      } finally {
+        throughput.writeFinished();
       }
       if (streamGrant == 0) {
         throw streamReset();
       }
 
       int chunk;
+      throughput.writeStarted();
       try {
         // Stop waiting for connection credit if the stream is reset meanwhile.
         chunk = connectionWindow.acquire(streamGrant, 100, stream.sendWindow()::isClosed);
@@ -150,6 +162,8 @@ public class HTTP2OutputStream extends OutputStream {
         stream.sendWindow().increment(streamGrant);
         Thread.currentThread().interrupt();
         throw new InterruptedIOException();
+      } finally {
+        throughput.writeFinished();
       }
       if (chunk == 0) {
         throw streamReset();

@@ -41,7 +41,7 @@ public abstract class BaseHTTPConnection implements HTTPConnection {
       return EvictionReason.SlowRead;
     }
 
-    if (writingResponse() && throughput.writeThroughput(now) < configuration.getMinimumWriteThroughput()) {
+    if (writingResponse() && throughput.writeThroughput() < configuration.getMinimumWriteThroughput()) {
       return EvictionReason.SlowWrite;
     }
 
