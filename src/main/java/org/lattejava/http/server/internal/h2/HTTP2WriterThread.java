@@ -44,6 +44,10 @@ public class HTTP2WriterThread implements Runnable {
 
   private volatile boolean closed;
 
+  // When the writer last wrote a frame, as System.nanoTime(). A frame that waits for room reads it to tell a peer that
+  // is reading slowly from one that has stopped reading.
+  private volatile long lastWriteNanos = System.nanoTime();
+
   private volatile Thread thread;
 
   /**
@@ -99,6 +103,11 @@ public class HTTP2WriterThread implements Runnable {
    * closed, or if the queue stays full past the timeout — in which case the writer is declared closed. Reader-side and
    * response-header callers use this; most ignore the result on fire-and-forget paths.
    *
+   * <p>The timeout runs out when the queue is still full and the writer has written no frame for 5 seconds. While the
+   * writer is writing, the peer is reading, and the minimum write throughput decides whether it reads fast enough. The
+   * request to stop the writer is the exception: it waits 5 seconds at most, so that the end of a connection is not
+   * held up by a slow peer.
+   *
    * @param frame the frame to enqueue.
    * @return {@code true} if the frame was enqueued.
    */
@@ -109,10 +118,16 @@ public class HTTP2WriterThread implements Runnable {
     }
 
     try {
-      if (!queue.offer(frame, 5, TimeUnit.SECONDS)) {
-        logger.log(Level.DEBUG, "Writer queue full for [5s]; declaring writer closed and dropping frame [{0}]", frame);
-        closed = true;
-        return false;
+      // Wait again for as long as the writer has been idle for less than the limit. The request to stop waits once.
+      long limit = TimeUnit.SECONDS.toNanos(5);
+      long wait = limit;
+      while (!queue.offer(frame, wait, TimeUnit.NANOSECONDS)) {
+        wait = limit - (System.nanoTime() - lastWriteNanos);
+        if (wait <= 0 || frame == SHUTDOWN_SENTINEL) {
+          logger.log(Level.DEBUG, "Writer queue full for [5s]; declaring writer closed and dropping frame [{0}]", frame);
+          closed = true;
+          return false;
+        }
       }
       return true;
     } catch (InterruptedException e) {
@@ -177,6 +192,7 @@ public class HTTP2WriterThread implements Runnable {
           }
 
           writer.writeFrame(frame);
+          lastWriteNanos = System.nanoTime();
         }
 
         writer.flush();
