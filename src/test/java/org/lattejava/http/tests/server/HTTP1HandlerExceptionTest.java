@@ -18,7 +18,7 @@ import static org.testng.Assert.*;
 /**
  * A request handler that fails with an IO exception on HTTP/1.1. A failed read or write on a connection the client has
  * left is expected, whether the handler lets it propagate or has to wrap it. An IO failure of the handler's own, while
- * the client is still connected, is reported and answered.
+ * the client is still connected, is answered, and reported when it is wrapped.
  */
 public class HTTP1HandlerExceptionTest extends BaseTest {
   private static final String CompressedGetRequest = """
@@ -105,6 +105,50 @@ public class HTTP1HandlerExceptionTest extends BaseTest {
       assertNotNull(thrown.get(), "The handler's write never failed");
       assertEquals(reported, expectReported ? List.of(thrown.get()) : List.of(), "Reported " + reported);
       assertEquals(instrumenter.getClosedConnections(), expectReported ? 1 : 0);
+    }
+  }
+
+  @DataProvider
+  public Object[][] ownIOFailuresPassedOn() {
+    // The IO failure the handler lets propagate: a plain one, and the types a read or write on a connection that was
+    // reset, closed or went quiet also throws.
+    return new Object[][]{
+        {new IOException("Bad read")},
+        {new SocketException("Connection reset")},
+        {new ConnectException("Connection refused")},
+        {new SocketTimeoutException("Read timed out")}
+    };
+  }
+
+  @Test(dataProvider = "ownIOFailuresPassedOn")
+  public void ioException_whileClientIsConnected_respondsWithoutExceptionHandler(IOException thrown) throws Exception {
+    // Use case: A handler that lets an IO exception propagate while its client is still there has failed on IO of its
+    // own, whatever the type of that failure, and the client gets a server error. IO exceptions are expected, so the
+    // unexpected exception handler isn't called, and the close is counted as an unexpected one.
+    HTTPHandler handler = (_, _) -> {
+      throw thrown;
+    };
+
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var reported = new CopyOnWriteArrayList<Throwable>();
+    try (var ignore = makeServer("http", handler, instrumenter)
+        .withUnexpectedExceptionHandler(context -> {
+          reported.add(context.getThrowable());
+          context.setStatusCode(503);
+        })
+        .start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+      socket.getOutputStream().write(GetRequest.getBytes(StandardCharsets.US_ASCII));
+
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+      assertEquals(response, """
+          HTTP/1.1 500 \r
+          connection: close\r
+          content-length: 0\r
+          \r
+          """);
+      assertEquals(reported, List.of(), "Reported " + reported);
+      assertEquals(instrumenter.getClosedConnections(), 1);
     }
   }
 
@@ -243,6 +287,64 @@ public class HTTP1HandlerExceptionTest extends BaseTest {
     }
   }
 
+  @DataProvider
+  public Object[][] readTimeouts() {
+    // How the timeout leaves the handler, and the status the client gets: the server's own for an IO exception that
+    // propagates, and the one the unexpected exception handler picks for a wrapped one.
+    return new Object[][]{
+        {"bare", 500},
+        {"wrapped", 503}
+    };
+  }
+
+  @Test(dataProvider = "readTimeouts", groups = "timeouts")
+  public void readTimeout_whileClientIsConnected_isAnswered(String passedOn, int status) throws Exception {
+    // Use case: A handler whose read of the body times out on a client that stopped sending but is still connected has
+    // somebody to answer. The client gets a server error however the timeout leaves the handler, and a wrapped timeout
+    // is also reported, as any wrapped IO failure is.
+    var thrown = new AtomicReference<Throwable>();
+    HTTPHandler handler = (req, _) -> {
+      try {
+        if (passedOn.equals("bare")) {
+          req.getInputStream().readAllBytes();
+        } else {
+          req.getBodyBytes();
+        }
+      } catch (BodyException | SocketTimeoutException e) {
+        thrown.set(e);
+        throw e;
+      }
+    };
+
+    var reported = new CopyOnWriteArrayList<Throwable>();
+    try (var ignore = makeServer("http", handler)
+        .withInitialReadTimeout(Duration.ofMillis(300))
+        .withUnexpectedExceptionHandler(context -> {
+          reported.add(context.getThrowable());
+          context.setStatusCode(503);
+        })
+        .start(); var socket = makeClientSocket("http")) {
+      // Send part of the declared body and keep the connection open.
+      socket.setSoTimeout(10_000);
+      socket.getOutputStream().write(UnfinishedPostRequest.getBytes(StandardCharsets.US_ASCII));
+      socket.getOutputStream().flush();
+
+      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+      assertEquals(response, """
+          HTTP/1.1 {{status}} \r
+          connection: close\r
+          content-length: 0\r
+          \r
+          """.replace("{{status}}", String.valueOf(status)));
+
+      // The handler's read timed out and left it in the expected shape. Only the wrapped timeout is reported.
+      boolean bare = passedOn.equals("bare");
+      Throwable timeout = bare ? thrown.get() : thrown.get().getCause();
+      assertTrue(timeout instanceof SocketTimeoutException, String.valueOf(thrown.get()));
+      assertEquals(reported, bare ? List.of() : List.of(thrown.get()), "Reported " + reported);
+    }
+  }
+
   @Test
   public void wrappedIOException_afterClientLeft_isNotLoggedAsError() throws Exception {
     // Use case: With the default unexpected exception handler, a handler that wraps the failed write to a client that
@@ -330,46 +432,6 @@ public class HTTP1HandlerExceptionTest extends BaseTest {
       assertEquals(reported.size(), 1);
       assertSame(reported.getFirst(), thrown);
       assertEquals(instrumenter.getClosedConnections(), 1);
-    }
-  }
-
-  @Test(groups = "timeouts")
-  public void wrappedReadTimeout_whileClientIsConnected_callsExceptionHandler() throws Exception {
-    // Use case: A handler whose read of the body times out on a client that stopped sending but is still connected has
-    // somebody to answer. The wrapped timeout is reported, and the client gets the status the unexpected exception
-    // handler picks.
-    var thrown = new AtomicReference<Throwable>();
-    HTTPHandler handler = (req, _) -> {
-      try {
-        req.getBodyBytes();
-      } catch (BodyException e) {
-        thrown.set(e);
-        throw e;
-      }
-    };
-
-    var reported = new CopyOnWriteArrayList<Throwable>();
-    try (var ignore = makeServer("http", handler)
-        .withInitialReadTimeout(Duration.ofMillis(300))
-        .withUnexpectedExceptionHandler(context -> {
-          reported.add(context.getThrowable());
-          context.setStatusCode(503);
-        })
-        .start(); var socket = makeClientSocket("http")) {
-      // Send part of the declared body and keep the connection open.
-      socket.setSoTimeout(10_000);
-      socket.getOutputStream().write(UnfinishedPostRequest.getBytes(StandardCharsets.US_ASCII));
-      socket.getOutputStream().flush();
-
-      String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-      assertEquals(response, """
-          HTTP/1.1 503 \r
-          connection: close\r
-          content-length: 0\r
-          \r
-          """);
-      assertTrue(thrown.get().getCause() instanceof SocketTimeoutException, String.valueOf(thrown.get().getCause()));
-      assertEquals(reported, List.of(thrown.get()));
     }
   }
 

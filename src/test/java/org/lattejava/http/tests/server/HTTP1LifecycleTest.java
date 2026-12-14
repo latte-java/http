@@ -162,6 +162,35 @@ public class HTTP1LifecycleTest extends BaseTest {
   }
 
   @Test(groups = "timeouts")
+  public void keepAliveTimeoutClosesIdleConnectionWithoutResponse() throws Exception {
+    // Use case: A connection that idles past the keep-alive timeout after a request is closed with no response. The
+    // close is expected, so nothing is reported and it isn't counted as an unexpected one.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var reported = new CopyOnWriteArrayList<Throwable>();
+    try (var server = lifecycleServer(instrumenter).withKeepAliveTimeoutDuration(Duration.ofSeconds(1))
+                                                   .withUnexpectedExceptionHandler(context -> reported.add(context.getThrowable()))
+                                                   .start();
+         var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      socket.setSoTimeout(10_000);
+      var out = socket.getOutputStream();
+      var in = socket.getInputStream();
+
+      // A normal request keeps the connection alive.
+      out.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes());
+      out.flush();
+      assertTrue(readFullResponse(in).startsWith("HTTP/1.1 200"));
+
+      // Idle until the server closes the connection.
+      long start = System.currentTimeMillis();
+      assertServerClosed(in);
+      long elapsed = System.currentTimeMillis() - start;
+      assertTrue(elapsed >= 900 && elapsed < 8_000, "The keep-alive close landed at [" + elapsed + "] ms");
+      assertEquals(reported, List.of(), "Reported " + reported);
+      assertEquals(instrumenter.getClosedConnections(), 0);
+    }
+  }
+
+  @Test(groups = "timeouts")
   public void maxConnectionAgeClosesIdleConnection() throws Exception {
     // Use case: A keep-alive connection older than the configured maximum age is closed by the reaper even while idle,
     // and the close is counted once.

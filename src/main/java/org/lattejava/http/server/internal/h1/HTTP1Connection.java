@@ -214,6 +214,12 @@ public class HTTP1Connection extends BaseHTTPConnection {
         try {
           configuration.getHandler().handle(request, response);
           logger.log(Level.TRACE, "[{0}] Handler completed successfully", Thread.currentThread().threadId());
+        } catch (SocketException | SocketTimeoutException e) {
+          // The handler's own IO throws these as well, for example a backend that refuses the connection or doesn't
+          // answer in time, so from the handler they are an IO failure like any other. The catches for them below are
+          // for this connection's own socket outside the handler.
+          closeSocketOnIOException(protocol, response, e);
+          return;
         } finally {
           // Clean up temporary files if instructed to do so.
           // - Note that this is using the request scoped configuration. It is possible for the request handler to disable
@@ -311,13 +317,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
       }
       closeSocketOnly(CloseSocketReason.Expected);
     } catch (IOException e) {
-      // A handler may rethrow the failed read or write wrapped in an IO exception of its own, so it also arrives here.
-      if (clientGone(protocol, e)) {
-        closeSocketOnClientGone(e);
-      } else {
-        logger.log(Level.DEBUG, MessageFormat.format("[{0}] Closing socket with status [{1}]. An IO exception was thrown during processing. These are pretty common.", Thread.currentThread().threadId(), HTTPValues.Status.InternalServerError), e);
-        closeSocketOnError(response, HTTPValues.Status.InternalServerError);
-      }
+      closeSocketOnIOException(protocol, response, e);
     } catch (Throwable e) {
       // HTTPRequest.getBodyBytes() and getFormData() wrap the failed read in a BodyException, and a handler that reads
       // or writes inside a lambda has to wrap the failure in an unchecked exception, so a client that has left also
@@ -439,6 +439,16 @@ public class HTTP1Connection extends BaseHTTPConnection {
     } finally {
       // It is plausible that calling response.close() could throw an exception. We must ensure we close the socket.
       closeSocketOnly(CloseSocketReason.Unexpected);
+    }
+  }
+
+  private void closeSocketOnIOException(HTTP1OutputProtocol protocol, HTTPResponse response, IOException e) {
+    // A handler may rethrow the failed read or write wrapped in an IO exception of its own, so it also arrives here.
+    if (clientGone(protocol, e)) {
+      closeSocketOnClientGone(e);
+    } else {
+      logger.log(Level.DEBUG, MessageFormat.format("[{0}] Closing socket with status [{1}]. An IO exception was thrown during processing. These are pretty common.", Thread.currentThread().threadId(), HTTPValues.Status.InternalServerError), e);
+      closeSocketOnError(response, HTTPValues.Status.InternalServerError);
     }
   }
 
