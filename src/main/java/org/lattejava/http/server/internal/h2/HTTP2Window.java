@@ -9,8 +9,8 @@ import java.util.function.BooleanSupplier;
 /**
  * A flow-control window (RFC 9113 §6.9). One class serves all four windows on a connection: per-stream and
  * connection-level, send and receive. Synchronized throughout; send-side acquirers park on this object's monitor and
- * {@link #increment} wakes them (a no-op costing nanoseconds when nothing waits). Receive-side instances are
- * currently reader-thread-confined, but the synchronization is retained because nothing enforces that confinement.
+ * {@link #increment} wakes them (a no-op costing nanoseconds when nothing waits). A stream's receive window is shared
+ * too: the reader thread takes from it as DATA arrives and the handler's thread gives back as it reads the body.
  *
  * <p>The counter is a {@code long} because RFC 9113 §6.9.2 legitimately drives send windows negative (a
  * SETTINGS_INITIAL_WINDOW_SIZE decrease applies retroactively to open streams).

@@ -8,8 +8,6 @@ import module java.base;
 import module org.lattejava.http;
 import module org.testng;
 
-import java.time.Duration;
-
 import static org.testng.Assert.*;
 
 public class HTTP2ConfigurationTest {
@@ -31,13 +29,11 @@ public class HTTP2ConfigurationTest {
   @Test
   public void builder_round_trips() {
     var c = new HTTP2Configuration()
-        .withHandlerReadTimeout(Duration.ofSeconds(2))
         .withHeaderTableSize(8192)
         .withInitialWindowSize(1048576)
         .withMaxConcurrentStreams(50)
         .withMaxFrameSize(32768)
         .withRateLimits(rl -> rl.withPingMax(20));
-    assertEquals(c.getHandlerReadTimeout(), Duration.ofSeconds(2));
     assertEquals(c.getHeaderTableSize(), 8192);
     assertEquals(c.getInitialWindowSize(), 1048576);
     assertEquals(c.getMaxConcurrentStreams(), 50);
@@ -52,7 +48,6 @@ public class HTTP2ConfigurationTest {
     assertEquals(c.getInitialWindowSize(), 65535);
     assertEquals(c.getMaxConcurrentStreams(), 100);
     assertEquals(c.getMaxFrameSize(), 16384);
-    assertEquals(c.getHandlerReadTimeout(), Duration.ofSeconds(10));
     assertNotNull(c.getRateLimits());
   }
 
@@ -81,7 +76,6 @@ public class HTTP2ConfigurationTest {
   public Object[][] nullArguments() {
     return new Object[][]{
         // Setter, the call that passes null, expected message
-        {"withHandlerReadTimeout", (Consumer<HTTP2Configuration>) c -> c.withHandlerReadTimeout(null), "You cannot set the HTTP/2 handler read timeout to null"},
         {"withRateLimits", (Consumer<HTTP2Configuration>) c -> c.withRateLimits(null), "You cannot pass a null HTTP/2 rate limits consumer"}
     };
   }

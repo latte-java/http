@@ -124,7 +124,7 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
 
   /**
    * Open an h2c prior-knowledge connection and return the socket after the handshake is complete (server SETTINGS and
-   * SETTINGS ACK have been drained).
+   * SETTINGS ACK have been drained, and the server's SETTINGS acknowledged).
    */
   protected Socket openH2CConnection(int port) throws Exception {
     var sock = new Socket("127.0.0.1", port);
@@ -146,6 +146,12 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
       in.readNBytes(length);
       if ((header[3] & 0xFF) == 0x4 && (header[4] & 0x1) != 0) {
         return sock; // SETTINGS ACK — handshake complete.
+      }
+      if ((header[3] & 0xFF) == 0x4) {
+        // RFC 9113 §6.5.3 — acknowledge the server's SETTINGS, as every client does. The server applies its stream
+        // window to the streams that follow once it has this.
+        out.write(new byte[]{0, 0, 0, 0x4, 0x1, 0, 0, 0, 0});
+        out.flush();
       }
     }
   }
@@ -301,6 +307,14 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
         return -1;
       }
     }
+  }
+
+  /**
+   * Writes one whole frame: its header and payload.
+   */
+  protected void writeFrame(OutputStream out, int type, int flags, int streamId, byte[] payload) throws Exception {
+    writeFrameHeader(out, payload.length, type, flags, streamId);
+    out.write(payload);
   }
 
   /**
