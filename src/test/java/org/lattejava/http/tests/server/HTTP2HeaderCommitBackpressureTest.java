@@ -757,7 +757,7 @@ public class HTTP2HeaderCommitBackpressureTest extends BaseHTTP2RawTest {
       response.setHeader("x-request-id", "abc");
       response.setTrailer("x-checksum", "abc");
       protocol = new HTTP2OutputProtocol(response, stream, new HPACKEncoder(table), HTTP2WriterThread.forQueue(queue),
-          new HTTP2Window(65_535), HTTP2Settings.defaults());
+          new HTTP2Window(65_535), HTTP2Settings.defaults(), new Throughput(0, 0));
     }
 
     /** Sends the response's headers or its trailers from a new thread, as a handler does. */

@@ -212,7 +212,8 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
       HPACKEncoder encoder = new HPACKEncoder(new HPACKDynamicTable(peerSettings.headerTableSize()));
 
       var headerHandler = new HTTP2HeaderFrameHandler(configuration, connectionSendWindow, context, decoder, encoder,
-          handledRequests, handlerThreads, instrumenter, listener, peerSettings, socket, writer, () -> draining);
+          handledRequests, handlerThreads, instrumenter, listener, peerSettings, socket, throughput, writer,
+          () -> draining);
       var handlers = new HTTP2StreamFrameHandlers(
           connectionFlowControl,
           new HTTP2DataFrameHandler(configuration.getHTTP2Configuration(), localSettings, writer),

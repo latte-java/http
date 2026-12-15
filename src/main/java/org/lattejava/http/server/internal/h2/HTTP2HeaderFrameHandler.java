@@ -47,13 +47,16 @@ public class HTTP2HeaderFrameHandler {
 
   private final Socket socket;
 
+  private final Throughput throughput;
+
   private final HTTP2WriterThread writer;
 
   public HTTP2HeaderFrameHandler(HTTPServerConfiguration configuration, HTTP2Window connectionSendWindow,
                                  HTTPContext context, HPACKDecoder decoder, HPACKEncoder encoder,
                                  AtomicLong handledRequests, Set<Thread> handlerThreads, Instrumenter instrumenter,
                                  HTTPListenerConfiguration listener, HTTP2Settings peerSettings,
-                                 Socket socket, HTTP2WriterThread writer, BooleanSupplier draining) {
+                                 Socket socket, Throughput throughput, HTTP2WriterThread writer,
+                                 BooleanSupplier draining) {
     this.configuration = configuration;
     this.connectionSendWindow = connectionSendWindow;
     this.context = context;
@@ -66,6 +69,7 @@ public class HTTP2HeaderFrameHandler {
     this.listener = listener;
     this.peerSettings = peerSettings;
     this.socket = socket;
+    this.throughput = throughput;
     this.writer = writer;
   }
 
@@ -189,7 +193,7 @@ public class HTTP2HeaderFrameHandler {
     HTTPResponse response = new HTTPResponse();
     Thread.ofVirtual().name("h2-handler-" + stream.streamId()).start(new HTTP2HandlerDelegate(configuration,
         connectionSendWindow, encoder, handlerThreads, instrumenter, peerSettings, rejection, request, response, stream,
-        writer));
+        throughput, writer));
     handledRequests.incrementAndGet();
     return HTTP2Result.OK;
   }

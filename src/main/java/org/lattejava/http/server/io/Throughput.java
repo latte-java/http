@@ -30,8 +30,6 @@ public class Throughput {
 
   private long firstReadInstant;
 
-  private long firstWroteInstant;
-
   private long lastReadInstant;
 
   private long lastWroteInstant;
@@ -43,6 +41,13 @@ public class Throughput {
   private volatile boolean readInProgress;
 
   private long readWaitNanos;
+
+  // The instant the wait in progress began, or the write epoch if that began later.
+  private long writeStartNanos;
+
+  private long writeWaitNanos;
+
+  private int writesInProgress;
 
   public Throughput(long readThroughputDelay, long writeThroughputDelay) {
     this.readThroughputDelay = readThroughputDelay;
@@ -149,27 +154,56 @@ public class Throughput {
   }
 
   /**
-   * Starts a fresh write-side measurement epoch. Called when a connection begins writing a response.
+   * Starts a fresh write-side measurement epoch. Called when a connection begins writing a response. A wait that is in
+   * progress is measured from here.
    */
   public synchronized void resetWrite() {
-    firstWroteInstant = 0;
     lastWroteInstant = 0;
     numberOfBytesWritten = 0;
+    writeStartNanos = System.nanoTime();
+    writeWaitNanos = 0;
   }
 
-  public synchronized long writeThroughput(long now) {
-    // Haven't written anything yet or not enough time has passed to calculated throughput (2s)
-    if (firstWroteInstant == 0 || numberOfBytesWritten == 0) {
+  /**
+   * Ends a wait that {@link #writeStarted()} began, whether or not the write succeeded.
+   */
+  public synchronized void writeFinished() {
+    if (--writesInProgress == 0) {
+      writeWaitNanos += System.nanoTime() - writeStartNanos;
+    }
+  }
+
+  /**
+   * Signals that the server has bytes for the client and is about to wait on the client to take them: a write to the
+   * socket, or a wait for the flow-control credit to send them. Waits may overlap, on any threads. Time during which
+   * several of them wait is counted once.
+   */
+  public synchronized void writeStarted() {
+    if (writesInProgress++ == 0) {
+      writeStartNanos = System.nanoTime();
+    }
+  }
+
+  /**
+   * The write throughput of the current epoch: the bytes written divided by the time spent waiting on the client to
+   * take them, including a wait that is still in progress. The time the server spends between writes, such as a handler
+   * working on the rest of its response, does not count against the client.
+   *
+   * @return The bytes per second, or {@link Long#MAX_VALUE} until the time spent waiting on the client in this epoch
+   *     reaches the write delay.
+   */
+  public synchronized long writeThroughput() {
+    long waitNanos = writeWaitNanos;
+    if (writesInProgress > 0) {
+      waitNanos += System.nanoTime() - writeStartNanos;
+    }
+
+    // Nothing has waited on the client, or not for long enough to make a meaningful calculation for actual throughput.
+    if (waitNanos <= 0 || waitNanos < writeThroughputDelay * 1_000_000) {
       return Long.MAX_VALUE;
     }
 
-    // Always use currentTime since this calculation is ongoing until the client reads all the bytes
-    long millis = now - firstWroteInstant;
-    if (millis < writeThroughputDelay) {
-      return Long.MAX_VALUE;
-    }
-
-    double result = ((double) numberOfBytesWritten / (double) millis) * 1_000;
+    double result = ((double) numberOfBytesWritten / (double) waitNanos) * 1_000_000_000;
     return Math.round(result);
   }
 
@@ -179,12 +213,7 @@ public class Throughput {
    * @param numberOfBytes The number of bytes.
    */
   public synchronized void wrote(long numberOfBytes) {
-    long now = System.currentTimeMillis();
-    if (firstWroteInstant == 0) {
-      firstWroteInstant = now;
-    }
-
     numberOfBytesWritten += numberOfBytes;
-    lastWroteInstant = now;
+    lastWroteInstant = System.currentTimeMillis();
   }
 }
