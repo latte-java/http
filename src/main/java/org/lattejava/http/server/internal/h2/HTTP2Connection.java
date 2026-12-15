@@ -567,8 +567,9 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
    */
   private boolean rstStream(int streamId, HTTP2ErrorCode code) {
     // Sending RST_STREAM closes the stream. A stream still in the roster has a handler that may be blocked reading the
-    // body; release it and the concurrency slot. Close it before the RST_STREAM is queued: a handler queues its HEADERS
-    // under the stream's monitor after checking that the stream is open, so no HEADERS can follow the RST_STREAM.
+    // body; release it and the concurrency slot. Close it before the RST_STREAM is queued: a handler queues a response
+    // header block under the stream's send lock, after the state change that a closed stream refuses, and the reset
+    // takes that lock. A block already on its way is queued first and no header block can follow the RST_STREAM.
     HTTP2Stream stream = registry.live(streamId);
     if (stream != null) {
       stream.reset();

@@ -47,6 +47,51 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
   }
 
   /**
+   * Waits until a handler that writes without pause has stopped making progress and its thread is parked, which is the
+   * handler waiting on a full writer queue because the client isn't reading.
+   */
+  protected static void awaitStalled(AtomicReference<Thread> handlerThread, AtomicLong written)
+      throws InterruptedException {
+    awaitStalled(() -> handlerThread.get().getState() == Thread.State.WAITING, written);
+  }
+
+  /**
+   * Waits until handlers that write without pause have stopped making progress and {@code parked} reports that their
+   * threads are parked, which is the handlers waiting on a full writer queue because the client isn't reading.
+   */
+  protected static void awaitStalled(BooleanSupplier parked, AtomicLong written) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    long last = -1;
+    while (true) {
+      assertTrue(System.nanoTime() < deadline, "The handlers never stalled, they wrote [" + written.get() + "] bytes");
+      long current = written.get();
+      if (current > 0 && current == last && parked.getAsBoolean()) {
+        return;
+      }
+      last = current;
+      Thread.sleep(500);
+    }
+  }
+
+  /**
+   * Waits until {@code thread} is in {@code expected}, for a test that depends on which kind of wait a thread is in: a
+   * wait with a time limit, one without, or a wait for a monitor. Fails if the thread ends or never gets there.
+   */
+  protected static void awaitState(Thread thread, Thread.State expected) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    while (true) {
+      Thread.State state = thread.getState();
+      if (state == expected) {
+        return;
+      }
+      assertNotEquals(state, Thread.State.TERMINATED, "The thread ended before its state was [" + expected + "]");
+      assertTrue(System.nanoTime() < deadline,
+          "The thread's state is [" + state + "] and never was [" + expected + "]");
+      Thread.sleep(1);
+    }
+  }
+
+  /**
    * Builds an HPACK fragment that is small on the wire and large once decoded: one long literal added to the dynamic
    * table followed by many one-byte references to it. Append it to a header block to push the decoded header list past
    * the server's limit while the block itself stays under it.
@@ -103,6 +148,27 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
         return sock; // SETTINGS ACK — handshake complete.
       }
     }
+  }
+
+  /**
+   * Opens an h2c connection for a client that never reads. Its send windows are as large as they go, so only the
+   * transport limits a response, and its receive buffer is small and fixed, so a response the transport has stopped
+   * stays stopped. The server's handshake frames are left unread.
+   */
+  protected Socket openUnreadConnection(int port) throws Exception {
+    // Sized before connecting. A buffer the transport sizes on its own can grow later and let the response move again.
+    var sock = new Socket();
+    sock.setReceiveBufferSize(16 * 1024);
+    sock.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), port));
+
+    var out = sock.getOutputStream();
+    out.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+    writeFrameHeader(out, 6, 0x4 /* SETTINGS */, 0, 0);
+    out.write(new byte[]{0x00, 0x04, 0x7F, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF}); // INITIAL_WINDOW_SIZE
+    writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 0);
+    out.write(ByteBuffer.allocate(4).putInt(Integer.MAX_VALUE - 65_535).array());
+    out.flush();
+    return sock;
   }
 
   /**
