@@ -196,7 +196,7 @@ public class HTTP2HeaderFrameHandler {
     HTTPResponse response = new HTTPResponse();
     Thread.ofVirtual().name("h2-handler-" + stream.streamId()).start(new HTTP2HandlerDelegate(configuration,
         connectionSendWindow, encoder, handlerThreads, instrumenter, peerSettings, rejection, request, response, stream,
-        writer));
+        throughput, writer));
     handledRequests.incrementAndGet();
     return HTTP2Result.OK;
   }
