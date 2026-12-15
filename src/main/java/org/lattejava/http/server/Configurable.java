@@ -303,6 +303,9 @@ public interface Configurable<T extends Configurable<T>> {
   /**
    * This configures the minimum number of bytes per second that a client must read the response from the server before
    * the server closes the connection. Set this to -1 to disable this check.
+   * <p>
+   * The rate is measured over the time the server spends waiting on the client to take the response. The time a handler
+   * takes to produce the response does not count against the client.
    *
    * @param bytesPerSecond The bytes per second throughput.
    * @return This.
@@ -430,7 +433,7 @@ public interface Configurable<T extends Configurable<T>> {
 
   /**
    * This configures the duration of the initial delay before calculating and enforcing the minimum write throughput.
-   * Defaults to 5 seconds.
+   * Defaults to 5 seconds. The delay is counted in time the server has spent waiting on the client to take the response.
    * <p>
    * This accounts for some warm up period, and exempts short-lived connections that may have smaller payloads that are
    * more difficult to calculate a reasonable minimum write throughput.

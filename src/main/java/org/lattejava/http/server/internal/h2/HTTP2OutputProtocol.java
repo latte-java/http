@@ -31,6 +31,8 @@ public class HTTP2OutputProtocol implements HTTPOutputProtocol {
 
   private final HTTP2Stream stream;
 
+  private final Throughput throughput;
+
   private final HTTP2WriterThread writer;
 
   private HTTP2OutputStream sink;
@@ -40,13 +42,14 @@ public class HTTP2OutputProtocol implements HTTPOutputProtocol {
   private boolean wroteToClient;
 
   HTTP2OutputProtocol(HTTPResponse response, HTTP2Stream stream, HPACKEncoder encoder, HTTP2WriterThread writer,
-                      HTTP2Window connectionSendWindow, HTTP2Settings peerSettings) {
+                      HTTP2Window connectionSendWindow, HTTP2Settings peerSettings, Throughput throughput) {
     this.response = response;
     this.stream = stream;
     this.encoder = encoder;
     this.writer = writer;
     this.connectionSendWindow = connectionSendWindow;
     this.peerSettings = peerSettings;
+    this.throughput = throughput;
   }
 
   @Override
@@ -98,7 +101,7 @@ public class HTTP2OutputProtocol implements HTTPOutputProtocol {
     }
 
     wroteToClient = true;
-    sink = new HTTP2OutputStream(stream, writer, connectionSendWindow, peerSettings.maxFrameSize());
+    sink = new HTTP2OutputStream(stream, writer, connectionSendWindow, peerSettings.maxFrameSize(), throughput);
     return sink;
   }
 
