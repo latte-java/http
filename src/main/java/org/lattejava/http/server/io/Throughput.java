@@ -165,7 +165,7 @@ public class Throughput {
   }
 
   /**
-   * Signals that the wait {@link #writeStarted()} began has ended.
+   * Ends a wait that {@link #writeStarted()} began, whether or not the write succeeded.
    */
   public synchronized void writeFinished() {
     if (--writesInProgress == 0) {

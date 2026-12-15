@@ -525,7 +525,7 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
       res.setStatus(200);
       try {
         // Far more than the socket buffers hold, so the writer thread blocks in its socket write.
-        res.getOutputStream().write(new byte[64 * 1024 * 1024]);
+        res.getOutputStream().write(new byte[16 * 1024 * 1024]);
         res.getOutputStream().close();
       } catch (IOException e) {
         writeFailed.countDown();

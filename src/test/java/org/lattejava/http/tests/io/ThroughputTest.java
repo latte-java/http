@@ -205,7 +205,7 @@ public class ThroughputTest {
     }
     assertEquals(delegate.toByteArray(), new byte[]{1, 2, 3, 4, 5, 6});
 
-    // Six bytes over the three waits is a low, measurable rate.
+    // Every byte counts against the time the writes waited, which makes a low, measurable rate.
     long rate = t.writeThroughput();
     assertTrue(rate > 5 && rate <= 100, "Expected a rate for all the bytes written, got [" + rate + "]");
   }
@@ -222,22 +222,29 @@ public class ThroughputTest {
     // Use case: Time that passes between writes is not charged to the client, so the rate is the bytes written over the
     // time the writes themselves waited.
     var t = new Throughput(0, 0);
+    long start = System.nanoTime();
     waited(t, 20);
-    t.wrote(1_000);
-    Thread.sleep(400);
-    waited(t, 20);
+    long elapsed = System.nanoTime() - start;
     t.wrote(1_000);
 
-    // The pause between the writes would make this a few thousand bytes per second if it counted.
+    Thread.sleep(400);
+
+    start = System.nanoTime();
+    waited(t, 20);
+    elapsed += System.nanoTime() - start;
+    t.wrote(1_000);
+
+    // The time waited is no longer than the two waits took, which it would be if the pause between them counted.
     long rate = t.writeThroughput();
-    assertTrue(rate > 10_000 && rate <= 50_000, "Expected a rate from the waited time only, got [" + rate + "]");
+    assertTrue(rate >= 2_000L * 1_000_000_000 / elapsed && rate <= 50_000,
+        "Expected a rate from the waited time only, got [" + rate + "]");
   }
 
   @Test
   public void writeThroughput_delayBoundary() throws Exception {
     // Use case: Write throughput is withheld until the time spent waiting on the client reaches the calculation delay
     // and is reported from then on.
-    var withheld = new Throughput(0, 60_000);
+    var withheld = new Throughput(0, 500);
     waited(withheld, 20);
     withheld.wrote(5_000);
     assertEquals(withheld.writeThroughput(), Long.MAX_VALUE);
