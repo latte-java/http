@@ -44,9 +44,10 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
 
   private final AtomicLong handledRequests = new AtomicLong();
 
-  // Active handler virtual-threads. Each handler adds itself on entry and removes itself in finally. The connection's
-  // teardown path interrupts every thread in this set so handlers parked on the writer queue or in HTTP2OutputStream's
-  // flow-control wait loop unblock and propagate InterruptedIOException out of the user handler instead of leaking.
+  // Active handler virtual-threads. The reader thread adds each one before starting it, and it removes itself in
+  // finally. The connection's teardown path interrupts every thread in this set so handlers parked on the writer
+  // queue or in HTTP2OutputStream's flow-control wait loop unblock and propagate InterruptedIOException out of the
+  // user handler instead of leaking.
   private final Set<Thread> handlerThreads = ConcurrentHashMap.newKeySet();
 
   // The connection input stream, already wrapped for throughput accounting and positioned immediately after the

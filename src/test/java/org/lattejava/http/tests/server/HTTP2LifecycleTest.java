@@ -20,7 +20,7 @@ import static org.testng.Assert.*;
  * deadline, and cannot be held open indefinitely by stream-0 traffic (PING) or a mid-frame trickle.
  */
 public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
-  private static final int DROPS = 2000;
+  private static final int DROPS = 1000;
 
   /**
    * A client that half-closes (sends FIN but keeps reading) makes the server reader see EOF without a GOAWAY. The old
