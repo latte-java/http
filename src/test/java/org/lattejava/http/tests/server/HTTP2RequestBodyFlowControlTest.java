@@ -472,9 +472,7 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
       }
       res.setStatus(200);
     };
-    // The write floor is off: the PING answered while the response is pending would start its clock, and this test is
-    // not about how long the handler takes.
-    try (var server = makeServer("http", handler, sniffListener()).withMinimumWriteThroughput(-1).start();
+    try (var server = makeServer("http", handler, sniffListener()).start();
          var sock = openH2CConnection(server.getActualPort())) {
       sock.setSoTimeout(10_000);
       var out = sock.getOutputStream();
