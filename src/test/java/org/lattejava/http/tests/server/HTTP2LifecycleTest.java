@@ -20,6 +20,8 @@ import static org.testng.Assert.*;
  * deadline, and cannot be held open indefinitely by stream-0 traffic (PING) or a mid-frame trickle.
  */
 public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
+  private static final int DROPS = 1000;
+
   /**
    * A client that half-closes (sends FIN but keeps reading) makes the server reader see EOF without a GOAWAY. The old
    * code answered with SEVERE + GOAWAY(INTERNAL_ERROR); the fix must close quietly, so {@code readUntilGoaway} returns
@@ -62,6 +64,46 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
       out.flush();
       assertEquals(readUntilResponseHeaders(socket.getInputStream()), 1, "In-flight stream must complete after client GOAWAY");
       socket.close();
+    }
+  }
+
+  @Test
+  public void connectionDroppedAtRequestStartEndsEveryHandler() throws Exception {
+    // Use case: A client that starts a request with a body and drops the connection leaves no handler waiting on that
+    // body. The handler starts as the connection ends, so the drop is repeated to cover the orders they can happen in.
+    var started = new AtomicInteger();
+    var ended = new AtomicInteger();
+    HTTPHandler handler = (req, _) -> {
+      started.incrementAndGet();
+      try {
+        req.getInputStream().readAllBytes();
+      } finally {
+        ended.incrementAndGet();
+      }
+    };
+
+    // HEADERS without END_STREAM for a POST.
+    byte[] block = MINIMAL_HPACK_GET.clone();
+    block[0] = (byte) 0x83; // :method: POST
+    var headers = new ByteArrayOutputStream();
+    writeFrameHeader(headers, block.length, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1);
+    headers.writeBytes(block);
+
+    try (var server = makeServer("http", handler, sniffListener()).start()) {
+      // Start a request and drop the connection, over and over.
+      for (int i = 0; i < DROPS; i++) {
+        try (var sock = openH2CConnection(server.getActualPort())) {
+          sock.getOutputStream().write(headers.toByteArray());
+        }
+      }
+
+      // Every request reached the handler, and every handler ended.
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      while (ended.get() < DROPS && System.nanoTime() < deadline) {
+        Thread.sleep(10);
+      }
+      assertEquals(started.get(), DROPS, "Not every request reached the handler");
+      assertEquals(ended.get(), DROPS, "Handlers were left waiting on a request body after their connection dropped");
     }
   }
 

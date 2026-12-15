@@ -192,9 +192,12 @@ public class HTTP2HeaderFrameHandler {
     }
 
     HTTPResponse response = new HTTPResponse();
-    Thread.ofVirtual().name("h2-handler-" + stream.streamId()).start(new HTTP2HandlerDelegate(configuration,
-        connectionSendWindow, encoder, handlerThreads, instrumenter, peerSettings, rejection, request, response, stream,
-        throughput, writer));
+    Thread handlerThread = Thread.ofVirtual().name("h2-handler-" + stream.streamId()).unstarted(
+        new HTTP2HandlerDelegate(configuration, connectionSendWindow, encoder, handlerThreads, instrumenter,
+            peerSettings, rejection, request, response, stream, throughput, writer));
+    // Registered before it starts, so a connection that ends before the handler first runs still interrupts it.
+    handlerThreads.add(handlerThread);
+    handlerThread.start();
     handledRequests.incrementAndGet();
     return HTTP2Result.OK;
   }
