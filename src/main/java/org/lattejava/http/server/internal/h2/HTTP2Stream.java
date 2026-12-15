@@ -261,8 +261,9 @@ public class HTTP2Stream implements HTTP2FrameHandler {
    * peer, never waits on a full queue. {@link #reset()} does wait, for as long as it takes to queue this stream's
    * header block. That includes the header blocks of other streams that are queued ahead of it.
    *
-   * <p>Lock order: this lock, then this stream's monitor, then the registry's memory of closed and reset streams. And:
-   * this lock, then the encoder's monitor, then the writer queue. Nothing takes this lock while it holds another lock.
+   * <p>Lock order: this lock, then this stream's monitor, then the registry's memory of closed and reset streams, then
+   * the request body's lock. And: this lock, then the encoder's monitor, then the writer queue. Nothing takes this lock
+   * while it holds another lock.
    *
    * @return The lock to hold while a response header block is sent on this stream.
    */

@@ -105,13 +105,11 @@ public class HTTP2InputStream extends InputStream {
         System.arraycopy(data, 0, buffer, tail, first);
         System.arraycopy(data, first, buffer, 0, data.length - first);
         count += data.length;
+        changed.signalAll();
       }
 
       // The handler's next read returns the padding's credit, since returning credit may wait on the writer.
       pendingCredit += padding;
-      if (data.length > 0) {
-        changed.signalAll();
-      }
     } finally {
       lock.unlock();
     }

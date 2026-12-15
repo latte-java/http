@@ -213,7 +213,7 @@ public class HTTP2HeaderCommitBackpressureTest extends BaseHTTP2RawTest {
     // What the reader thread and the reaper do with a stream that is live.
     Map<String, Consumer<QueuedStream>> steps = new LinkedHashMap<>();
     steps.put("read the state", queued -> queued.stream.state());
-    steps.put("look for an open request", queued -> queued.registry.anyRequestSideOpen());
+    steps.put("look for an open request", queued -> queued.registry.requestState());
     steps.put("look for a pending response", queued -> queued.registry.anyResponsePending());
     steps.put("count body bytes", queued -> queued.stream.incrementDataCount(1));
     steps.put("check the body length", queued -> queued.stream.dataLengthMatches());
