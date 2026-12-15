@@ -66,7 +66,6 @@ public class HTTP2HandlerDelegate implements Runnable {
   @Override
   public void run() {
     Thread self = Thread.currentThread();
-    handlerThreads.add(self);
     try {
       // Use a lazy-header output stream: HEADERS are emitted on the first write or flush so that the
       // handler can interleave request reads and response writes (required for bidi-streaming).
