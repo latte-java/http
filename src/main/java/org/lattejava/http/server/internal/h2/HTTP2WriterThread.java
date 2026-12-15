@@ -97,9 +97,8 @@ public class HTTP2WriterThread implements Runnable {
 
   /**
    * Enqueues {@code frame} with a bounded wait. Returns {@code false} (logging at debug) if the writer is already
-   * closed, or if the queue stays full past the timeout — in which case the writer is declared closed, whichever
-   * thread was waiting. Reader-side callers, response headers and a handler returning request-body credit use this;
-   * most ignore the result on fire-and-forget paths.
+   * closed, or if the queue stays full past the timeout — in which case the writer is declared closed. Reader-side,
+   * response-header and request-body-credit callers use this; most ignore the result on fire-and-forget paths.
    *
    * @param frame the frame to enqueue.
    * @return {@code true} if the frame was enqueued.

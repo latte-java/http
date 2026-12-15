@@ -11,16 +11,12 @@ import module org.lattejava.http;
  * The request body of one stream: the bytes the connection's reader thread has received and the handler has not read
  * yet, and the stream's receive-side flow control (RFC 9113 §5.2, §6.9).
  * <p>
- * The reader thread adds the data of each DATA frame and never waits. The stream's receive window is what bounds the
- * bytes held here: the window is only reopened as the handler reads, so a handler that is not reading stops its own
- * client once a window's worth is waiting, and holds up nothing else on the connection. At every instant the bytes held
- * here, the credit not yet returned and the room left in the window add up to the stream's window.
+ * The reader thread appends and never waits. The stream's receive window bounds the bytes held here, because it is only
+ * reopened as the handler reads: the bytes held, the credit not yet returned and the room left in the window always add
+ * up to the stream's window.
  * <p>
- * The handler's read returns credit with a WINDOW_UPDATE once enough has been read. The frame is queued with no lock
- * held, because the writer's queue may be full and the wait for room in it must hold up nobody but this handler.
- * <p>
- * The lock guards the buffer and the credit count, which the reader thread and the handler's thread both change, and
- * its condition is what a handler waits on for the body.
+ * The lock guards the buffer and the credit count. A WINDOW_UPDATE is queued with no lock held, because the wait for
+ * room in the writer's queue must hold up nobody but this handler.
  *
  * @author Daniel DeGroff
  */
@@ -54,24 +50,16 @@ public class HTTP2InputStream extends InputStream {
 
   private volatile long lastReadInstant;
 
-  // Bytes the client has spent from the stream's window that the handler has read, or that were padding, and that have
-  // not been returned with a WINDOW_UPDATE yet.
+  // Window bytes the handler has read, or that were padding, and that have not been returned with a WINDOW_UPDATE yet.
   private int pendingCredit;
 
   private int position;
 
-  /**
-   * @param streamId        The stream this is the request body of.
-   * @param receiveWindow   The stream's receive window. It must be as it was when the stream opened: the client can
-   *                        never have more than that outstanding, so it is the most this holds.
-   * @param creditThreshold The amount of unreturned credit at which a WINDOW_UPDATE is sent.
-   * @param throughput      The connection's throughput, which is told when the client is given room to send.
-   * @param writer          The connection's writer.
-   */
   public HTTP2InputStream(int streamId, HTTP2Window receiveWindow, int creditThreshold, Throughput throughput,
                           HTTP2WriterThread writer) {
     this.streamId = streamId;
     this.receiveWindow = receiveWindow;
+    // The window must be as it was when the stream opened: the client can never have more outstanding than that.
     this.capacity = (int) receiveWindow.available();
     this.creditThreshold = creditThreshold;
     this.throughput = throughput;
@@ -80,9 +68,8 @@ public class HTTP2InputStream extends InputStream {
   }
 
   /**
-   * Fails the handler's read of the body because the stream was reset before the handler read all of it, and drops the
-   * bytes it has not read. A body that ended and was read to its end is left alone, so the handler still sees its end.
-   * No credit is returned from here on. May be called from any thread.
+   * Fails the handler's read of the body because the stream was reset, and drops the unread bytes. A body that ended
+   * and was read to its end is left alone. May be called from any thread.
    */
   public void abort() {
     lock.lock();
@@ -101,12 +88,8 @@ public class HTTP2InputStream extends InputStream {
   }
 
   /**
-   * Adds a DATA frame the client was allowed to send, which the caller has already taken from the stream's receive
-   * window. Never waits. Called from the connection's reader thread.
-   *
-   * @param data    The data of the frame.
-   * @param padding The rest of the frame's flow-controlled length: its padding, which the handler never reads, so its
-   *                credit is owed as soon as it arrives.
+   * Adds a DATA frame the caller has already taken from the stream's receive window; {@code padding} is the rest of
+   * its flow-controlled length. Never waits. Reader-thread-only.
    */
   public void append(byte[] data, int padding) {
     lock.lock();
@@ -124,8 +107,7 @@ public class HTTP2InputStream extends InputStream {
         count += data.length;
       }
 
-      // The handler returns the padding's credit as well, with its next read of data, since returning credit may wait
-      // on the writer.
+      // The handler's next read returns the padding's credit, since returning credit may wait on the writer.
       pendingCredit += padding;
       if (data.length > 0) {
         changed.signalAll();
@@ -136,8 +118,7 @@ public class HTTP2InputStream extends InputStream {
   }
 
   /**
-   * Marks the end of the body. The bytes the handler has not read yet stay readable, and no more credit is returned,
-   * since the client has nothing left to send. Called from the connection's reader thread.
+   * Marks the end of the body. Unread bytes stay readable, and no more credit is returned. Reader-thread-only.
    */
   public void end() {
     lock.lock();
@@ -227,10 +208,7 @@ public class HTTP2InputStream extends InputStream {
     return read;
   }
 
-  /**
-   * Makes room for {@code length} more bytes. The array starts small and grows with the bytes that are waiting, up to
-   * the stream's window, so a small body, or a handler that keeps up, never costs a whole window of memory.
-   */
+  // The array grows with the bytes that are waiting, so a small body never costs a whole window of memory.
   private void ensureRoom(int length) {
     // In long arithmetic: a window may be close to the largest array there is, and these sums would overflow an int.
     long needed = (long) count + length;
@@ -250,19 +228,10 @@ public class HTTP2InputStream extends InputStream {
     position = 0;
   }
 
-  /**
-   * Reopens the stream's receive window by {@code credit} and tells the client. Called with no lock held.
-   * <p>
-   * The body may end, or the stream may be reset, between the handler taking the credit and this frame being written.
-   * RFC 9113 §6.9 has the client accept a WINDOW_UPDATE on a stream it has just ended or that was just reset, so that
-   * is harmless.
-   *
-   * @param credit      The credit to return.
-   * @param creditNanos The instant the credit was taken, under the lock, so it is before anything that ends this body.
-   */
+  // Called with no lock held. The body may end, or the stream be reset, before the frame is written: RFC 9113 §6.9 has
+  // the client accept a WINDOW_UPDATE on such a stream. creditNanos was taken under the lock, when the credit was.
   private void returnCredit(int credit, long creditNanos) throws IOException {
-    // The window reopens before the frame is queued, so the reader thread never sees data arrive against credit it has
-    // not counted.
+    // The window reopens before the frame is queued, so the reader never sees data arrive against uncounted credit.
     receiveWindow.increment(credit);
     throughput.readUnblocked(creditNanos);
     if (!writer.enqueueOrCloseWriter(new HTTP2Frame.WindowUpdateFrame(streamId, credit))) {

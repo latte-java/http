@@ -48,7 +48,6 @@ public class Throughput {
 
   private volatile boolean readInProgress;
 
-  // The instant the client was last given room to send.
   private volatile long readUnblockedNanos;
 
   private long readWaitNanos;
@@ -81,12 +80,9 @@ public class Throughput {
   }
 
   /**
-   * Says whether the client has room to send the bytes the next read waits for. A protocol with flow control calls
-   * this before a read that waits for the client's next bytes, from the thread that makes the read.
-   * <p>
-   * A client with no room can only send once it is given some, so that read's wait counts against the client from
-   * {@link #readUnblocked(long)} on, and not at all if no room is given before the read returns. This covers one read:
-   * once the client has started to send something, it owes the rest of it.
+   * Says whether the client has room to send the bytes the next read waits for. Called by a protocol with flow
+   * control, from the thread that makes the read. With no room, that one read's wait counts against the client only
+   * from {@link #readUnblocked(long)} on.
    *
    * @param blocked True when the client has nothing it is allowed to send.
    */

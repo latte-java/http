@@ -256,10 +256,8 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
             throughput.resetRead();
           }
 
-          // A client that owes request bytes and has no stream window left to send them in is waiting on a handler to
-          // read, as long as no handler is in a write of its response. The wait for its next frame is then the
-          // server's, until a handler returns credit. The epoch is not reset for this, or a client could sit on its
-          // credit, spend all of it at once and never be measured.
+          // While the client waits on a handler, the wait for its next frame is the server's until credit is returned.
+          // The epoch is not reset for this, or a client could sit on its credit, spend it at once and go unmeasured.
           throughput.readBlocked(requestState == HTTP2StreamRegistry.RequestState.WAITING_ON_HANDLER);
 
           HTTP2Frame frame;
@@ -516,9 +514,7 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   protected long lastProgressInstant() {
     // Both scalars are 0 only before any stream exists; processing() is false then, so the guard never divides by an
     // empty history. Once a stream opens, its HEADERS set lastStreamFrameInstant.
-    //
-    // A handler reading a request body is progress too. No frame moves in either direction while a handler works
-    // through a window's worth of body that has already arrived and has not yet read enough of it to return credit.
+    // A handler reading a request body is progress too: no frame moves while it works through a full window.
     HTTP2StreamRegistry r = registry;
     long lastBodyReadInstant = r != null ? r.lastBodyReadInstant() : 0;
     return Math.max(Math.max(lastStreamFrameInstant, throughput.lastWroteInstant()), lastBodyReadInstant);
@@ -534,9 +530,7 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   protected boolean readingRequest() {
     HTTP2FrameReader fr = reader;
     HTTP2StreamRegistry r = registry;
-    // Mid-frame, the client owes the rest of the frame. Between frames it owes request bytes only while it is the one
-    // being waited on: with every window spent and no handler held in a write, the next bytes wait on a handler, and
-    // the slow-reader floor would measure the handler.
+    // Between frames the client is held to the read floor only while it is the one being waited on, not a handler.
     return (fr != null && fr.frameStartInstant() != 0)
         || (r != null && r.requestState() == HTTP2StreamRegistry.RequestState.WAITING_ON_CLIENT);
   }

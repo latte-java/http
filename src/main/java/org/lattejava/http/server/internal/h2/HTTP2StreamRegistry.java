@@ -61,15 +61,10 @@ public class HTTP2StreamRegistry {
   }
 
   /**
-   * Records that the client acknowledged the server's SETTINGS frame, and applies the server's
-   * SETTINGS_INITIAL_WINDOW_SIZE to the streams that opened before it did. Only the first call does anything.
-   * Reader-thread-only.
-   * <p>
-   * RFC 9113 §6.9.2 — until the client has the server's SETTINGS, it sends against the protocol's default window, so a
-   * stream that opens before the acknowledgment starts with at least that much (see {@link #materialize}). The client
-   * changed the window of each of its open streams by the difference when it applied the setting, and the same change
-   * is made here. A smaller window can leave a stream's window negative: the client may send nothing more on that
-   * stream until the handler has read the excess, and the credit for it has been returned (§6.9.3).
+   * Records that the client acknowledged the server's SETTINGS frame, and makes the change the client made when it
+   * applied a smaller SETTINGS_INITIAL_WINDOW_SIZE to the streams it had open (RFC 9113 §6.9.2). That can leave a
+   * stream's window negative until the handler has read the excess and its credit has been returned (§6.9.3). Only the
+   * first call does anything. Reader-thread-only.
    */
   public void acknowledgeLocalSettings() {
     if (localSettingsAcknowledged) {
@@ -259,11 +254,9 @@ public class HTTP2StreamRegistry {
   }
 
   /**
-   * Answers, in one pass over the live streams, what the connection is waiting on for the request bodies that have
-   * not ended. The reader thread asks before each frame and the reaper asks on each check, so both use the same
-   * definition. They ask at different instants, so their answers can differ.
+   * Called by the reader thread before each frame and by the reaper on each check, so their answers can differ.
    *
-   * @return The state of the open request sides. See {@link RequestState}.
+   * @return What the connection is waiting on for its request bodies that have not ended.
    */
   public RequestState requestState() {
     boolean open = false;
@@ -310,8 +303,8 @@ public class HTTP2StreamRegistry {
   }
 
   private HTTP2Stream materialize(int streamId, HTTP2Stream.State state, boolean remembered) {
-    // RFC 9113 §6.9.2 — a client that doesn't have the server's SETTINGS yet may send a whole default window, however
-    // small the configured one is. See acknowledgeLocalSettings().
+    // RFC 9113 §6.9.2 — until the client has the server's SETTINGS it may send a whole default window. See
+    // acknowledgeLocalSettings().
     int receiveWindow = localSettingsAcknowledged
         ? localSettings.initialWindowSize()
         : Math.max(localSettings.initialWindowSize(), HTTP2Settings.DEFAULT_INITIAL_WINDOW_SIZE);
@@ -328,20 +321,16 @@ public class HTTP2StreamRegistry {
     NONE,
 
     /**
-     * The client owes request bytes and is the one being waited on. It has room to send in some stream's window, or a
-     * handler is in a write of its response, where the client decides how long it stays: by withholding send credit or
-     * by not reading. The second case counts however full the request's own window is, or a client could stop a handler
-     * in a write, fill the request's window, and be held to no rate at all.
-     * <p>
-     * The second case can't tell a client that stalls the write from one that paces it, so it also holds while the
-     * client is reading the response. The minimum read throughput then applies to the bytes the client sends, and the
-     * response bytes it takes don't count toward it.
+     * The client owes request bytes and is the one being waited on: some stream's window has room, or a handler is in
+     * a write of its response, which the client can stall. The write counts however full the request's window is, or a
+     * client could stall a write, fill the window and be held to no rate. It also counts while the client is reading
+     * the response, so the minimum read throughput applies to the request bytes it sends meanwhile.
      */
     WAITING_ON_CLIENT,
 
     /**
-     * The client owes request bytes and can't send any: every open request's window is spent and no handler is in a
-     * write. The next bytes wait on a handler reading.
+     * The client owes request bytes and can't send any until a handler reads: every open request's window is spent and
+     * no handler is in a write.
      */
     WAITING_ON_HANDLER
   }

@@ -33,7 +33,8 @@ public class HTTP2Stream implements HTTP2FrameHandler {
 
   private long declaredContentLength = -1; // -1 means unset
 
-  // Set by the handler's thread around each write of the response body, read by the reader thread and the reaper.
+  // True while the handler is inside a write of the response body. Set by the handler's thread, read by the reader
+  // thread and the reaper. See HTTP2StreamRegistry.RequestState#WAITING_ON_CLIENT.
   private volatile boolean inResponseWrite;
 
   private long receivedDataBytes;
@@ -153,9 +154,6 @@ public class HTTP2Stream implements HTTP2FrameHandler {
     }
   }
 
-  /**
-   * @return The request body, or null when the request has none.
-   */
   public HTTP2InputStream body() {
     return body;
   }
@@ -170,9 +168,8 @@ public class HTTP2Stream implements HTTP2FrameHandler {
 
   /**
    * Removes this stream from the roster because the server is sending RST_STREAM on it, and remembers it as recently
-   * reset so a header block the peer already had in flight is ignored (RFC 9113 §5.1). The request body is dropped, so
-   * its memory is freed and a read of it from here on fails instead of waiting for data that is now ignored. Unlike
-   * {@link #reset}, this leaves the stream's state and send window alone, so it is also safe on a handler
+   * reset so a header block the peer already had in flight is ignored (RFC 9113 §5.1). The request body is aborted.
+   * Unlike {@link #reset}, this leaves the stream's state and send window alone, so it is also safe on a handler
    * virtual-thread.
    */
   public void deregisterReset() {
@@ -210,9 +207,6 @@ public class HTTP2Stream implements HTTP2FrameHandler {
     return declaredContentLength == -1 || receivedDataBytes <= declaredContentLength;
   }
 
-  /**
-   * @return True while the handler is inside a write of the response body. See {@link #setInResponseWrite(boolean)}.
-   */
   public boolean inResponseWrite() {
     return inResponseWrite;
   }
@@ -260,11 +254,6 @@ public class HTTP2Stream implements HTTP2FrameHandler {
     declaredContentLength = value;
   }
 
-  /**
-   * Marks whether the handler is inside a write of the response body. A handler there may be parked on the client: for
-   * send credit, or for room in a writer queue the client is not draining. This feeds the slow-reader check through
-   * {@link HTTP2StreamRegistry#requestState()}, and has nothing to do with the slow-writer check.
-   */
   public void setInResponseWrite(boolean inResponseWrite) {
     this.inResponseWrite = inResponseWrite;
   }

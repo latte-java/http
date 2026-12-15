@@ -93,9 +93,7 @@ public class HTTP2OutputStream extends OutputStream {
   }
 
   private void flushAndFragment(boolean endStream) throws IOException {
-    // The stream is marked for as long as this write takes, because a client can hold it here for as long as it likes:
-    // by granting no send credit, or by not reading what the writer has queued. While it does, the client is what the
-    // connection waits on, whatever the state of the request body's window. See HTTP2StreamRegistry#requestState().
+    // The client decides how long this write takes. See HTTP2StreamRegistry.RequestState#WAITING_ON_CLIENT.
     stream.setInResponseWrite(true);
     try {
       fragment(endStream);

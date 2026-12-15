@@ -106,15 +106,13 @@ public class HTTP2Configuration {
 
   /**
    * Sets the initial stream-level flow-control window advertised to the client (RFC 9113 §6.9.2): the request-body
-   * bytes a client may send on one stream ahead of the handler reading them. Defaults to 65535.
+   * bytes a client may send on one stream ahead of the handler reading them. Raise it to speed up uploads over
+   * high-latency links. Defaults to 65535.
    * <p>
-   * The server holds the bytes a handler has not read yet in memory, and reopens the window only as the handler reads.
-   * This window is therefore the most request-body memory one stream uses, and this window times
-   * {@link #withMaxConcurrentStreams(int)} is the most one connection uses: about 6.5 MB at the defaults. Raising it
-   * speeds up uploads over high-latency links at the cost of that memory.
-   * <p>
-   * A client that has not acknowledged the server's settings yet may send up to 65535 bytes on a stream, so until it
-   * does, each stream can hold that much when this is set lower.
+   * Those bytes are held in memory and the window reopens only as the handler reads, so this is the most request-body
+   * memory one stream uses, and this times {@link #withMaxConcurrentStreams(int)} is the most one connection uses:
+   * about 6.5 MB at the defaults. A stream opened before the client acknowledges the server's settings can hold up to
+   * 65535 bytes when this is set lower.
    *
    * @param size The initial window size in bytes.
    * @return This.

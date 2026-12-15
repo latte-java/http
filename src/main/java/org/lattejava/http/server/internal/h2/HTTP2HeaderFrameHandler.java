@@ -169,13 +169,11 @@ public class HTTP2HeaderFrameHandler {
     request.getMultiPartStreamProcessor().setMultipartConfiguration(new MultipartConfiguration(configuration.getMultipartConfiguration()));
 
     if ((f.flags() & HTTP2Frame.FLAG_END_STREAM) != 0) {
-      // No body will follow. Skip the HTTP2InputStream, PushbackInputStream, and HTTPInputStream allocations entirely
-      // — the handler sees a zero-allocation empty stream. Any DATA frame that arrives after END_STREAM-on-HEADERS is
-      // a client protocol violation; the data handler handles a missing body by ignoring per §6.1.
+      // No body will follow, so the handler gets the shared empty stream. DATA that arrives after END_STREAM-on-HEADERS
+      // is a client protocol violation; the data handler ignores it per §6.1.
       request.setInputStream(EmptyHTTPInputStream.INSTANCE);
     } else {
-      // Credit is returned once the handler has read half of the configured window, so the client gets it back before
-      // it runs out and a WINDOW_UPDATE isn't sent for every read.
+      // Credit is returned at half the window: before the client runs out, and not on every read.
       int creditThreshold = Math.max(1, configuration.getHTTP2Configuration().getInitialWindowSize() / 2);
       HTTP2InputStream inputStream = new HTTP2InputStream(stream.streamId(), stream.receiveWindow(), creditThreshold,
           throughput, writer);
@@ -246,9 +244,7 @@ public class HTTP2HeaderFrameHandler {
       return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
     }
 
-    // Deliver trailers to the same HTTPRequest the handler is processing, then end the body so the handler unblocks
-    // from any pending read. Trailers MUST be set before the body ends so the handler that reads-then-getTrailer sees
-    // a populated trailer map.
+    // Trailers MUST be set before the body ends, so a handler that reads to the end and then gets a trailer sees it.
     HTTPRequest request = stream.request();
     if (request != null) {
       for (var field : fields) {

@@ -7,10 +7,7 @@ package org.lattejava.http.server.internal.h2;
 /**
  * Handles a DATA frame addressed to a specific stream. The caller is responsible for empty-DATA rate-limiting, stream-0
  * rejection, and idle/closed/half-closed-remote state checks; this handler processes only streams with a request body.
- * <p>
- * It never waits on the handler. The stream's receive window is the back-pressure (RFC 9113 §5.2): it is taken from
- * here and only reopened as the handler reads the body, so the client of a handler that is not reading runs out of
- * window, and the connection's reader thread goes on serving every other stream.
+ * It never waits on the handler: the stream's receive window is the back-pressure (see {@link HTTP2InputStream}).
  */
 public class HTTP2DataFrameHandler {
   public HTTP2Result handle(HTTP2Stream stream, HTTP2Frame.DataFrame frame) {
