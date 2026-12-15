@@ -511,59 +511,6 @@ public class HTTP2RequestBodyFlowControlTest extends BaseHTTP2RawTest {
   }
 
   @Test
-  public void padding_only_frames_earn_credit_while_handler_waits() throws Exception {
-    // Use case: A handler is waiting for body data and the client sends DATA frames that are all padding. Padding
-    // spends the stream window and is never read, so its credit is returned while the handler waits, and the client can
-    // go on to send several windows of it and then the body.
-    int window = 1_024;
-    var received = new CompletableFuture<Integer>();
-    HTTPHandler handler = (req, res) -> {
-      received.complete(req.getInputStream().readAllBytes().length);
-      res.setStatus(200);
-    };
-    try (var server = makeServer("http", handler, sniffListener()).withHTTP2(h2 -> h2.withInitialWindowSize(window)).start();
-         var sock = openH2CConnection(server.getActualPort())) {
-      sock.setSoTimeout(10_000);
-      var out = sock.getOutputStream();
-      var in = sock.getInputStream();
-      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, post());
-
-      // Three windows of frames with no data: one byte for the pad length and the rest padding.
-      // Then the body, in a last frame that needs credit like the others.
-      byte[] padding = new byte[256];
-      padding[0] = (byte) 255;
-      byte[] body = new byte[5];
-      int frames = 3 * window / padding.length;
-      int credit = window;
-      for (int i = 0; i <= frames; i++) {
-        int needed = i < frames ? padding.length : body.length;
-        while (credit < needed) {
-          out.flush();
-          Frame frame = readFrame(in);
-          assertNotGoaway(frame);
-          if (frame.streamId() == 1) {
-            assertEquals(frame.type(), 0x8 /* WINDOW_UPDATE */, "Unexpected frame with payload " + Arrays.toString(frame.payload()));
-            credit += ByteBuffer.wrap(frame.payload()).getInt();
-            assertTrue(credit <= window, "The stream's window grew to [" + credit + "]");
-          }
-        }
-
-        if (i < frames) {
-          writeFrame(out, 0x0 /* DATA */, 0x8 /* PADDED */, 1, padding);
-        } else {
-          writeFrame(out, 0x0 /* DATA */, 0x1 /* END_STREAM */, 1, body);
-        }
-        credit -= needed;
-      }
-      out.flush();
-
-      // The body itself is all the handler reads.
-      assertEquals(received.get(30, TimeUnit.SECONDS), Integer.valueOf(body.length));
-      assertEquals(awaitFrameOn(in, 1, 0x1 /* HEADERS */).payload()[0], (byte) 0x88 /* :status 200 */);
-    }
-  }
-
-  @Test
   public void second_stream_uploads_while_first_stream_window_is_closed() throws Exception {
     // Use case: One stream's window is spent on a body its handler is not reading, and a second stream on the
     // connection uploads several windows to a handler that reads. The second completes at once, and the first once its

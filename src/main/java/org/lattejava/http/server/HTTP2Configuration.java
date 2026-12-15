@@ -16,9 +16,6 @@ import module java.base;
  */
 @SuppressWarnings("UnusedReturnValue")
 public class HTTP2Configuration {
-  // The largest array the JVM is sure to allocate.
-  private static final int MAX_INITIAL_WINDOW_SIZE = Integer.MAX_VALUE - 8;
-
   private final HTTP2RateLimits rateLimits = new HTTP2RateLimits();
 
   private int connectionWindowSize = 1_048_576;
@@ -119,17 +116,12 @@ public class HTTP2Configuration {
    * A client that has not acknowledged the server's settings yet may send up to 65535 bytes on a stream, so until it
    * does, each stream can hold that much when this is set lower.
    *
-   * @param size The initial window size in bytes, in [0, 2147483639]. The upper limit is the
-   *             largest buffer the server can hold a window's worth of bytes in.
+   * @param size The initial window size in bytes.
    * @return This.
    */
   public HTTP2Configuration withInitialWindowSize(int size) {
     if (size < 0) {
       throw new IllegalArgumentException("The HTTP/2 initial window size must not be negative. Got [" + size + "]");
-    }
-
-    if (size > MAX_INITIAL_WINDOW_SIZE) {
-      throw new IllegalArgumentException("The HTTP/2 initial window size must not be larger than [" + MAX_INITIAL_WINDOW_SIZE + "]. Got [" + size + "]");
     }
 
     this.initialWindowSize = size;

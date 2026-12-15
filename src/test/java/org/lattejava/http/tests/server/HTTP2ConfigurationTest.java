@@ -58,7 +58,6 @@ public class HTTP2ConfigurationTest {
         {ConnectionWindowSize, 65_535},
         {HeaderTableSize, 0},
         {InitialWindowSize, 0},
-        {InitialWindowSize, 2_147_483_639},
         {MaxConcurrentStreams, 0},
         {MaxFrameSize, 16_384},
         {MaxFrameSize, 16_777_215}
@@ -95,7 +94,6 @@ public class HTTP2ConfigurationTest {
         {ConnectionWindowSize, 65_534, "connectionWindowSize must be in [65535, 2147483647]. The protocol cannot shrink the connection window below its initial default. Got [65534]"},
         {HeaderTableSize, -1, "The HTTP/2 header table size must not be negative. Got [-1]"},
         {InitialWindowSize, -1, "The HTTP/2 initial window size must not be negative. Got [-1]"},
-        {InitialWindowSize, 2_147_483_640, "The HTTP/2 initial window size must not be larger than [2147483639]. Got [2147483640]"},
         {MaxConcurrentStreams, -1, "The HTTP/2 max concurrent streams must not be negative. Got [-1]"},
         {MaxFrameSize, 16_383, "The HTTP/2 max frame size [16383] must be in the range [16384, 16777215]."},
         {MaxFrameSize, 16_777_216, "The HTTP/2 max frame size [16777216] must be in the range [16384, 16777215]."}

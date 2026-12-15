@@ -19,8 +19,8 @@ import module org.lattejava.http;
  * The handler's read returns credit with a WINDOW_UPDATE once enough has been read. The frame is queued with no lock
  * held, because the writer's queue may be full and the wait for room in it must hold up nobody but this handler.
  * <p>
- * A lock and a condition are used instead of a monitor so that a handler's virtual thread waiting for the body does not
- * pin its carrier thread.
+ * The lock guards the buffer and the credit count, which the reader thread and the handler's thread both change, and
+ * its condition is what a handler waits on for the body.
  *
  * @author Daniel DeGroff
  */
@@ -124,10 +124,10 @@ public class HTTP2InputStream extends InputStream {
         count += data.length;
       }
 
-      // The handler returns the padding's credit as well, since returning credit may wait on the writer. A handler
-      // waiting on an empty body is woken to do it, or padding alone could spend the whole window.
+      // The handler returns the padding's credit as well, with its next read of data, since returning credit may wait
+      // on the writer.
       pendingCredit += padding;
-      if (data.length > 0 || pendingCredit >= creditThreshold) {
+      if (data.length > 0) {
         changed.signalAll();
       }
     } finally {
@@ -173,67 +173,58 @@ public class HTTP2InputStream extends InputStream {
       return 0;
     }
 
-    // The loop is for a handler woken only to return the credit for padding: it has nothing to hand back, so it returns
-    // the credit and waits again.
-    while (true) {
-      int credit = 0;
-      long creditNanos = 0;
-      int read = 0;
-      lock.lock();
-      try {
-        // The threshold is part of what a read waits for: the credit for padding arrives while the handler waits for
-        // data.
-        while (!aborted && count == 0 && !ended && pendingCredit < creditThreshold) {
-          changed.await();
-        }
-
-        if (aborted) {
-          throw new EOFException("The HTTP/2 stream was reset before the end of the request body.");
-        }
-
-        if (count > 0) {
-          read = Math.min(len, count);
-          int first = Math.min(read, buffer.length - position);
-          System.arraycopy(buffer, position, dst, off, first);
-          System.arraycopy(buffer, 0, dst, off + first, read - first);
-          count -= read;
-          position += first;
-          if (count == 0) {
-            position = 0;
-            if (ended) {
-              // Nothing more will be held here, and the response may go on for a long time.
-              buffer = null;
-            }
-          } else if (position == buffer.length) {
-            position = read - first;
-          }
-
-          pendingCredit += read;
-        } else if (ended) {
-          return -1;
-        }
-
-        if (!ended && pendingCredit >= creditThreshold) {
-          credit = pendingCredit;
-          creditNanos = System.nanoTime();
-          pendingCredit = 0;
-        }
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-        throw new InterruptedIOException();
-      } finally {
-        lock.unlock();
+    int credit = 0;
+    long creditNanos = 0;
+    int read;
+    lock.lock();
+    try {
+      while (!aborted && count == 0 && !ended) {
+        changed.await();
       }
 
-      if (credit > 0) {
-        returnCredit(credit, creditNanos);
+      if (aborted) {
+        throw new EOFException("The HTTP/2 stream was reset before the end of the request body.");
       }
 
-      if (read > 0) {
-        lastReadInstant = System.currentTimeMillis();
-        return read;
+      if (count == 0) {
+        return -1;
       }
+
+      read = Math.min(len, count);
+      int first = Math.min(read, buffer.length - position);
+      System.arraycopy(buffer, position, dst, off, first);
+      System.arraycopy(buffer, 0, dst, off + first, read - first);
+      count -= read;
+      position += first;
+      if (count == 0) {
+        position = 0;
+        if (ended) {
+          // Nothing more will be held here, and the response may go on for a long time.
+          buffer = null;
+        }
+      } else if (position == buffer.length) {
+        position = read - first;
+      }
+
+      pendingCredit += read;
+      if (!ended && pendingCredit >= creditThreshold) {
+        credit = pendingCredit;
+        creditNanos = System.nanoTime();
+        pendingCredit = 0;
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new InterruptedIOException();
+    } finally {
+      lock.unlock();
     }
+
+    if (credit > 0) {
+      returnCredit(credit, creditNanos);
+    }
+
+    lastReadInstant = System.currentTimeMillis();
+    return read;
   }
 
   /**

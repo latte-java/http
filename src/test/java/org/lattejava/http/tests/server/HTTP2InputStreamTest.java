@@ -294,35 +294,6 @@ public class HTTP2InputStreamTest {
     assertEquals(harness.window.available(), 0);
   }
 
-  @Test
-  public void padding_is_credited_while_a_read_waits() throws Exception {
-    // Use case: A handler is waiting for body data when frames that are all padding arrive. Padding below the threshold
-    // earns nothing. Once it reaches the threshold its credit is returned by the waiting handler, which goes on waiting
-    // and then reads the data that follows.
-    var harness = new Harness(100, 50);
-    var read = new CompletableFuture<Integer>();
-    Thread reader = Thread.ofVirtual().start(() -> {
-      try {
-        read.complete(harness.body.read(new byte[10]));
-      } catch (IOException e) {
-        read.completeExceptionally(e);
-      }
-    });
-    awaitWaiting(reader);
-
-    harness.feed(0, 49);
-    awaitWaiting(reader);
-    assertTrue(harness.frames.isEmpty());
-
-    harness.feed(0, 1);
-    assertEquals(harness.frames.poll(30, TimeUnit.SECONDS), new HTTP2Frame.WindowUpdateFrame(STREAM_ID, 50));
-    awaitWaiting(reader);
-    assertFalse(read.isDone());
-
-    harness.feed(3, 0);
-    assertEquals(read.get(30, TimeUnit.SECONDS), Integer.valueOf(3));
-  }
-
   @Test(dataProvider = "windows")
   public void random_appends_and_reads_keep_order_and_credit(int window, int threshold) throws Exception {
     // Use case: Data arrives and is read in random amounts, some of it padded, so that the buffer fills to the window,
