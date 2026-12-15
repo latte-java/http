@@ -7,8 +7,8 @@ package org.lattejava.http.server;
 import module java.base;
 
 /**
- * HTTP/2-specific server configuration: HPACK table size, flow-control window, stream concurrency, frame size, the
- * per-stream handler read timeout, and the frame-flood rate limits. Instantiated with defaults by
+ * HTTP/2-specific server configuration: HPACK table size, flow-control window, stream concurrency, frame size, and
+ * the frame-flood rate limits. Instantiated with defaults by
  * {@link HTTPServerConfiguration} and mutated through {@link HTTPServerConfiguration#withHTTP2(Consumer)}.
  * <p>
  * The maximum header-list size is not configured here; HTTP/2 derives it from the shared
@@ -19,8 +19,6 @@ public class HTTP2Configuration {
   private final HTTP2RateLimits rateLimits = new HTTP2RateLimits();
 
   private int connectionWindowSize = 1_048_576;
-
-  private Duration handlerReadTimeout = Duration.ofSeconds(10);
 
   private int headerTableSize = 4096;
 
@@ -35,14 +33,6 @@ public class HTTP2Configuration {
    */
   public int getConnectionWindowSize() {
     return connectionWindowSize;
-  }
-
-  /**
-   * @return The duration the reader waits for a handler to take a DATA frame, or the end of the body, from its
-   *     per-stream pipe before cancelling the stream with RST_STREAM(CANCEL). Defaults to 10 seconds.
-   */
-  public Duration getHandlerReadTimeout() {
-    return handlerReadTimeout;
   }
 
   /**
@@ -81,9 +71,12 @@ public class HTTP2Configuration {
   }
 
   /**
-   * Sets the connection-level receive flow-control window advertised to the client (RFC 9113 §6.9). Bounds the
-   * unacknowledged request-body bytes in flight across all streams on one connection; raise it for high-throughput
-   * uploads over high-latency links. Defaults to 1 MB.
+   * Sets the connection-level receive flow-control window advertised to the client (RFC 9113 §6.9): the request-body
+   * bytes a client may have in flight across all streams on one connection. Raise it for high-throughput uploads over
+   * high-latency links. Defaults to 1 MB.
+   * <p>
+   * This window is reopened as request-body bytes arrive, not as handlers read them, so it does not bound the memory a
+   * connection uses for request bodies. The stream window does: see {@link #withInitialWindowSize(int)}.
    *
    * @param connectionWindowSize the window in octets, in [65535, 2^31-1].
    * @return this.
@@ -93,18 +86,6 @@ public class HTTP2Configuration {
       throw new IllegalArgumentException("connectionWindowSize must be in [65535, " + Integer.MAX_VALUE + "]. The protocol cannot shrink the connection window below its initial default. Got [" + connectionWindowSize + "]");
     }
     this.connectionWindowSize = connectionWindowSize;
-    return this;
-  }
-
-  /**
-   * Sets the per-stream handler read timeout. Cannot be null.
-   *
-   * @param d The duration.
-   * @return This.
-   */
-  public HTTP2Configuration withHandlerReadTimeout(Duration d) {
-    Objects.requireNonNull(d, "You cannot set the HTTP/2 handler read timeout to null");
-    this.handlerReadTimeout = d;
     return this;
   }
 
@@ -124,7 +105,14 @@ public class HTTP2Configuration {
   }
 
   /**
-   * Sets the initial stream-level flow-control window advertised to the client.
+   * Sets the initial stream-level flow-control window advertised to the client (RFC 9113 §6.9.2): the request-body
+   * bytes a client may send on one stream ahead of the handler reading them. Raise it to speed up uploads over
+   * high-latency links. Defaults to 65535.
+   * <p>
+   * Those bytes are held in memory and the window reopens only as the handler reads, so this is the most request-body
+   * memory one stream uses, and this times {@link #withMaxConcurrentStreams(int)} is the most one connection uses:
+   * about 6.5 MB at the defaults. A stream opened before the client acknowledges the server's settings can hold up to
+   * 65535 bytes when this is set lower.
    *
    * @param size The initial window size in bytes.
    * @return This.

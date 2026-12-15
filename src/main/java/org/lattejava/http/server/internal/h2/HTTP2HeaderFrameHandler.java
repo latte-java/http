@@ -169,14 +169,15 @@ public class HTTP2HeaderFrameHandler {
     request.getMultiPartStreamProcessor().setMultipartConfiguration(new MultipartConfiguration(configuration.getMultipartConfiguration()));
 
     if ((f.flags() & HTTP2Frame.FLAG_END_STREAM) != 0) {
-      // No body will follow. Skip the per-stream pipe, HTTP2InputStream, PushbackInputStream, and HTTPInputStream
-      // allocations entirely — the handler sees a zero-allocation empty stream. Any DATA frame that arrives after
-      // END_STREAM-on-HEADERS is a client protocol violation; the data handler handles a missing pipe by ignoring per §6.1.
+      // No body will follow, so the handler gets the shared empty stream. DATA that arrives after END_STREAM-on-HEADERS
+      // is a client protocol violation; the data handler ignores it per §6.1.
       request.setInputStream(EmptyHTTPInputStream.INSTANCE);
     } else {
-      ArrayBlockingQueue<byte[]> pipe = new ArrayBlockingQueue<>(HTTP2Stream.BODY_PIPE_CAPACITY);
-      stream.setPipe(pipe);
-      HTTP2InputStream inputStream = new HTTP2InputStream(pipe);
+      // Credit is returned at half the window: before the client runs out, and not on every read.
+      int creditThreshold = Math.max(1, configuration.getHTTP2Configuration().getInitialWindowSize() / 2);
+      HTTP2InputStream inputStream = new HTTP2InputStream(stream.streamId(), stream.receiveWindow(), creditThreshold,
+          throughput, writer);
+      stream.setBody(inputStream);
       long maximumContentLength = HTTPTools.getMaxRequestBodySize(request.getContentType(), configuration.getMaxRequestBodySize());
       // Nothing is pushed back on an HTTP/2 stream. The wrapper only satisfies the HTTPInputStream constructor, and it
       // has no instrumenter because the connection counted these bytes when it read the frames.
@@ -246,9 +247,7 @@ public class HTTP2HeaderFrameHandler {
       return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
     }
 
-    // Deliver trailers to the same HTTPRequest the handler is processing, then signal EOF on the body pipe so the
-    // handler unblocks from any pending read. Trailers MUST be set before the EOF sentinel so the handler that
-    // reads-then-getTrailer sees a populated trailer map.
+    // Trailers MUST be set before the body ends, so a handler that reads to the end and then gets a trailer sees it.
     HTTPRequest request = stream.request();
     if (request != null) {
       for (var field : fields) {
@@ -256,11 +255,9 @@ public class HTTP2HeaderFrameHandler {
       }
     }
 
-    // The handler has the same time to make room for the end of the body as it has for a DATA frame.
-    long timeoutMs = configuration.getHTTP2Configuration().getHandlerReadTimeout().toMillis();
-    if (!stream.offerBody(HTTP2InputStream.eofSentinel(), timeoutMs)) {
-      logger.log(Level.DEBUG, "h2 handler on stream [{0}] did not consume body within [{1}ms]; sending RST_STREAM(CANCEL)", stream.streamId(), timeoutMs);
-      return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.CANCEL);
+    HTTP2InputStream body = stream.body();
+    if (body != null) {
+      body.end();
     }
 
     try {

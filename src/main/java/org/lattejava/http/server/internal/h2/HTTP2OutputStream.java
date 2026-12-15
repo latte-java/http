@@ -92,10 +92,14 @@ public class HTTP2OutputStream extends OutputStream {
     writer.enqueueBlocking(frame);
   }
 
-  // The stream's send window is closed when either side resets the stream; the handler's write fails instead of waiting
-  // for credit that will never come.
-  private IOException streamReset() {
-    return new IOException("HTTP/2 stream [" + stream.streamId() + "] was reset");
+  private void flushAndFragment(boolean endStream) throws IOException {
+    // The client decides how long this write takes. See HTTP2StreamRegistry.RequestState#WAITING_ON_CLIENT.
+    stream.setInResponseWrite(true);
+    try {
+      fragment(endStream);
+    } finally {
+      stream.setInResponseWrite(false);
+    }
   }
 
   // Ordering of the END_STREAM frame: at each of the three places below that end the stream, the frame is queued first
@@ -103,7 +107,7 @@ public class HTTP2OutputStream extends OutputStream {
   // the writer as soon as it finds the roster empty, so an empty roster has to mean that every final frame is already
   // in the writer queue ahead of them. If the enqueue is interrupted, the stream is not marked ended and the handler's
   // failure path resets it.
-  private void flushAndFragment(boolean endStream) throws IOException {
+  private void fragment(boolean endStream) throws IOException {
     int size = buffer.size();
     // Fast path: the buffered payload fits in a single DATA frame AND the full credit is available right now in BOTH
     // the stream and connection windows. The all-or-nothing tryAcquire calls make each check+consume one atomic step,
@@ -190,5 +194,11 @@ public class HTTP2OutputStream extends OutputStream {
       enqueue(new HTTP2Frame.DataFrame(stream.streamId(), HTTP2Frame.FLAG_END_STREAM, new byte[0]));
       stream.applySendEndStream(HTTP2Stream.Event.SEND_DATA_END_STREAM);
     }
+  }
+
+  // The stream's send window is closed when either side resets the stream; the handler's write fails instead of waiting
+  // for credit that will never come.
+  private IOException streamReset() {
+    return new IOException("HTTP/2 stream [" + stream.streamId() + "] was reset");
   }
 }
