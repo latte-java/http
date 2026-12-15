@@ -41,8 +41,8 @@ public class HTTP2OutputProtocol implements HTTPOutputProtocol {
 
   private boolean wroteToClient;
 
-  HTTP2OutputProtocol(HTTPResponse response, HTTP2Stream stream, HPACKEncoder encoder, HTTP2WriterThread writer,
-                      HTTP2Window connectionSendWindow, HTTP2Settings peerSettings, Throughput throughput) {
+  public HTTP2OutputProtocol(HTTPResponse response, HTTP2Stream stream, HPACKEncoder encoder, HTTP2WriterThread writer,
+                             HTTP2Window connectionSendWindow, HTTP2Settings peerSettings, Throughput throughput) {
     this.response = response;
     this.stream = stream;
     this.encoder = encoder;
@@ -81,16 +81,15 @@ public class HTTP2OutputProtocol implements HTTPOutputProtocol {
       respFields.add(new HPACKDynamicTable.HeaderField("set-cookie", cookie.toResponseHeader()));
     }
 
-    // RFC 9113 §5.1 — take the stream monitor across the state check, transition, AND enqueue so a concurrent
-    // RECV_RST_STREAM cannot interleave.
-    synchronized (stream) {
-      if (stream.state() == HTTP2Stream.State.CLOSED) {
-        streamReset = true;
-        return OutputStream.nullOutputStream();
-      }
+    // RFC 9113 §5.1 — no header block follows the server's RST_STREAM. The stream's send lock is held from the state
+    // change to the enqueue and HTTP2Stream.reset() takes the same lock, so the block is either queued ahead of the
+    // RST_STREAM or not sent. The wait for room in the writer queue happens under the send lock and not under the
+    // stream's monitor, which the reader thread and the connection reaper take to read the stream's state.
+    synchronized (stream.sendLock()) {
       try {
         stream.applyEvent(HTTP2Stream.Event.SEND_HEADERS_NO_END_STREAM);
       } catch (IllegalStateException ignored) {
+        // The stream is closed, or its response side is. Nothing is encoded.
         streamReset = true;
         return OutputStream.nullOutputStream();
       }
@@ -117,8 +116,9 @@ public class HTTP2OutputProtocol implements HTTPOutputProtocol {
         trailerFields.add(new HPACKDynamicTable.HeaderField(entry.getKey(), v));
       }
     }
-    // Same order as commitHeaders: a stream reset before the trailers are sent gets no trailers, and nothing is encoded.
-    synchronized (stream) {
+    // Same lock and order as commitHeaders: a stream reset before the trailers are sent gets no trailers, and nothing
+    // is encoded.
+    synchronized (stream.sendLock()) {
       try {
         stream.applyEvent(HTTP2Stream.Event.SEND_HEADERS_END_STREAM);
       } catch (IllegalStateException ignored) {
@@ -137,6 +137,9 @@ public class HTTP2OutputProtocol implements HTTPOutputProtocol {
    * the encoder adds fields to the connection's shared dynamic table, so a block that is encoded and then dropped leaves
    * the client's table out of sync for every later response (RFC 7541 §2.3.2). Encoding and enqueueing happen under the
    * encoder's monitor so blocks reach the wire in the order they were encoded.
+   *
+   * <p>The enqueue waits for room when the writer queue is full. The caller holds the stream's send lock for that wait
+   * and must not hold the stream's monitor (see {@link HTTP2Stream#sendLock()}).
    */
   private boolean encodeAndEnqueue(List<HPACKDynamicTable.HeaderField> fields, int flags) {
     synchronized (encoder) {
