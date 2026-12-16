@@ -58,7 +58,7 @@ Key classes:
 I/O layer (`org.lattejava.http.io`):
 - `ChunkedInputStream` / `ChunkedOutputStream` — chunked transfer encoding
 - `MultipartStream` / `MultipartStreamProcessor` — multipart form parsing
-- `HTTPOutputStream` — response output with optional compression and chunking
+- `HTTPOutputStream` (in `org.lattejava.http.server.io`) — response output with optional compression and chunking
 
 The library logs through the JDK's `System.Logger` — no SLF4J/Log4j dependency.
 
