@@ -90,8 +90,7 @@ public class HTTPToolsTest extends BaseTest {
         {"a query", "example.com?name=value"},
         {"a fragment", "example.com#fragment"},
         {"a scheme", "http://example.com"},
-        {"a list of hosts", "example.com, other.example"},
-        {"a list of hosts without a space", "example.com,other.example"},
+        {"a comma followed by a space", "example.com, other.example"},
         {"a space", "exam ple.com"},
         {"a tab", "example.com\t"},
         {"a control character", "example.com\u007F"},
@@ -115,7 +114,8 @@ public class HTTPToolsTest extends BaseTest {
         {"an IPv6 address with an empty zone", "[fe80::1%]"},
         {"text after an IPv6 address", "[::1]example.com"},
         {"an IPv6 address with a port that is not a number", "[::1]:http"},
-        {"an address of a future IP version", "[v1.fe80]"}
+        {"an address of a future IP version without a version", "[v.fe80]"},
+        {"an address of a future IP version without an address", "[v1.]"}
     };
   }
 
@@ -140,7 +140,8 @@ public class HTTPToolsTest extends BaseTest {
         {"a name with a hyphen and a tilde", "my-service~1.internal"},
         {"an internationalized name in its ASCII form", "xn--bcher-kva.example"},
         {"a name with a percent-encoded octet", "caf%C3%A9.example"},
-        {"a name with the other characters a registered name allows", "a!$&'()*+;=b"},
+        {"a name with the other characters a registered name allows", "a!$&'()*+,;=b"},
+        {"a name with a comma", "example.com,other.example"},
         {"a name with an empty port", "example.com:"},
         {"the lowest port", "example.com:0"},
         {"the highest port", "example.com:65535"},
@@ -152,7 +153,8 @@ public class HTTPToolsTest extends BaseTest {
         {"an IPv6 address in upper case", "[2001:DB8::A]:443"},
         {"an IPv6 address that ends in an IPv4 address", "[::ffff:192.0.2.1]"},
         {"an IPv6 address with a zone", "[fe80::1%eth0]:8080"},
-        {"an IPv6 address with a zone after an encoded percent sign", "[fe80::1%25eth0]"}
+        {"an IPv6 address with a zone after an encoded percent sign", "[fe80::1%25eth0]"},
+        {"an address of a future IP version", "[v1.fe80::a+b]:8080"}
     };
   }
 

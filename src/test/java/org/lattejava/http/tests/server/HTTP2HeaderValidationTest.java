@@ -572,12 +572,12 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
         {"user information with a password", ":authority", "admin:secret@a.example"},
         {"another host after a port and an at sign", ":authority", "a.example:443@b.example"},
         {"a path", ":authority", "a.example/path"},
-        {"a list of hosts", ":authority", "a.example, b.example"},
+        {"a comma followed by a space", ":authority", "a.example, b.example"},
         {"a port that is not a number", ":authority", "a.example:http"},
         {"an IPv6 address without square brackets", ":authority", "::1"},
         {"user information", "host", "admin@a.example"},
         {"a path", "host", "a.example/path"},
-        {"a list of hosts", "host", "a.example, b.example"},
+        {"a comma followed by a space", "host", "a.example, b.example"},
         {"a port above the highest port", "host", "a.example:65536"}
     };
   }

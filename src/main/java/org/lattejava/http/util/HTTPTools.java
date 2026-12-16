@@ -140,12 +140,13 @@ public final class HTTPTools {
   /**
    * Determines if the given value is a valid {@code Host} header or {@code :authority} value, which is
    * {@code uri-host [ ":" port ]} (RFC 9110 §7.2) with the host grammar of RFC 3986 §3.2.2. The host is a registered
-   * name, which covers IPv4 addresses, or an IPv6 address in square brackets with an optional zone identifier. User
-   * information, a path, whitespace and anything but digits in the port make the value invalid.
+   * name, which covers IPv4 addresses, or an IP literal in square brackets: an IPv6 address with an optional zone
+   * identifier, or an address of a future IP version. User information, a path, whitespace and anything but digits in
+   * the port make the value invalid.
    * <p>
-   * This is stricter than the grammar in three places. The host can't be empty, because an {@code http} URI with an
-   * empty host is invalid (RFC 9110 §4.2.1). A comma is refused although a registered name allows it, because a comma
-   * is what joins two {@code Host} field lines that an intermediary has combined. The port can't be above 65535.
+   * This is stricter than the grammar in two places. The host can't be empty, because an {@code http} URI with an
+   * empty host is invalid (RFC 9110 §4.2.1), and the port can't be above 65535. A registered name can hold a comma, so
+   * a value with one is a single host name.
    * <p>
    * An IPv6 address is checked for its characters only, not for its structure. The value is scanned once and nothing
    * is allocated.
@@ -156,7 +157,28 @@ public final class HTTPTools {
   public static boolean isValidHost(String value) {
     int length = value.length();
     int index = 0;
-    if (length > 0 && value.charAt(0) == '[') {
+    if (length > 1 && value.charAt(0) == '[' && (value.charAt(1) == 'v' || value.charAt(1) == 'V')) {
+      // IPvFuture = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )
+      index = 2;
+      while (index < length && isHexadecimalCharacter(value.charAt(index))) {
+        index++;
+      }
+
+      if (index == 2 || index == length || value.charAt(index) != '.') {
+        return false;
+      }
+
+      int address = ++index;
+      while (index < length && (value.charAt(index) == ':' || isHostCharacter(value.charAt(index)))) {
+        index++;
+      }
+
+      if (index == address || index == length || value.charAt(index) != ']') {
+        return false;
+      }
+
+      index++;
+    } else if (length > 0 && value.charAt(0) == '[') {
       index = 1;
       while (index < length && isIPv6Character(value.charAt(index))) {
         index++;
@@ -195,7 +217,7 @@ public final class HTTPTools {
           }
 
           index += 3;
-        } else if (c < HOST_CHARS.length && HOST_CHARS[c]) {
+        } else if (isHostCharacter(c)) {
           index++;
         } else {
           return false;
@@ -855,7 +877,7 @@ public final class HTTPTools {
 
   /**
    * Builds the table of characters a registered name can hold besides a percent-encoded octet:
-   * {@code unreserved / sub-delims} (RFC 3986 §3.2.2), without the comma.
+   * {@code unreserved / sub-delims} (RFC 3986 §3.2.2).
    */
   private static boolean[] buildHostCharTable() {
     boolean[] table = new boolean[128];
@@ -863,7 +885,7 @@ public final class HTTPTools {
       table[c] = isUnreservedCharacter(c);
     }
 
-    for (char c : "!$&'()*+;=".toCharArray()) {
+    for (char c : "!$&'()*+,;=".toCharArray()) {
       table[c] = true;
     }
 
@@ -890,6 +912,10 @@ public final class HTTPTools {
 
   private static boolean isHexadecimalCharacter(char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+  }
+
+  private static boolean isHostCharacter(char c) {
+    return c < HOST_CHARS.length && HOST_CHARS[c];
   }
 
   private static boolean isIPv6Character(char c) {
