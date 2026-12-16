@@ -32,8 +32,8 @@ public class HTTP2HandlerDelegate implements Runnable {
   private final HTTP2Settings peerSettings;
 
   // Set when the server rejects the request before calling the handler. The handler is skipped and this is answered
-  // as a response.
-  private final HTTPProcessingException rejection;
+  // as a response: with its own status when it is an HTTPProcessingException, and as a handler's failure otherwise.
+  private final RuntimeException rejection;
 
   private final HTTPRequest request;
 
@@ -47,7 +47,7 @@ public class HTTP2HandlerDelegate implements Runnable {
 
   public HTTP2HandlerDelegate(HTTPServerConfiguration configuration, HTTP2Window connectionSendWindow,
                               HPACKEncoder encoder, Set<Thread> handlerThreads, Instrumenter instrumenter,
-                              HTTP2Settings peerSettings, HTTPProcessingException rejection, HTTPRequest request,
+                              HTTP2Settings peerSettings, RuntimeException rejection, HTTPRequest request,
                               HTTPResponse response, HTTP2Stream stream, Throughput throughput,
                               HTTP2WriterThread writer) {
     this.configuration = configuration;

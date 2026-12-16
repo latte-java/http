@@ -247,6 +247,40 @@ public class HTTPToolsTest extends BaseTest {
     assertHexValue("Ã¶", "C3 B6", StandardCharsets.ISO_8859_1);
   }
 
+  @DataProvider
+  public Object[][] headerValuesWithOddParameters() {
+    return new Object[][]{
+        // An empty parameter between two semicolons is skipped.
+        {"text/html;;charset=UTF-8", "text/html", Map.of("charset", "UTF-8")},
+        {"a;;", "a", Map.of()},
+        // A percent sign in a plain parameter is not an escape.
+        {"form-data; name=\"file\"; filename=\"100% done.pdf\"", "form-data", Map.of("filename", "100% done.pdf", "name", "file")},
+        {"form-data; name=\"file\"; filename=\"C++ notes %41.txt\"", "form-data", Map.of("filename", "C++ notes %41.txt", "name", "file")},
+        {"text/plain; charset=%zz", "text/plain", Map.of("charset", "%zz")},
+        // The three escapes a browser applies to a file name are left as the browser sent them.
+        {"form-data; name=\"file\"; filename=\"a%22b%0D%0A.txt\"", "form-data", Map.of("filename", "a%22b%0D%0A.txt", "name", "file")},
+        // A plus sign in a boundary is part of the boundary.
+        {"multipart/form-data; boundary=a+b", "multipart/form-data", Map.of("boundary", "a+b")},
+        // The extended form is still percent-decoded.
+        {"attachment; filename*=UTF-8''%E2%82%AC%20rates%25.pdf", "attachment", Map.of("filename", "€ rates%.pdf")},
+        // An extended value that can't be decoded is ignored, which leaves the plain one when there is one.
+        {"attachment; filename=\"plain.pdf\"; filename*=UTF-8''%zz.pdf", "attachment", Map.of("filename", "plain.pdf")},
+        {"attachment; filename*=UTF-8''100%.pdf", "attachment", Map.of()},
+        // An extended parameter that ends before its value is empty.
+        {"x; a*'", "x", Map.of("a", "")},
+        // A quote that is never closed ends with the parameter.
+        {"a; b=\"", "a", Map.of("b", "")},
+        {"a; b=\"c", "a", Map.of("b", "c")},
+    };
+  }
+
+  @Test(dataProvider = "headerValuesWithOddParameters")
+  public void parseHeaderValue_odd_parameters(String header, String value, Map<String, String> parameters) {
+    // Use case: A parameter that is empty, malformed or holds a percent sign never fails the header. Only the extended
+    // form is percent-decoded.
+    assertEquals(HTTPTools.parseHeaderValue(header), new HTTPTools.HeaderValue(value, parameters));
+  }
+
   @Test
   public void parseHeaderValue_unsupported_extended_charset_falls_back_to_utf8() {
     // Use case: An RFC 8187 extended parameter naming an unsupported charset is decoded as UTF-8 instead of failing.
