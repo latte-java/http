@@ -8,7 +8,6 @@ import module java.base;
 
 import org.lattejava.http.FileInfo;
 import org.lattejava.http.HTTPProcessingException;
-import org.lattejava.http.ParseException;
 import org.lattejava.http.io.MultipartConfiguration;
 import org.lattejava.http.io.MultipartFileUploadPolicy;
 import org.lattejava.http.io.MultipartStreamProcessor;

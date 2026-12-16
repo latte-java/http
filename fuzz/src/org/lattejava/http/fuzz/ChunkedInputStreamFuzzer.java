@@ -7,7 +7,6 @@ package org.lattejava.http.fuzz;
 import module java.base;
 
 import org.lattejava.http.HTTPProcessingException;
-import org.lattejava.http.ParseException;
 import org.lattejava.http.io.ChunkedInputStream;
 import org.lattejava.http.io.PushbackInputStream;
 
