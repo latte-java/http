@@ -89,6 +89,9 @@ public class HTTP2OutputStream extends OutputStream {
   }
 
   private void enqueue(HTTP2Frame.DataFrame frame) throws InterruptedIOException {
+    if ((frame.flags() & HTTP2Frame.FLAG_END_STREAM) != 0) {
+      stream.markClosing();
+    }
     writer.enqueueBlocking(frame);
   }
 
@@ -106,7 +109,8 @@ public class HTTP2OutputStream extends OutputStream {
   // and the stream leaves the roster second (applySendEndStream). A server shutdown sends its final GOAWAY and stops
   // the writer as soon as it finds the roster empty, so an empty roster has to mean that every final frame is already
   // in the writer queue ahead of them. If the enqueue is interrupted, the stream is not marked ended and the handler's
-  // failure path resets it.
+  // failure path resets it. The stream's MAX_CONCURRENT_STREAMS slot is released before the frame is queued (see
+  // enqueue), because the client can read the frame and open a replacement before the stream has left the roster.
   private void fragment(boolean endStream) throws IOException {
     int size = buffer.size();
     // Fast path: the buffered payload fits in a single DATA frame AND the full credit is available right now in BOTH
