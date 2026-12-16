@@ -74,7 +74,7 @@ public final class HTTP2Tools {
   }
 
   /**
-   * Validates the decoded header list per RFC 9113 §8.1.2.* and §8.2.1. Returns {@code true} if valid. On any
+   * Validates the decoded header list per RFC 9113 §8.1.2.*, §8.2.1 and §8.3.1. Returns {@code true} if valid. On any
    * violation returns {@code false}; the caller is responsible for emitting RST_STREAM(PROTOCOL_ERROR).
    */
   public static boolean validateHeaders(List<HPACKDynamicTable.HeaderField> fields, boolean isTrailer) {
@@ -167,11 +167,36 @@ public final class HTTP2Tools {
       if (!seenPseudo.contains(":path")) {
         return false;
       }
-      // §8.1.2.3/1: :path must not be empty.
+      String authority = null;
+      String host = null;
       for (var f : fields) {
-        if (f.name().equals(":path") && f.value().isEmpty()) {
-          return false;
+        switch (f.name()) {
+          case ":authority" -> authority = f.value();
+          // §8.1.2.3/1: :path must not be empty.
+          case ":path" -> {
+            if (f.value().isEmpty()) {
+              return false;
+            }
+          }
+          // §8.3.1: a Host field that differs from :authority makes the request malformed. :authority becomes the
+          // request's Host header, so a differing or repeated host field would give the handler two answers for the
+          // host of one request. The comparison is exact, so every value the handler reads is the same string.
+          case "host" -> {
+            if (host != null || (authority != null && !authority.equals(f.value()))) {
+              return false;
+            }
+            host = f.value();
+          }
+          default -> {
+          }
         }
+      }
+
+      // RFC 9110 §4.2.1, §4.2.2: an "http" or "https" URI with an empty host is invalid, and the authority of the
+      // target URI comes from :authority or the host field. Without either the request has no host. An empty value
+      // counts as absent.
+      if ((authority == null || authority.isEmpty()) && (host == null || host.isEmpty())) {
+        return false;
       }
     }
 
