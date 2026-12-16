@@ -22,13 +22,15 @@ import static org.testng.Assert.*;
 public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
   // How long a client keeps sending after it reads the end of the connection. The long tail runs well past the quiet
   // period the server waits for, so the server has to keep reading for as long as bytes arrive.
-  private static final int LONG_TAIL_MILLIS = 200;
+  private static final int LONG_TAIL_MILLIS = 1_500;
   /** Minimal HPACK POST: {@code :method POST}, {@code :path /}, {@code :scheme http}, {@code :authority localhost}. */
   private static final byte[] MINIMAL_HPACK_POST = {
       (byte) 0x83, (byte) 0x84, (byte) 0x86, (byte) 0x41, 0x09, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'
   };
   // The short tail ends inside the server's quiet period.
   private static final int SHORT_TAIL_MILLIS = 20;
+  // Large enough that the end of the body is still in the server's socket buffers when the connection is stopped.
+  private static final int SLOW_READER_BODY = 4 * 1024 * 1024;
 
   @Test(dataProvider = "idleShutdowns")
   public void close_ends_cleanly_for_idle_client_starting_an_upload(boolean tls, int tailMillis) throws Exception {
@@ -42,7 +44,7 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
   public void close_ends_silent_client_after_quiet_period(String scheme) throws Exception {
     // Use case: A client that neither sends nor closes when the server shuts down an idle connection reads both GOAWAYs
     // and the end of stream. The server waits one quiet period for it and then ends the connection on its own, so
-    // close() returns promptly and the connection's worker is released.
+    // close() returns after that period and the connection's worker is released.
     boolean tls = scheme.equals("https");
     var instrumenter = new ThreadSafeCountingInstrumenter();
     HTTPHandler handler = (_, res) -> res.setStatus(200);
@@ -60,10 +62,10 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
       assertEquals(readGoaway(in), new int[]{0, 0x0});
       assertEquals(in.readNBytes(9).length, 0);
 
-      // close() waited for the client, but not for long.
+      // close() waited one quiet period for the client, and no longer.
       assertTrue(closer.join(Duration.ofSeconds(5)), "close() did not return");
       long millis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
-      assertTrue(millis >= 50, "close() returned after [" + millis + "] ms");
+      assertTrue(millis >= 1_000, "close() returned after [" + millis + "] ms");
       awaitNoWorkers(instrumenter, 5_000);
     } finally {
       server.close();
@@ -193,6 +195,144 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
     };
   }
 
+  @DataProvider
+  public Object[][] slowReaderStops() {
+    return new Object[][]{
+        {Stop.MaxRequests},
+        {Stop.ServerShutdown}
+    };
+  }
+
+  @Test(dataProvider = "slowReaderStops")
+  public void slow_reader_reads_whole_response_before_connection_ends(Stop stop) throws Exception {
+    // Use case: A client that reads the last response slowly and returns flow-control credit as it goes reads the whole
+    // body, every GOAWAY and then a clean end of stream when the server stops the connection behind that response.
+    // Spec: RFC 9112 §9.6 describes the reset that loses the end of the response.
+    int maxRequests = 10;
+    int lastAt = stop == Stop.MaxRequests ? maxRequests : 1;
+    int lastStreamId = lastAt * 2 - 1;
+    var written = new CountDownLatch(1);
+    var handled = new AtomicInteger();
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(200);
+      if (handled.incrementAndGet() != lastAt) {
+        return;
+      }
+
+      var os = res.getOutputStream();
+      byte[] chunk = new byte[16_384];
+      for (int i = 0; i < SLOW_READER_BODY / chunk.length; i++) {
+        os.write(chunk);
+      }
+      os.close();
+      written.countDown();
+    };
+    var server = makeServer("http", handler, sniffListener());
+    server.withShutdownDuration(Duration.ofSeconds(60));
+    if (stop == Stop.MaxRequests) {
+      server.withMaxRequestsPerConnection(maxRequests);
+    }
+    server.start();
+
+    Thread closer = null;
+    try (var sock = openH2CConnection(server.getActualPort(), 64 * 1024)) {
+      sock.setSoTimeout(10_000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // Send windows so large that only the transport limits the response.
+      writeFrameHeader(out, 6, 0x4 /* SETTINGS */, 0, 0);
+      out.write(new byte[]{0x00, 0x04, 0x7F, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF}); // INITIAL_WINDOW_SIZE
+      writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 0);
+      out.write(ByteBuffer.allocate(4).putInt(Integer.MAX_VALUE - 65_535).array());
+
+      // Complete every request before the last one.
+      int endHeadersAndStream = 0x4 | 0x1;
+      for (int streamId = 1; streamId < lastStreamId; streamId += 2) {
+        writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, endHeadersAndStream, streamId);
+        out.write(MINIMAL_HPACK_GET);
+        out.flush();
+        assertEquals(readUntilResponseHeaders(in), streamId);
+      }
+
+      // Request the large response. A shutdown starts once the handler has written all of it.
+      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1 /* HEADERS */, endHeadersAndStream, lastStreamId);
+      out.write(MINIMAL_HPACK_GET);
+      out.flush();
+      if (stop == Stop.ServerShutdown) {
+        closer = Thread.ofVirtual().start(() -> {
+          try {
+            written.await();
+          } catch (InterruptedException e) {
+            return;
+          }
+          server.close();
+        });
+      }
+
+      // Read at about 1 MB/s and return the credit for every 128 KiB read, as a proxy in front of a slow client does.
+      long body = 0;
+      long unacknowledged = 0;
+      boolean endStream = false;
+      var goaways = new ArrayList<String>();
+      IOException failure = null;
+      try {
+        while (true) {
+          byte[] header = in.readNBytes(9);
+          if (header.length == 0) {
+            break;
+          }
+          if (header.length < 9) {
+            throw new EOFException("The connection ended inside a frame header");
+          }
+
+          int length = ((header[0] & 0xFF) << 16) | ((header[1] & 0xFF) << 8) | (header[2] & 0xFF);
+          int type = header[3] & 0xFF;
+          int frameStreamId = ByteBuffer.wrap(header, 5, 4).getInt() & 0x7FFFFFFF;
+          byte[] payload = in.readNBytes(length);
+          if (payload.length < length) {
+            throw new EOFException("The connection ended inside a frame payload");
+          }
+
+          if (type == 0x0 && frameStreamId == lastStreamId) {
+            body += length;
+            endStream |= (header[4] & 0x1) != 0;
+            unacknowledged += length;
+            if (unacknowledged >= 128 * 1024 && !endStream) {
+              byte[] increment = ByteBuffer.allocate(4).putInt((int) unacknowledged).array();
+              writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 0);
+              out.write(increment);
+              writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, lastStreamId);
+              out.write(increment);
+              out.flush();
+              unacknowledged = 0;
+            }
+            Thread.sleep(length / 1024);
+          } else if (type == 0x7) {
+            int goawayStreamId = ByteBuffer.wrap(payload).getInt() & 0x7FFFFFFF;
+            goaways.add("GOAWAY[" + goawayStreamId + "," + goawayErrorCode(payload) + "]");
+          }
+        }
+      } catch (IOException e) {
+        failure = e;
+      }
+
+      assertNull(failure, "The connection did not end cleanly after [" + body + "] bytes of the body");
+      assertEquals(body, SLOW_READER_BODY);
+      assertTrue(endStream, "The body did not end its stream");
+      List<String> expected = stop == Stop.ServerShutdown
+          ? List.of("GOAWAY[" + Integer.MAX_VALUE + ",0]", "GOAWAY[" + lastStreamId + ",0]")
+          : List.of("GOAWAY[" + lastStreamId + ",0]");
+      assertEquals(goaways, expected);
+
+      if (closer != null) {
+        assertTrue(closer.join(Duration.ofSeconds(10)), "close() did not return");
+      }
+    } finally {
+      server.close();
+    }
+  }
+
   @Test(dataProvider = "inFlightStops")
   public void stop_ends_cleanly_for_client_sending_on_refused_stream(Stop stop, boolean tls, int tailMillis)
       throws Exception {
@@ -271,7 +411,7 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
 
       // The teardown does not hold up the shutdown.
       if (closer != null) {
-        assertTrue(closer.join(Duration.ofSeconds(5)), "close() did not return");
+        assertTrue(closer.join(Duration.ofSeconds(10)), "close() did not return");
       }
     } finally {
       release.countDown();
@@ -295,7 +435,7 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
     };
   }
 
-  @Test(dataProvider = "teardownPoints")
+  @Test(dataProvider = "teardownPoints", groups = "timeouts")
   public void teardown_stops_reading_from_client_that_never_stops_sending(boolean handshake) throws Exception {
     // Use case: A client that keeps trickling bytes after the server ended the connection can't hold it open. The
     // server stops reading and releases the connection's worker within a bounded time.
@@ -321,7 +461,7 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
 
       // Trickle bytes more often than the pause the teardown waits for, until the server lets go of the connection.
       long start = System.nanoTime();
-      long deadline = start + TimeUnit.SECONDS.toNanos(3);
+      long deadline = start + TimeUnit.SECONDS.toNanos(40);
       boolean writable = true;
       while (instrumenter.getWorkers() != 0 && System.nanoTime() < deadline) {
         if (writable) {
@@ -396,7 +536,7 @@ public class HTTP2GracefulTeardownTest extends BaseHTTP2RawTest {
 
       // The teardown does not hold up the shutdown.
       if (closer != null) {
-        assertTrue(closer.join(Duration.ofSeconds(5)), "close() did not return");
+        assertTrue(closer.join(Duration.ofSeconds(10)), "close() did not return");
       }
     } finally {
       server.close();

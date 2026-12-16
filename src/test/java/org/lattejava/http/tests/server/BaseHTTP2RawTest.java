@@ -131,6 +131,19 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
   }
 
   /**
+   * Open an h2c prior-knowledge connection whose receive buffer is fixed before it connects, so a client that reads
+   * slowly holds the response back in the server's socket buffers, and complete the handshake as
+   * {@link #openH2CConnection(int)} does.
+   */
+  protected Socket openH2CConnection(int port, int receiveBufferSize) throws Exception {
+    // Sized before connecting. A buffer the transport sizes on its own can grow and take in the whole response.
+    var sock = new Socket();
+    sock.setReceiveBufferSize(receiveBufferSize);
+    sock.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), port));
+    return completeHTTP2Handshake(sock);
+  }
+
+  /**
    * Open a TLS connection that negotiates {@code h2} through ALPN and return the socket after the HTTP/2 handshake is
    * complete (server SETTINGS and SETTINGS ACK have been drained, and the server's SETTINGS acknowledged).
    */

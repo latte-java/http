@@ -33,11 +33,13 @@ import org.lattejava.http.server.internal.*;
  */
 public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   // The teardown reads and discards what the peer is still sending for at most this long in total, so a peer that
-  // never stops sending can't hold the connection open.
-  private static final int LINGER_MAX_MILLIS = 1_000;
+  // never stops sending can't hold the connection open. A peer still reading the end of a large response keeps sending
+  // WINDOW_UPDATE until it has read it all, so this has to cover draining the socket buffers to a slow reader.
+  private static final int LINGER_MAX_MILLIS = 30_000;
 
-  // The teardown stops reading once the peer has sent nothing for this long.
-  private static final int LINGER_QUIET_MILLIS = 50;
+  // The teardown stops reading once the peer has sent nothing for this long. A peer that is still reading sends
+  // WINDOW_UPDATE as it goes, and on a slow link the gap between them can be long.
+  private static final int LINGER_QUIET_MILLIS = 1_000;
 
   private static final System.Logger logger = System.getLogger(HTTP2Connection.class.getName());
 
@@ -144,7 +146,7 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
           Thread.currentThread().interrupt();
         }
         w.requestStop();
-        if (lingerAfterWriterStop(w)) {
+        if (lingerAfterWriterStop(w, Duration.ofSeconds(1))) {
           return;
         }
       }
@@ -512,7 +514,10 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
 
     sendFinalShutdownGoaway(w);
     w.requestStop();
-    if (lingerAfterWriterStop(w)) {
+
+    // The writer may still be sending the end of a large response to a slow reader. The shutdown deadline still bounds
+    // this wait: it interrupts the reader, which closes the socket and ends the writer.
+    if (lingerAfterWriterStop(w, Duration.ofMillis(LINGER_MAX_MILLIS))) {
       return;
     }
 
@@ -605,22 +610,23 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
 
   /**
    * The start of the lingering close for a thread other than the reader that has just requested the writer's stop.
-   * Waits for the writer to flush, half-closes the output so the peer reads the end of the stream right after the last
-   * frame, and gives the reader a moment to leave its frame loop on its own: the peer answers with its own end of
-   * stream, or sends another frame and the reader sees that the writer has stopped.
+   * Waits up to {@code writerWait} for the writer to flush, half-closes the output so the peer reads the end of the
+   * stream right after the last frame, and gives the reader a moment to leave its frame loop on its own: the peer
+   * answers with its own end of stream, or sends another frame and the reader sees that the writer has stopped.
    *
    * <p>The wait is for the reader to leave the loop, which takes a whole frame, not for bytes to arrive. A peer whose
    * frame takes longer than the wait to arrive, such as a large DATA frame on a slow link, is still mid-frame when the
    * wait ends. The caller then ends the read under it, and that peer's later bytes are answered with a reset.
    *
+   * @param writerWait How long to wait for the writer to flush what is queued before giving up on the half-close.
    * @return True when the reader has left its frame loop. Its teardown then reads what the peer is still sending and
    *     closes the socket, and the caller must leave the socket alone. False when the caller has to end the reader's
    *     read itself.
    */
-  private boolean lingerAfterWriterStop(HTTP2WriterThread w) {
+  private boolean lingerAfterWriterStop(HTTP2WriterThread w, Duration writerWait) {
     // Half-close only once the writer thread has ended. While it is blocked in a write to a peer that stopped reading,
     // a half-close on a TLS socket waits behind that write and can't be interrupted.
-    if (!w.join(Duration.ofSeconds(1))) {
+    if (!w.join(writerWait)) {
       return false;
     }
 
