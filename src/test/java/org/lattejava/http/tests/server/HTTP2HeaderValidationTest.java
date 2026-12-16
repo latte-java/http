@@ -63,6 +63,37 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
     return hpackExact(fields);
   }
 
+  /**
+   * Sends a GET / request with the supplied host fields and asserts that its stream is reset with PROTOCOL_ERROR
+   * before the handler runs, and that the next request on the same connection is answered.
+   */
+  private void assertStreamResetAndConnectionServes(String[] hostFields) throws Exception {
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var handlerCalls = new AtomicInteger();
+    HTTPHandler handler = (_, res) -> {
+      handlerCalls.incrementAndGet();
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // The stream with the malformed host fields is reset.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, hpackWithHosts(hostFields));
+      out.flush();
+      assertEquals(readUntilRstStream(in), 0x1);
+      assertEquals(handlerCalls.get(), 0);
+
+      // A following request on the same connection is answered.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3, hpackWith(List.of()));
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 3);
+      assertEquals(handlerCalls.get(), 1);
+    }
+  }
+
   // ─── §8.1.2/1: uppercase header name ────────────────────────────────────────────────────────────
 
   /**
@@ -393,30 +424,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
     // Use case: A request whose host field differs from :authority, or that has more than one host field, is
     // malformed: the stream is reset with PROTOCOL_ERROR, the handler never runs and the connection keeps serving.
     // Spec: RFC 9113 §8.3.1.
-    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
-    var handlerCalls = new AtomicInteger();
-    HTTPHandler handler = (_, res) -> {
-      handlerCalls.incrementAndGet();
-      res.setStatus(200);
-    };
-    try (var server = makeServer("http", handler, listener).start();
-         var sock = openH2CConnection(server.getActualPort())) {
-      sock.setSoTimeout(5000);
-      var out = sock.getOutputStream();
-      var in = sock.getInputStream();
-
-      // The stream with the conflicting or repeated host is reset.
-      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, hpackWithHosts(hostFields));
-      out.flush();
-      assertEquals(readUntilRstStream(in), 0x1);
-      assertEquals(handlerCalls.get(), 0);
-
-      // A following request on the same connection is answered.
-      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3, hpackWith(List.of()));
-      out.flush();
-      assertEquals(readUntilResponseHeaders(in), 3);
-      assertEquals(handlerCalls.get(), 1);
-    }
+    assertStreamResetAndConnectionServes(hostFields);
   }
 
   @DataProvider
@@ -434,6 +442,28 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
         {new String[]{"host", "a.example", "host", "a.example"}},
         // Two host fields that both match :authority
         {new String[]{":authority", "a.example", "host", "a.example", "host", "a.example"}}
+    };
+  }
+
+  @Test(dataProvider = "missingHosts")
+  public void request_without_a_host_triggers_rst_stream(String[] hostFields) throws Exception {
+    // Use case: A request that names no host, because it has neither :authority nor a host field or only empty ones,
+    // is malformed: the stream is reset with PROTOCOL_ERROR, the handler never runs and the connection keeps serving.
+    // Spec: RFC 9110 §4.2.1 and §4.2.2, RFC 9113 §8.3.1.
+    assertStreamResetAndConnectionServes(hostFields);
+  }
+
+  @DataProvider
+  public Object[][] missingHosts() {
+    return new Object[][]{
+        // Neither :authority nor a host field
+        {new String[]{}},
+        // An empty :authority
+        {new String[]{":authority", ""}},
+        // An empty host field
+        {new String[]{"host", ""}},
+        // An empty :authority and an empty host field
+        {new String[]{":authority", "", "host", ""}}
     };
   }
 

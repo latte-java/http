@@ -191,6 +191,13 @@ public final class HTTP2Tools {
           }
         }
       }
+
+      // RFC 9110 §4.2.1, §4.2.2: an "http" or "https" URI with an empty host is invalid, and the authority of the
+      // target URI comes from :authority or the host field. Without either the request has no host. An empty value
+      // counts as absent.
+      if ((authority == null || authority.isEmpty()) && (host == null || host.isEmpty())) {
+        return false;
+      }
     }
 
     return true;

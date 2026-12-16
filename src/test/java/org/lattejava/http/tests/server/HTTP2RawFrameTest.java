@@ -2322,6 +2322,7 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
           new HPACKDynamicTable.HeaderField(":method", "GET"),
           new HPACKDynamicTable.HeaderField(":scheme", "http"),
           new HPACKDynamicTable.HeaderField(":path", "/"),
+          new HPACKDynamicTable.HeaderField(":authority", "localhost"),
           new HPACKDynamicTable.HeaderField("accept-encoding", "gzip")
       ));
       writeFrameHeader(out, requestHeaders.length, 0x1, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1);
