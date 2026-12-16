@@ -131,6 +131,18 @@ target(name: "format", description: "Formats the source code using IntelliJ's CL
   file.execute(cmd: ["${SYS["user.home"]}/Applications/IntelliJ IDEA.app/Contents/bin/format.sh", "-r", "-s", ".idea/codeStyles/Project.xml", "src/test/java/"])
 }
 
+// Not part of test or int: it needs Docker, and it fails while a known finding is open. See tools/fuzz.sh.
+target(name: "fuzz", description: "Fuzzes the parsers with Jazzer in Docker. Switches: --seconds=<per target> --target=<harness class> --jobs=<targets at once>") {
+  var cmd = ["./tools/fuzz.sh"]
+  for (name in ["jobs", "seconds", "target"]) {
+    if (switches.values(name) != null) {
+      cmd << "--" + name + "=" + switches.values(name)[0]
+    }
+  }
+
+  file.execute(cmd: cmd)
+}
+
 target(name: "print-dependency-tree", description: "Prints the dependency tree") {
   dependency.printFull()
 }
