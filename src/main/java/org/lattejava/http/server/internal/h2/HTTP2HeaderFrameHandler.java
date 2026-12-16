@@ -14,6 +14,7 @@ import org.lattejava.http.io.MultipartConfiguration;
 import org.lattejava.http.io.PushbackInputStream;
 import org.lattejava.http.server.HTTPContext;
 import org.lattejava.http.server.Instrumenter;
+import org.lattejava.http.server.internal.HTTPRequestValidator;
 import org.lattejava.http.util.HTTPTools;
 
 /**
@@ -133,7 +134,7 @@ public class HTTP2HeaderFrameHandler {
     HTTPRequest request = new HTTPRequest(context, configuration.getContextPath(),
         listener.getCertificate() != null ? "https" : "http", listener.getPort(),
         socket.getInetAddress().getHostAddress());
-    BadRequestException rejection = HTTP2Tools.populateRequest(request, fields);
+    HTTPProcessingException rejection = HTTP2Tools.populateRequest(request, fields);
     stream.setRequest(request);
 
     // §8.1.2.6: track declared content-length for DATA frame validation.
@@ -189,6 +190,14 @@ public class HTTP2HeaderFrameHandler {
     // behind a response the client has already seen.
     if (instrumenter != null) {
       instrumenter.acceptedRequest();
+    }
+
+    // A Content-Encoding the server can't decode gets a 415 from the handler thread. A header decoding failure wins.
+    if (rejection == null) {
+      String unsupportedContentEncoding = HTTPRequestValidator.findUnsupportedContentEncoding(request);
+      if (unsupportedContentEncoding != null) {
+        rejection = new UnsupportedContentEncodingException(unsupportedContentEncoding);
+      }
     }
 
     HTTPResponse response = new HTTPResponse();
@@ -268,5 +277,12 @@ public class HTTP2HeaderFrameHandler {
       logger.log(Level.DEBUG, MessageFormat.format("Trailers HEADERS ignored on stream [{0}] in state [{1}]", stream.streamId(), stream.state()), e);
     }
     return HTTP2Result.OK;
+  }
+
+  /** The 415 for a request whose Content-Encoding names a coding the server can't decode. */
+  private static class UnsupportedContentEncodingException extends HTTPProcessingException {
+    private UnsupportedContentEncodingException(String contentEncoding) {
+      super(HTTPValues.Status.UnsupportedMediaType, "Unsupported Media Type", "The Content-Encoding [" + contentEncoding + "] is not supported.");
+    }
   }
 }

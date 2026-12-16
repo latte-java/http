@@ -31,7 +31,8 @@ public class HTTP2HandlerDelegate implements Runnable {
 
   private final HTTP2Settings peerSettings;
 
-  // Set when the request headers couldn't be decoded. The handler is skipped and this is answered as a response.
+  // Set when the server rejects the request before calling the handler. The handler is skipped and this is answered
+  // as a response.
   private final HTTPProcessingException rejection;
 
   private final HTTPRequest request;
