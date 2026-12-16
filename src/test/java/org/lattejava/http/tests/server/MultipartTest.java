@@ -360,6 +360,74 @@ public class MultipartTest extends BaseTest {
     }
   }
 
+  @DataProvider
+  public Object[][] malformedBodies() {
+    List<String> bodies = List.of(
+        // A part without a Content-Disposition header.
+        """
+            ------WebKitFormBoundaryTWfMVJErBoLURJIe\r
+            Content-Type: text/plain\r
+            \r
+            bar\r
+            ------WebKitFormBoundaryTWfMVJErBoLURJIe--""",
+        // A part whose Content-Disposition header has no name.
+        """
+            ------WebKitFormBoundaryTWfMVJErBoLURJIe\r
+            Content-Disposition: form-data\r
+            \r
+            bar\r
+            ------WebKitFormBoundaryTWfMVJErBoLURJIe--""",
+        // A body that ends in the middle of a part.
+        """
+            ------WebKitFormBoundaryTWfMVJErBoLURJIe\r
+            Content-Disposition: form-data; name="foo"\r
+            \r
+            bar""",
+        // A boundary followed by something other than a line ending or the closing dashes.
+        """
+            ------WebKitFormBoundaryTWfMVJErBoLURJIe\r
+            Content-Disposition: form-data; name="foo"\r
+            \r
+            bar\r
+            ------WebKitFormBoundaryTWfMVJErBoLURJIe;;""",
+        // A body without any boundary.
+        "This body is long enough to hold a boundary, and it doesn't contain one."
+    );
+
+    List<Object[]> cases = new ArrayList<>();
+    for (HttpClient.Version version : List.of(HttpClient.Version.HTTP_1_1, HttpClient.Version.HTTP_2)) {
+      for (String body : bodies) {
+        cases.add(new Object[]{version, body});
+      }
+    }
+    return cases.toArray(Object[][]::new);
+  }
+
+  @Test(dataProvider = "malformedBodies")
+  public void post_malformed_body_is_a_client_error(HttpClient.Version version, String body) throws Exception {
+    // Use case: A multipart body that can't be parsed is the client's mistake. HTTP/1.1 and HTTP/2 answer it with the
+    // same client error, and neither reports it as a failure of the handler.
+    var reported = new AtomicInteger();
+    HTTPHandler handler = (req, res) -> {
+      req.getFormData();
+      res.setStatus(200);
+    };
+
+    try (HTTPServer ignore = makeServer("https", handler).withUnexpectedExceptionHandler(_ -> reported.incrementAndGet()).start();
+         var client = HttpClient.newBuilder().sslContext(SecurityTools.clientContext(rootCertificate)).version(version).build()) {
+      var response = client.send(
+          HttpRequest.newBuilder()
+                     .uri(makeURI("https", ""))
+                     .header(HTTPValues.Headers.ContentType, "multipart/form-data; boundary=----WebKitFormBoundaryTWfMVJErBoLURJIe")
+                     .POST(HttpRequest.BodyPublishers.ofString(body)).build(),
+          HttpResponse.BodyHandlers.discarding()
+      );
+      assertEquals(response.version(), version);
+      assertEquals(response.statusCode(), 400);
+      assertEquals(reported.get(), 0, "The unexpected exception handler was called for a client error");
+    }
+  }
+
   @Test(dataProvider = "schemes")
   public void post_server_configuration_fileTooBig(String scheme) throws Exception {
     // File too big even though the overall request size is ok.

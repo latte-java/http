@@ -17,22 +17,22 @@ package org.lattejava.http;
 
 /**
  * An exception that is thrown when an HTTP message fails to parse correctly due to an invalid character or similar
- * issue.
+ * issue. The message came from the client, so the server answers with a {@code 400 Bad Request} on every protocol.
  *
  * @author Brian Pontarelli
  */
-public class ParseException extends RuntimeException {
+public class ParseException extends HTTPProcessingException {
   private final String state;
 
   private Integer index;
 
   public ParseException(String message) {
-    super(message);
+    super(400, "Bad Request", message);
     this.state = null;
   }
 
   public ParseException(String message, String state) {
-    super(message);
+    super(400, "Bad Request", message);
     this.state = state;
   }
 
