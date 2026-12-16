@@ -32,6 +32,10 @@ import org.lattejava.http.server.internal.*;
  * @author Daniel DeGroff
  */
 public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
+  // The size of the buffer a cleartext connection reads through. A client sends many small frames in one segment, and
+  // without the buffer each of them costs two reads of the socket.
+  private static final int INPUT_BUFFER_SIZE = 8 * 1024;
+
   // The teardown reads and discards what the peer is still sending for at most this long in total, so a peer that
   // never stops sending can't hold the connection open. A peer still reading the end of a large response keeps sending
   // WINDOW_UPDATE until it has read it all, so this has to cover draining the socket buffers to a slow reader.
@@ -60,7 +64,9 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   private final Set<Thread> handlerThreads = ConcurrentHashMap.newKeySet();
 
   // The connection input stream, already wrapped for throughput accounting and positioned immediately after the
-  // HTTP/2 connection preface, which ProtocolSelector read and validated before constructing this connection.
+  // HTTP/2 connection preface, which ProtocolSelector read and validated before constructing this connection. Buffered
+  // on a cleartext connection. A TLS socket already hands out its bytes from the record it decrypted, so a second
+  // buffer there would only copy them again.
   private final InputStream inputStream;
 
   private final Instrumenter instrumenter;
@@ -117,7 +123,7 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
     this.context = context;
     this.instrumenter = instrumenter;
     this.listener = listener;
-    this.inputStream = inputStream;
+    this.inputStream = socket instanceof SSLSocket ? inputStream : new BufferedInputStream(inputStream, INPUT_BUFFER_SIZE);
     this.buffers = new HTTPBuffers(configuration);
     this.localSettings = HTTP2Settings.fromConfiguration(configuration.getHTTP2Configuration(), configuration.getMaxRequestHeaderSize());
     this.rateLimits = new HTTP2RateLimitsTracker(configuration.getHTTP2Configuration().getRateLimits());

@@ -201,6 +201,44 @@ public class HTTP2InstrumenterTest extends BaseHTTP2RawTest {
   }
 
   @Test
+  public void frames_sent_together_read_together() throws Exception {
+    // Use case: Requests a cleartext client sends in one write are read from the socket in fewer reads than there are
+    // requests, and each of them is answered.
+    var reads = new AtomicInteger();
+    var instrumenter = new CountingInstrumenter() {
+      @Override
+      public void readFromClient(long bytes) {
+        reads.incrementAndGet();
+        super.readFromClient(bytes);
+      }
+    };
+    try (var server = h2cServer(instrumenter).start(); var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+
+      // The reads of the handshake are over once a PING is answered.
+      assertPingAcked(sock);
+      int readsBefore = reads.get();
+
+      // Several requests in one write.
+      int requests = 10;
+      var batch = new ByteArrayOutputStream();
+      for (int i = 0; i < requests; i++) {
+        batch.write(frame(HEADERS, END_HEADERS | END_STREAM, 1 + 2 * i, MINIMAL_HPACK_GET));
+      }
+      out.write(batch.toByteArray());
+      out.flush();
+
+      for (int i = 0; i < requests; i++) {
+        assertTrue(readUntilResponseHeaders(sock.getInputStream()) > 0, "A request was not answered");
+      }
+
+      assertEquals(instrumenter.getAcceptedRequests(), requests);
+      assertTrue(reads.get() - readsBefore < requests, "The requests took [" + (reads.get() - readsBefore) + "] reads");
+    }
+  }
+
+  @Test
   public void graceful_client_goaway_not_counted_as_closed() throws Exception {
     // Use case: A connection the client ends with a graceful GOAWAY is an expected close, so it is not counted as a
     // closed connection.
