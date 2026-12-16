@@ -103,16 +103,16 @@ public class HTTP2FrameReader {
 
   private HTTP2Frame readRawFrame() throws IOException {
     // Stamp the mid-frame marker on the FIRST byte so the reaper and the reader loop can tell a between-frames idle
-    // (marker 0) from a mid-frame stall (marker set). A one-byte read isolates the blocking boundary; the marker is
-    // cleared once the whole raw frame is decoded. Exception paths intentionally leave it set — the connection is
-    // dying anyway.
-    int first = in.read();
-    if (first == -1) {
+    // (marker 0) from a mid-frame stall (marker set). The first read is the blocking boundary: it returns as soon as
+    // any of the header has arrived, which is usually all nine bytes, and the rest is read with the marker set. The
+    // marker is cleared once the whole raw frame is decoded. Exception paths intentionally leave it set — the
+    // connection is dying anyway.
+    int read = in.read(buffer, 0, 9);
+    if (read == -1) {
       throw new EOFException("Connection closed before frame header");
     }
     frameStartInstant = System.currentTimeMillis();
-    buffer[0] = (byte) first;
-    if (in.readNBytes(buffer, 1, 8) != 8) {
+    if (read < 9 && in.readNBytes(buffer, read, 9 - read) != 9 - read) {
       throw new EOFException("Connection closed before frame header");
     }
 
