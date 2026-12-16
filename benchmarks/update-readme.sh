@@ -406,7 +406,7 @@ if jq -e '.results[] | select(.scenario == "h2-io" and .tool == "h2load")' "${LA
       echo ""
     fi
 
-    echo "**See [docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for the full 6-scenario breakdown across self / jetty / tomcat / netty — including HTTP/1, CPU-bound, multiplexed stream concurrency, browser-shape connection concurrency, large-response throughput, and per-scenario rationale on what each scenario was designed to expose."
+    echo "**See [docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for every scenario across all six servers — including HTTP/1, CPU-bound, multiplexed stream concurrency, browser-shape connection concurrency, large-response throughput, and per-scenario rationale on what each scenario was designed to expose."
     echo ""
     printf "_Benchmark performed %s on %s, %sGB RAM%s._%s\n" \
       "${DATE_FORMATTED}" "${SYSTEM_DESC}" "${RAM_GB}" "${MACHINE_LINE}" "${OS_LINE}"

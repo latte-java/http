@@ -29,6 +29,8 @@ If you are using Latte, you can add this to your build file:
 dependency(id: "org.lattejava:http:0.4.0")
 ```
 
+This library requires Java 25 or newer.
+
 **NOTE:** We might support Maven in the future, but the plan for now is to support the Latte CLI tool.
 
 ## Examples Usages:
@@ -124,9 +126,9 @@ Now you can load these into the HTTP server like this:
 ```java
 import java.nio.file.Files;
 import java.nio.file.Paths;
-import java.time.Duration;
 
 import org.lattejava.http.server.HTTPHandler;
+import org.lattejava.http.server.HTTPListenerConfiguration;
 import org.lattejava.http.server.HTTPServer;
 
 public class Example {
@@ -145,6 +147,7 @@ public class Example {
 
     HTTPServer server = new HTTPServer().withHandler(handler)
                                         .withListener(new HTTPListenerConfiguration(4242, certificate, privateKey));
+    server.start();
     // Use server
     server.close();
   }
@@ -201,7 +204,7 @@ On HTTP/2, Latte HTTP and Netty are the two fastest servers in every scenario. L
 | Apache Tomcat  |       99,401 |            0 |              0.97 |              2.00 |        105.6% |
 | Undertow       |      103,543 |            0 |              1.01 |              2.10 |        110.0% |
 
-**See [docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for the full 6-scenario breakdown across self / jetty / tomcat / netty — including HTTP/1, CPU-bound, multiplexed stream concurrency, browser-shape connection concurrency, large-response throughput, and per-scenario rationale on what each scenario was designed to expose.
+**See [docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for every scenario across all six servers — including HTTP/1, CPU-bound, multiplexed stream concurrency, browser-shape connection concurrency, large-response throughput, and per-scenario rationale on what each scenario was designed to expose.
 
 _Benchmark performed 2026-12-16 on Darwin, arm64, 10 cores, Apple M4, 24GB RAM (MacBook Air)._
 _OS: macOS 27.2.1._
