@@ -43,7 +43,10 @@ public class ChunkedInputStreamFuzzer {
       }
 
       return HexFormat.of().formatHex(body.toByteArray()) + " " + chunked.getTrailers() + " " + HexFormat.of().formatHex(delegate.readAllBytes());
-    } catch (ParseException | ChunkException | HTTPProcessingException e) {
+    } catch (ChunkException e) {
+      // An invalid chunk size. Caught on its own so that this compiles whichever exception it extends.
+      return e.getClass().getName();
+    } catch (ParseException | HTTPProcessingException e) {
       // An invalid or oversized chunked body. The connection answers with the exception's status (400 for a
       // ParseException) or closes.
       return e.getClass().getName();
