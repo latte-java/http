@@ -8,6 +8,8 @@ import module java.base;
 import module org.lattejava.http;
 import module org.testng;
 
+import java.time.Duration;
+
 import static org.testng.Assert.*;
 
 /**
@@ -72,6 +74,289 @@ public class RequestPreambleConformanceTest extends BaseSocketTest {
 
     // Standard names still resolve to the shared constants.
     assertSame(HTTPMethod.of("GET"), HTTPMethod.GET);
+  }
+
+  @DataProvider
+  public Object[][] emptyLineAfterRequest() {
+    String contentLength = "POST /first HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nContent-Length: 5\r\n\r\nhello";
+    String chunked = "POST /first HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nTransfer-Encoding: chunked\r\n\r\n"
+        + "5\r\nhello\r\n0\r\n\r\n";
+    String bodyless = "POST /first HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n";
+    String second = "GET /second HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n";
+    String several = "\r\n".repeat(3);
+    return new Object[][]{
+        // How the bytes reach the server, the writes in order, the body of the first request
+        {"everything in one write", List.of(contentLength + "\r\n" + second), "hello"},
+        {"the empty line arrives with the body", List.of(contentLength + "\r\n", second), "hello"},
+        {"the empty line arrives with the next request", List.of(contentLength, "\r\n" + second), "hello"},
+        {"the empty line arrives on its own", List.of(contentLength, "\r\n", second), "hello"},
+        {"the empty line is split across two writes", List.of(contentLength + "\r", "\n" + second), "hello"},
+        {"the empty line follows a chunked body", List.of(chunked + "\r\n" + second), "hello"},
+        {"the empty line follows a request without a body", List.of(bodyless + "\r\n" + second), ""},
+        {"each request follows several empty lines", List.of(several + contentLength + several + second), "hello"}
+    };
+  }
+
+  @Test(dataProvider = "emptyLineAfterRequest")
+  public void empty_line_after_request_skipped(String delivery, List<String> writes, String firstBody) throws Exception {
+    // Use case: Empty lines a client sends after a request are ignored, so the next request on the same connection is
+    // served instead of being rejected.
+    // Spec: RFC 9112 §2.2.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var observed = new CopyOnWriteArrayList<String>();
+    HTTPHandler handler = (req, res) -> {
+      String body = new String(req.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+      observed.add(req.getMethod().name() + "|" + req.getPath() + "|" + body);
+      res.setStatus(200);
+    };
+
+    try (var ignored = makeServer("http", handler, instrumenter).withSendDateHeader(false).start();
+         var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+      var in = socket.getInputStream();
+
+      // Send the writes one at a time, leaving the server time to read each one before the next arrives.
+      sendWrites(socket, writes);
+
+      // Both requests are served on the same connection.
+      String expected = "HTTP/1.1 200 \r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n";
+      assertEquals(readResponseHead(in), expected, "First response when " + delivery + ".");
+      assertEquals(readResponseHead(in), expected, "Second response when " + delivery + ".");
+      assertEquals(observed, List.of("POST|/first|" + firstBody, "GET|/second|"));
+      assertEquals(instrumenter.getAcceptedRequests(), 2);
+      assertEquals(instrumenter.getBadRequests(), 0);
+    }
+  }
+
+  @Test
+  public void empty_line_after_request_body_then_close_is_not_a_bad_request() throws Exception {
+    // Use case: A client that sends an empty line after a request body and then closes gets its one response and
+    // nothing else, and the empty line is not counted as a bad request.
+    // Spec: RFC 9112 §2.2.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    HTTPHandler handler = (req, res) -> {
+      req.getInputStream().readAllBytes();
+      res.setStatus(200);
+    };
+
+    try (var ignored = makeServer("http", handler, instrumenter).withSendDateHeader(false).start();
+         var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+      var in = socket.getInputStream();
+      var out = socket.getOutputStream();
+
+      // Send a request whose body is followed by an empty line and read its response.
+      String request = "POST / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nContent-Length: 5\r\n\r\nhello\r\n";
+      out.write(request.getBytes(StandardCharsets.US_ASCII));
+      out.flush();
+      assertEquals(readResponseHead(in), "HTTP/1.1 200 \r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n");
+
+      // Close the client's side. The server closes without writing anything more.
+      socket.shutdownOutput();
+      assertEquals(new String(in.readAllBytes(), StandardCharsets.US_ASCII), "");
+      assertEquals(instrumenter.getAcceptedRequests(), 1);
+      assertEquals(instrumenter.getBadRequests(), 0);
+      assertEquals(instrumenter.getClosedConnections(), 0);
+    }
+  }
+
+  @Test
+  public void empty_line_before_request_line_skipped() throws Exception {
+    // Use case: An empty line before the request line of the first request on a connection is ignored, so the request
+    // reaches the handler and the connection stays open.
+    // Spec: RFC 9112 §2.2.
+    var observed = new AtomicReference<String>();
+    withRequest("""
+        \r
+        GET /path HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        \r
+        """
+    ).withHandler((req, res) -> {
+      observed.set(req.getMethod().name() + "|" + req.getPath() + "|" + req.getProtocol());
+      res.setStatus(200);
+    }).expectResponse("""
+        HTTP/1.1 200 \r
+        connection: keep-alive\r
+        content-length: 0\r
+        \r
+        """);
+    assertEquals(observed.get(), "GET|/path|HTTP/1.1");
+  }
+
+  @DataProvider
+  public Object[][] emptyLineHeaderSize() {
+    return new Object[][]{
+        // Maximum header size relative to the empty line plus the preamble, expected response
+        {0, "HTTP/1.1 200 \r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n"},
+        {-1, "HTTP/1.1 431 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n"}
+    };
+  }
+
+  @Test(dataProvider = "emptyLineHeaderSize")
+  public void empty_line_counts_toward_max_header_size(int maximumRelativeToRequest, String expectedResponse)
+      throws Exception {
+    // Use case: The bytes of a skipped empty line count toward the maximum header size, so a request is served when
+    // the limit covers the empty line and its preamble and is rejected with 431 when the limit is one byte smaller.
+    String request = "\r\nGET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n";
+    int length = request.getBytes(StandardCharsets.UTF_8).length;
+
+    withRequest(request)
+        .withMaxRequestHeaderSize(length + maximumRelativeToRequest)
+        .expectResponse(expectedResponse);
+  }
+
+  @DataProvider
+  public Object[][] emptyLineThenClose() {
+    return new Object[][]{
+        // What the client sends before it closes
+        {"\r\n"},
+        {"\r"}
+    };
+  }
+
+  @Test(dataProvider = "emptyLineThenClose")
+  public void empty_line_then_close_before_first_request(String sent) throws Exception {
+    // Use case: A client that sends all or part of an empty line and then closes without sending a request gets no
+    // response, and the connection is not counted as a bad request or an abnormal close.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    HTTPHandler handler = (req, res) -> fail("The handler should not be called");
+
+    try (var ignored = makeServer("http", handler, instrumenter).start();
+         var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+      socket.getOutputStream().write(sent.getBytes(StandardCharsets.US_ASCII));
+      socket.getOutputStream().flush();
+      socket.shutdownOutput();
+
+      assertEquals(new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII), "");
+      assertEquals(instrumenter.getAcceptedRequests(), 0);
+      assertEquals(instrumenter.getBadRequests(), 0);
+      assertEquals(instrumenter.getClosedConnections(), 0);
+    }
+  }
+
+  @DataProvider
+  public Object[][] emptyLineThenSilence() {
+    return new Object[][]{
+        // What happens, whether a request is served first, what the client sends before going quiet
+        {"an empty line on an idle connection", true, "\r\n"},
+        {"half an empty line on an idle connection", true, "\r"},
+        {"an empty line on a new connection", false, "\r\n"}
+    };
+  }
+
+  @Test(dataProvider = "emptyLineThenSilence", groups = "timeouts")
+  public void empty_line_then_silence_closes_by_timeout(String what, boolean serveFirst, String sent) throws Exception {
+    // Use case: An empty line starts the read of a request like any other byte, so a client that sends one and goes
+    // quiet is closed by the read timeout without a response and counted as an abnormal close.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    HTTPHandler handler = (req, res) -> res.setStatus(200);
+
+    try (var ignored = makeServer("http", handler, instrumenter).withInitialReadTimeout(Duration.ofMillis(500))
+                                                                .withKeepAliveTimeoutDuration(Duration.ofMillis(500))
+                                                                .withSendDateHeader(false)
+                                                                .start();
+         var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+      var in = socket.getInputStream();
+      var out = socket.getOutputStream();
+
+      // Optionally serve one request so the connection is idle between requests.
+      if (serveFirst) {
+        out.write("GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+        assertEquals(readResponseHead(in), "HTTP/1.1 200 \r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n");
+      }
+
+      // Send the bytes and go quiet. The server gives up after its timeout without writing anything.
+      out.write(sent.getBytes(StandardCharsets.US_ASCII));
+      out.flush();
+      long start = System.currentTimeMillis();
+      String response = new String(in.readAllBytes(), StandardCharsets.US_ASCII);
+      long elapsed = System.currentTimeMillis() - start;
+
+      assertEquals(response, "", what);
+      assertTrue(elapsed >= 400 && elapsed < 5_000, "The server closed the connection after [" + elapsed + "] ms");
+      assertEquals(instrumenter.getAcceptedRequests(), serveFirst ? 1 : 0, what);
+      assertEquals(instrumenter.getBadRequests(), 0, what);
+      assertEquals(instrumenter.getClosedConnections(), 1, what);
+    }
+  }
+
+  @DataProvider
+  public Object[][] emptyLinesBeforeFirstRequest() {
+    String request = "GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n";
+    return new Object[][]{
+        // What is sent before the request line, the writes in order, whether the request is served
+        {"several empty lines", List.of("\r\n".repeat(3) + request), true},
+        {"an empty line on its own", List.of("\r\n", request), true},
+        {"an empty line split across two writes", List.of("\r", "\n", request), true},
+        {"a line feed without a carriage return", List.of("\n" + request), false},
+        {"a carriage return without a line feed", List.of("\r" + request), false},
+        {"two carriage returns and a line feed", List.of("\r\r\n" + request), false},
+        {"a line feed before the carriage return", List.of("\n\r" + request), false},
+        {"a space after an empty line", List.of("\r\n " + request), false},
+        {"a space before an empty line", List.of(" \r\n" + request), false},
+        {"a tab", List.of("\t" + request), false},
+        {"a tab after an empty line", List.of("\r\n\t" + request), false}
+    };
+  }
+
+  @Test(dataProvider = "emptyLinesBeforeFirstRequest")
+  public void empty_lines_before_first_request(String what, List<String> writes, boolean served) throws Exception {
+    // Use case: Empty lines before the request line are skipped however they are split across reads. A line ending
+    // that is not a carriage return and line feed pair, or whitespace before the method, is rejected with 400.
+    // Spec: RFC 9112 §2.2.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var handled = new AtomicInteger();
+    HTTPHandler handler = (req, res) -> {
+      handled.incrementAndGet();
+      res.setStatus(200);
+    };
+
+    try (var ignored = makeServer("http", handler, instrumenter).withSendDateHeader(false).start();
+         var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+      var in = socket.getInputStream();
+      sendWrites(socket, writes);
+
+      if (served) {
+        // The request is served and the connection stays open.
+        assertEquals(readResponseHead(in), "HTTP/1.1 200 \r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n", what);
+      } else {
+        // The request is rejected and the connection is closed.
+        String response = new String(in.readAllBytes(), StandardCharsets.US_ASCII);
+        assertEquals(response, "HTTP/1.1 400 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n", what);
+      }
+
+      assertEquals(handled.get(), served ? 1 : 0, what);
+      assertEquals(instrumenter.getBadRequests(), served ? 0 : 1, what);
+    }
+  }
+
+  @Test(dataProvider = "schemes")
+  public void empty_lines_skipped_on_each_scheme(String scheme) throws Exception {
+    // Use case: Empty lines before the first request and after a request body are skipped on cleartext and TLS
+    // listeners alike, and both requests are served.
+    var observed = new CopyOnWriteArrayList<String>();
+    HTTPHandler handler = (req, res) -> {
+      String body = new String(req.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+      observed.add(req.getMethod().name() + "|" + req.getPath() + "|" + body);
+      res.setStatus(200);
+    };
+
+    try (var ignored = makeServer(scheme, handler).withSendDateHeader(false).start();
+         var socket = makeClientSocket(scheme)) {
+      socket.setSoTimeout(10_000);
+      String requests = "\r\nPOST /first HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nContent-Length: 5\r\n\r\nhello\r\n"
+          + "GET /second HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nConnection: close\r\n\r\n";
+      String responses = sendAndReadUntilClose(socket, requests);
+
+      assertEquals(responses, "HTTP/1.1 200 \r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n"
+          + "HTTP/1.1 200 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+      assertEquals(observed, List.of("POST|/first|hello", "GET|/second|"));
+    }
   }
 
   @Test
@@ -208,5 +493,17 @@ public class RequestPreambleConformanceTest extends BaseSocketTest {
         content-length: 0\r
         \r
         """);
+  }
+
+  /**
+   * Writes each string to the socket in order, pausing after each one so the server reads it on its own.
+   */
+  private void sendWrites(Socket socket, List<String> writes) throws IOException {
+    var out = socket.getOutputStream();
+    for (String write : writes) {
+      out.write(write.getBytes(StandardCharsets.US_ASCII));
+      out.flush();
+      sleep(100);
+    }
   }
 }

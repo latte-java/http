@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Zero-dependency HTTP server library for Java 21+ using virtual threads and blocking I/O (not NIO). Forked from FusionAuth's java-http. The HTTP client is not yet implemented.
+Zero-dependency HTTP server library for Java 25+ using virtual threads and blocking I/O (not NIO). Forked from FusionAuth's java-http. The HTTP client is not yet implemented.
 
 ## Documentation
 
@@ -34,17 +34,17 @@ latte test --skipTests               # Skip all tests (useful with int target)
 
 ## Key Build Details
 
-- Java 21 required (specified in `project.latte`)
-- Test JVM needs `--add-exports java.base/sun.security.x509=ALL-UNNAMED --add-exports java.base/sun.security.util=ALL-UNNAMED` (for self-signed cert generation in tests)
-- Tests use a custom TestNG listener: `org.lattejava.http.server.BaseTest$TestListener`
-- Zero production dependencies; test deps: jackson5, restify, testng, slf4j-nop
+- Java 25 required (specified in `project.latte`)
+- Test JVM needs `--add-exports java.base/sun.security.x509=org.lattejava.http.tests --add-exports java.base/sun.security.util=org.lattejava.http.tests` (for self-signed cert generation in tests)
+- Tests use a custom TestNG listener: `org.lattejava.http.tests.server.BaseTest$TestListener`
+- Zero production dependencies; test deps: guava, protobuf-java, jackson5, restify, grpc (api, netty, protobuf, stub), netty-handler, testng, slf4j-api, slf4j-nop
 
 ## Architecture
 
 The server processes requests on this path:
 
 1. **HTTPServer** — top-level entry point, manages listeners and the handler
-2. **HTTPServerThread** — one per listener, accepts socket connections
+2. **HTTPServerAcceptorThread** — one per listener, accepts socket connections
 3. Each connection spawns a **virtual thread** that reads/parses the request, calls the handler, and writes the response
 4. **HTTPHandler** — single functional interface: `void handle(HTTPRequest req, HTTPResponse res)`
 
@@ -60,7 +60,7 @@ I/O layer (`org.lattejava.http.io`):
 - `MultipartStream` / `MultipartStreamProcessor` — multipart form parsing
 - `HTTPOutputStream` — response output with optional compression and chunking
 
-The library has its own logging abstraction (`org.lattejava.http.log`) — no SLF4J/Log4j dependency.
+The library logs through the JDK's `System.Logger` — no SLF4J/Log4j dependency.
 
 ## Testing
 

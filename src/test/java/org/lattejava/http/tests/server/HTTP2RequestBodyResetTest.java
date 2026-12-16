@@ -8,8 +8,6 @@ import module java.base;
 import module org.lattejava.http;
 import module org.testng;
 
-import org.lattejava.http.server.internal.h2.HTTP2Stream;
-
 import static org.testng.Assert.*;
 
 /**
@@ -87,8 +85,8 @@ public class HTTP2RequestBodyResetTest extends BaseHTTP2RawTest {
 
   @Test
   public void clientResetWithUnreadBodyDoesNotStallConnection() throws Exception {
-    // Use case: A reset arriving while the handler has left a full pipe of body data unread is processed at once, so
-    // the connection keeps answering other frames.
+    // Use case: A reset arriving while the handler has left a whole stream window of body data unread is processed at
+    // once, so the connection keeps answering other frames.
     var release = new CountDownLatch(1);
     var outcome = new CompletableFuture<>();
     HTTPHandler handler = bodyRecordingHandler(null, release, outcome);
@@ -98,11 +96,12 @@ public class HTTP2RequestBodyResetTest extends BaseHTTP2RawTest {
       socket.setSoTimeout(5_000);
       var out = socket.getOutputStream();
 
-      // Fill the stream's body pipe, then reset the stream.
+      // Spend the whole stream window, then reset the stream.
       writePost(out, 1, -1);
-      for (int i = 0; i < HTTP2Stream.BODY_PIPE_CAPACITY; i++) {
-        writeData(out, 1, 1, false);
+      for (int i = 0; i < 3; i++) {
+        writeData(out, 1, 16_384, false);
       }
+      writeData(out, 1, 16_383, false);
       writeRstStream(out, 1, CANCEL);
 
       // The reader thread is not stuck behind the unread body.
@@ -112,6 +111,39 @@ public class HTTP2RequestBodyResetTest extends BaseHTTP2RawTest {
       assertTrue(outcome.get(5, TimeUnit.SECONDS) instanceof EOFException, String.valueOf(outcome.get()));
     } finally {
       release.countDown();
+    }
+  }
+
+  @Test
+  public void readAfterEarlyResponseFails() throws Exception {
+    // Use case: A handler answers before the request body has ended and leaves the body to another thread. The server
+    // resets the stream, so that thread's read fails with an EOFException instead of waiting for data the server now
+    // ignores.
+    var outcome = new CompletableFuture<>();
+    HTTPHandler handler = (req, res) -> {
+      InputStream body = req.getInputStream();
+      Thread.ofVirtual().start(() -> {
+        try {
+          outcome.complete(body.readAllBytes().length);
+        } catch (Throwable t) {
+          outcome.complete(t);
+        }
+      });
+      res.setStatus(200);
+    };
+
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var socket = openH2CConnection(server.getActualPort())) {
+      socket.setSoTimeout(5_000);
+      var out = socket.getOutputStream();
+
+      // Send part of a body and never end it.
+      writePost(out, 1, -1);
+      writeData(out, 1, 50, false);
+
+      assertEquals(readUntilResponseHeaders(socket.getInputStream()), 1);
+      assertTrue(outcome.get(5, TimeUnit.SECONDS) instanceof EOFException, String.valueOf(outcome.get()));
+      assertEquals(((EOFException) outcome.get()).getMessage(), "The HTTP/2 stream was reset before the end of the request body.");
     }
   }
 

@@ -902,38 +902,6 @@ public class CompressionTest extends BaseTest {
     }
   }
 
-  @Test(dataProvider = "schemes")
-  public void unsupportedContentEncodingSetByHandler(String scheme) throws Exception {
-    // Use case: A handler that changes the Content-Encoding to a coding the server can't decode, after the request
-    // passed validation, gets a ContentDecodingException when it reads the body instead of bytes that are still
-    // encoded, and the request is answered with 400.
-    var thrown = new AtomicReference<Throwable>();
-    HTTPHandler handler = (req, res) -> {
-      req.setHeader(HTTPValues.Headers.ContentEncoding, "gzip, br");
-      try {
-        req.getInputStream().readAllBytes();
-      } catch (Throwable t) {
-        thrown.set(t);
-        throw t;
-      }
-      res.setStatus(200);
-    };
-
-    try (var client = makeClient(scheme, null); var ignore = makeServer(scheme, handler).start()) {
-      var response = client.send(
-          HttpRequest.newBuilder()
-                     .uri(makeURI(scheme, ""))
-                     .header(HTTPValues.Headers.ContentEncoding, HTTPValues.ContentEncodings.Gzip)
-                     .header(HTTPValues.Headers.ContentType, "application/octet-stream")
-                     .POST(HttpRequest.BodyPublishers.ofByteArray(gzip("Hello World".getBytes(StandardCharsets.UTF_8))))
-                     .build(),
-          _ -> HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8));
-      assertEquals(response.statusCode(), 400);
-      assertTrue(thrown.get() instanceof ContentDecodingException, String.valueOf(thrown.get()));
-      assertEquals(thrown.get().getMessage(), "Unable to decode the request body. The server can't decode the Content-Encoding [br].");
-    }
-  }
-
   @Test(dataProvider = "contentEncoding")
   public void emptyChunkedCompressedRequestBody(String contentEncoding) throws Exception {
     // Use case: A chunked request with no body bytes has nothing to decode, whichever content encodings it names, so

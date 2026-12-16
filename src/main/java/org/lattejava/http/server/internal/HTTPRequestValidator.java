@@ -11,17 +11,14 @@ import module org.lattejava.http;
  * Request checks that every protocol version applies the same way.
  */
 public final class HTTPRequestValidator {
-  // The one list of the codings the server decodes. HTTPInputStream has a decoder for each of them.
+  // The codings the server decodes.
   private static final List<String> SUPPORTED_CONTENT_ENCODINGS = List.of(HTTPValues.ContentEncodings.Gzip, HTTPValues.ContentEncodings.Deflate);
 
   private HTTPRequestValidator() {
   }
 
   /**
-   * Finds a content coding the server can't decode. The server decodes {@code gzip} and {@code deflate}, and a request
-   * that names any other coding is answered with a {@code 415 Unsupported Media Type} without calling the handler,
-   * whether or not it has a body. The request body decoder makes the same check before it builds any decoder, for a
-   * Content-Encoding that changed after the request was validated.
+   * Finds a content coding the server can't decode. The server decodes {@code gzip} and {@code deflate}.
    *
    * @param request The request to check.
    * @return The first content coding of the request that the server can't decode, or {@code null} if it can decode

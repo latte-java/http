@@ -179,20 +179,6 @@ public final class HTTP2Tools {
   }
 
   /**
-   * Builds an {@link HTTPRequest} from a decoded HPACK header list. Scheme, port, and remote address are passed
-   * explicitly so this method has no dependency on the listener or socket.
-   */
-  public static HTTPRequest buildRequest(List<HPACKDynamicTable.HeaderField> fields, HTTPContext context,
-                                         String contextPath, String scheme, int port, String remoteAddress) {
-    HTTPRequest req = new HTTPRequest(context, contextPath, scheme, port, remoteAddress);
-    BadRequestException rejection = populateRequest(req, fields);
-    if (rejection != null) {
-      throw rejection;
-    }
-    return req;
-  }
-
-  /**
    * Applies decoded header fields to a request. A header value the request can't decode (e.g. a {@code Content-Type}
    * with an unknown charset) does not stop the remaining fields from being applied, so the caller still has a complete
    * request to answer with an error response.

@@ -69,8 +69,8 @@ public class HTTP2InstrumenterTest extends BaseHTTP2RawTest {
       sock.setSoTimeout(5000);
       var out = sock.getOutputStream();
 
-      // The handshake sent the connection preface and an empty SETTINGS frame.
-      long sent = PREFACE.length() + 9;
+      // The handshake sent the connection preface, an empty SETTINGS frame and a SETTINGS acknowledgment.
+      long sent = PREFACE.length() + 9 + 9;
 
       // A request with a body.
       byte[] headers = frame(HEADERS, END_HEADERS, 1, MINIMAL_HPACK_POST);

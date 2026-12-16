@@ -183,8 +183,7 @@ public class HTTP2RequestContentEncodingTest extends BaseHTTP2RawTest {
       // Send the whole request.
       writeRequest(out, 1, method, contentEncodings, body, "This body is never decoded.".getBytes(StandardCharsets.UTF_8));
 
-      // The request is rejected with a response that carries the status and the codings the server decodes, and
-      // nothing else. The handler is not called and the request counts as a bad one.
+      // The response carries the status and the codings the server decodes. The handler isn't called.
       Response rejected = readResponse(in, decoder, 1);
       assertEquals(rejected.headers(), List.of(new HPACKDynamicTable.HeaderField(":status", "415"),
           new HPACKDynamicTable.HeaderField("accept-encoding", "gzip, deflate")));

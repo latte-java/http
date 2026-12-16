@@ -48,13 +48,16 @@ public class HTTP2HeaderFrameHandler {
 
   private final Socket socket;
 
+  private final Throughput throughput;
+
   private final HTTP2WriterThread writer;
 
   public HTTP2HeaderFrameHandler(HTTPServerConfiguration configuration, HTTP2Window connectionSendWindow,
                                  HTTPContext context, HPACKDecoder decoder, HPACKEncoder encoder,
                                  AtomicLong handledRequests, Set<Thread> handlerThreads, Instrumenter instrumenter,
                                  HTTPListenerConfiguration listener, HTTP2Settings peerSettings,
-                                 Socket socket, HTTP2WriterThread writer, BooleanSupplier draining) {
+                                 Socket socket, Throughput throughput, HTTP2WriterThread writer,
+                                 BooleanSupplier draining) {
     this.configuration = configuration;
     this.connectionSendWindow = connectionSendWindow;
     this.context = context;
@@ -67,6 +70,7 @@ public class HTTP2HeaderFrameHandler {
     this.listener = listener;
     this.peerSettings = peerSettings;
     this.socket = socket;
+    this.throughput = throughput;
     this.writer = writer;
   }
 
@@ -166,14 +170,15 @@ public class HTTP2HeaderFrameHandler {
     request.getMultiPartStreamProcessor().setMultipartConfiguration(new MultipartConfiguration(configuration.getMultipartConfiguration()));
 
     if ((f.flags() & HTTP2Frame.FLAG_END_STREAM) != 0) {
-      // No body will follow. Skip the per-stream pipe, HTTP2InputStream, PushbackInputStream, and HTTPInputStream
-      // allocations entirely — the handler sees a zero-allocation empty stream. Any DATA frame that arrives after
-      // END_STREAM-on-HEADERS is a client protocol violation; the data handler handles a missing pipe by ignoring per §6.1.
+      // No body will follow, so the handler gets the shared empty stream. DATA that arrives after END_STREAM-on-HEADERS
+      // is a client protocol violation; the data handler ignores it per §6.1.
       request.setInputStream(EmptyHTTPInputStream.INSTANCE);
     } else {
-      ArrayBlockingQueue<byte[]> pipe = new ArrayBlockingQueue<>(HTTP2Stream.BODY_PIPE_CAPACITY);
-      stream.setPipe(pipe);
-      HTTP2InputStream inputStream = new HTTP2InputStream(pipe);
+      // Credit is returned at half the window: before the client runs out, and not on every read.
+      int creditThreshold = Math.max(1, configuration.getHTTP2Configuration().getInitialWindowSize() / 2);
+      HTTP2InputStream inputStream = new HTTP2InputStream(stream.streamId(), stream.receiveWindow(), creditThreshold,
+          throughput, writer);
+      stream.setBody(inputStream);
       long maximumContentLength = HTTPTools.getMaxRequestBodySize(request.getContentType(), configuration.getMaxRequestBodySize());
       // Nothing is pushed back on an HTTP/2 stream. The wrapper only satisfies the HTTPInputStream constructor, and it
       // has no instrumenter because the connection counted these bytes when it read the frames.
@@ -187,9 +192,7 @@ public class HTTP2HeaderFrameHandler {
       instrumenter.acceptedRequest();
     }
 
-    // A Content-Encoding the server can't decode is not a malformed message either. The request is answered with a 415
-    // by its handler thread without calling the handler, whether or not a body follows. The check is shared with
-    // HTTP/1.1, where a header value that can't be decoded is also reported first.
+    // A Content-Encoding the server can't decode gets a 415 from the handler thread. A header decoding failure wins.
     if (rejection == null) {
       String unsupportedContentEncoding = HTTPRequestValidator.findUnsupportedContentEncoding(request);
       if (unsupportedContentEncoding != null) {
@@ -198,9 +201,12 @@ public class HTTP2HeaderFrameHandler {
     }
 
     HTTPResponse response = new HTTPResponse();
-    Thread.ofVirtual().name("h2-handler-" + stream.streamId()).start(new HTTP2HandlerDelegate(configuration,
-        connectionSendWindow, encoder, handlerThreads, instrumenter, peerSettings, rejection, request, response, stream,
-        writer));
+    Thread handlerThread = Thread.ofVirtual().name("h2-handler-" + stream.streamId()).unstarted(
+        new HTTP2HandlerDelegate(configuration, connectionSendWindow, encoder, handlerThreads, instrumenter,
+            peerSettings, rejection, request, response, stream, throughput, writer));
+    // Registered before it starts, so a connection that ends before the handler first runs still interrupts it.
+    handlerThreads.add(handlerThread);
+    handlerThread.start();
     handledRequests.incrementAndGet();
     return HTTP2Result.OK;
   }
@@ -250,9 +256,7 @@ public class HTTP2HeaderFrameHandler {
       return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.PROTOCOL_ERROR);
     }
 
-    // Deliver trailers to the same HTTPRequest the handler is processing, then signal EOF on the body pipe so the
-    // handler unblocks from any pending read. Trailers MUST be set before the EOF sentinel so the handler that
-    // reads-then-getTrailer sees a populated trailer map.
+    // Trailers MUST be set before the body ends, so a handler that reads to the end and then gets a trailer sees it.
     HTTPRequest request = stream.request();
     if (request != null) {
       for (var field : fields) {
@@ -260,11 +264,9 @@ public class HTTP2HeaderFrameHandler {
       }
     }
 
-    // The handler has the same time to make room for the end of the body as it has for a DATA frame.
-    long timeoutMs = configuration.getHTTP2Configuration().getHandlerReadTimeout().toMillis();
-    if (!stream.offerBody(HTTP2InputStream.eofSentinel(), timeoutMs)) {
-      logger.log(Level.DEBUG, "h2 handler on stream [{0}] did not consume body within [{1}ms]; sending RST_STREAM(CANCEL)", stream.streamId(), timeoutMs);
-      return new HTTP2Result.StreamError(stream.streamId(), HTTP2ErrorCode.CANCEL);
+    HTTP2InputStream body = stream.body();
+    if (body != null) {
+      body.end();
     }
 
     try {
@@ -277,10 +279,7 @@ public class HTTP2HeaderFrameHandler {
     return HTTP2Result.OK;
   }
 
-  /**
-   * Carries the 415 for a request whose Content-Encoding names a coding the server can't decode. The stream's handler
-   * thread turns it into the error response, so it never reaches the handler or any other code outside the server.
-   */
+  /** The 415 for a request whose Content-Encoding names a coding the server can't decode. */
   private static class UnsupportedContentEncodingException extends HTTPProcessingException {
     private UnsupportedContentEncodingException(String contentEncoding) {
       super(HTTPValues.Status.UnsupportedMediaType, "Unsupported Media Type", "The Content-Encoding [" + contentEncoding + "] is not supported.");

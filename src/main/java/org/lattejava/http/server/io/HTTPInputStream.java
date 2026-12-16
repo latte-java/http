@@ -17,6 +17,7 @@ package org.lattejava.http.server.io;
 
 import java.io.*;
 import java.lang.System.Logger.Level;
+import java.net.SocketException;
 import java.util.*;
 import java.util.zip.*;
 
@@ -25,7 +26,6 @@ import org.lattejava.http.HTTPValues.*;
 import org.lattejava.http.io.*;
 import org.lattejava.http.io.PushbackInputStream;
 import org.lattejava.http.server.*;
-import org.lattejava.http.server.internal.HTTPRequestValidator;
 
 /**
  * An InputStream intended to read the HTTP request body.
@@ -133,8 +133,8 @@ public class HTTPInputStream extends InputStream {
 
   /**
    * @return {@code true} once a read has failed because the request body ended before all of it arrived: the client
-   *     closed the connection part way through a fixed length body, or the HTTP/2 stream was reset. Safe to call from
-   *     another thread.
+   *     closed the connection part way through a fixed length body, the connection was reset or closed while the body
+   *     was being read, or the HTTP/2 stream was reset. Safe to call from another thread.
    */
   public boolean isTruncated() {
     return truncated;
@@ -177,9 +177,9 @@ public class HTTPInputStream extends InputStream {
       int skipped;
       try {
         skipped = framedDelegate.read(skipBuffer);
-      } catch (EOFException e) {
-        // The body stopped before all of it arrived. The connection reads this to close without a response and not
-        // report a server error.
+      } catch (EOFException | SocketException e) {
+        // The body stopped before all of it arrived, or the connection was reset or closed. The connection reads this
+        // to close without a response and not report a server error.
         truncated = true;
         throw e;
       }
@@ -247,6 +247,10 @@ public class HTTPInputStream extends InputStream {
       // Otherwise the body itself stopped before all of it arrived.
       truncated = true;
       throw e;
+    } catch (SocketException e) {
+      // The connection was reset or closed part way through the body.
+      truncated = true;
+      throw e;
     }
 
     if (read > 0) {
@@ -306,32 +310,23 @@ public class HTTPInputStream extends InputStream {
           var peeked = new PushbackInputStream(delegate, null);
           peeked.push(b1, 0, 1);
           delegate = peeked;
-
-          // The protocol validators answer 415 to a request that names a coding the server can't decode, using the
-          // same check. A coding only gets here unsupported when the Content-Encoding was changed after the request
-          // was validated. Fail before any decoder is built rather than hand the reader bytes that are still encoded.
-          String unsupportedContentEncoding = HTTPRequestValidator.findUnsupportedContentEncoding(request);
-          if (unsupportedContentEncoding != null) {
-            throw new ContentDecodingException("Unable to decode the request body. The server can't decode the Content-Encoding [" + unsupportedContentEncoding + "].", null);
-          }
         }
       }
 
       for (String contentEncoding : contentEncodings.reversed()) {
-        if (encodedBody == null) {
+        boolean deflate = contentEncoding.equalsIgnoreCase(ContentEncodings.Deflate);
+        boolean gzip = contentEncoding.equalsIgnoreCase(ContentEncodings.Gzip);
+        if ((deflate || gzip) && encodedBody == null) {
           // The decoders report a body that ends early with the same EOFException whether the encoded data was cut
           // short or the client stopped sending. Tracking the end of the body beneath them tells the two apart.
           encodedBody = new EncodedBodyInputStream(delegate);
           delegate = encodedBody;
         }
 
-        if (contentEncoding.equalsIgnoreCase(ContentEncodings.Deflate)) {
+        if (deflate) {
           delegate = new InflaterInputStream(delegate);
-        } else if (contentEncoding.equalsIgnoreCase(ContentEncodings.Gzip)) {
+        } else if (gzip) {
           delegate = new GZIPInputStream(delegate);
-        } else {
-          // Every coding the check accepts needs a decoder here.
-          throw new IllegalStateException("The Content-Encoding [" + contentEncoding + "] is supported but has no decoder.");
         }
       }
 
