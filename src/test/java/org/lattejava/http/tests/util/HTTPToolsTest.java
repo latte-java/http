@@ -20,6 +20,7 @@ import module org.lattejava.http;
 import module org.testng;
 
 import com.inversoft.json.*;
+import org.lattejava.http.ParseException;
 import org.lattejava.http.io.PushbackInputStream;
 import org.lattejava.http.tests.server.*;
 
@@ -381,6 +382,37 @@ public class HTTPToolsTest extends BaseTest {
     int nextRequestRead = pushbackInputStream.read(buffer);
     // Expect that we are able to read the bytes for the next request header
     assertEquals(nextRequestRead, nextRequestBytes.length);
+  }
+
+  @Test(dataProvider = "rejectedBeforeRequestLine")
+  public void parsePreamble_rejectedBeforeRequestLine(String why, String input, String message, String state) {
+    // Use case: Bytes before the request line that are not an empty line are rejected with a parse exception that names
+    // the unexpected byte and the parser state that refused it.
+    var inputStream = new PushbackInputStream(new ByteArrayInputStream(input.getBytes(StandardCharsets.US_ASCII)), null);
+
+    var e = expectThrows(ParseException.class, () -> HTTPTools.parseRequestPreamble(inputStream, 128 * 1024,
+        new HTTPRequest(), new byte[1024], () -> {
+        }));
+    assertEquals(e.getMessage(), message, why);
+    assertEquals(e.getState(), state, why);
+  }
+
+  @DataProvider
+  public Object[][] rejectedBeforeRequestLine() {
+    String request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    return new Object[][]{
+        // What precedes the request line, the input, the exception message, the parser state
+        {"a carriage return without a line feed", "\r" + request,
+            "Unexpected character. Dec [71] Hex [47] Symbol [G] Parse state [RequestEmptyLineCR]", "RequestEmptyLineCR"},
+        {"two carriage returns", "\r\r\n" + request,
+            "Unexpected character. Dec [13] Hex [0D] Parse state [RequestEmptyLineCR]", "RequestEmptyLineCR"},
+        {"a line feed without a carriage return", "\n" + request,
+            "Unexpected character. Dec [10] Hex [0A] Parse state [RequestMethodStart]", "RequestMethodStart"},
+        {"a tab", "\t" + request,
+            "Unexpected character. Dec [9] Hex [09] Parse state [RequestMethodStart]", "RequestMethodStart"},
+        {"a space after an empty line", "\r\n " + request,
+            "Unexpected character. Dec [32] Hex [20] Symbol [ ] Parse state [RequestMethodStart]", "RequestMethodStart"}
+    };
   }
 
   private void assertEncodedData(String actualValue, String expectedValue, Charset charset) {

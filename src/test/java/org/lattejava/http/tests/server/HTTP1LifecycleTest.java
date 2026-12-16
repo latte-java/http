@@ -162,6 +162,35 @@ public class HTTP1LifecycleTest extends BaseTest {
   }
 
   @Test(groups = "timeouts")
+  public void keepAliveTimeoutClosesIdleConnectionWithoutResponse() throws Exception {
+    // Use case: A connection that idles past the keep-alive timeout after a request is closed with no response. The
+    // close is expected, so nothing is reported and it isn't counted as an unexpected one.
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var reported = new CopyOnWriteArrayList<Throwable>();
+    try (var server = lifecycleServer(instrumenter).withKeepAliveTimeoutDuration(Duration.ofSeconds(1))
+                                                   .withUnexpectedExceptionHandler(context -> reported.add(context.getThrowable()))
+                                                   .start();
+         var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      socket.setSoTimeout(10_000);
+      var out = socket.getOutputStream();
+      var in = socket.getInputStream();
+
+      // A normal request keeps the connection alive.
+      out.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes());
+      out.flush();
+      assertTrue(readFullResponse(in).startsWith("HTTP/1.1 200"));
+
+      // Idle until the server closes the connection.
+      long start = System.currentTimeMillis();
+      assertServerClosed(in);
+      long elapsed = System.currentTimeMillis() - start;
+      assertTrue(elapsed >= 900 && elapsed < 8_000, "The keep-alive close landed at [" + elapsed + "] ms");
+      assertEquals(reported, List.of(), "Reported " + reported);
+      assertEquals(instrumenter.getClosedConnections(), 0);
+    }
+  }
+
+  @Test(groups = "timeouts")
   public void maxConnectionAgeClosesIdleConnection() throws Exception {
     // Use case: A keep-alive connection older than the configured maximum age is closed by the reaper even while idle,
     // and the close is counted once.
@@ -450,6 +479,52 @@ public class HTTP1LifecycleTest extends BaseTest {
       assertTrue(elapsed < 8_000, "Slow-body eviction landed at [" + elapsed + "] ms");
       assertEquals(received.get(), -1);
       assertEquals(instrumenter.getAcceptedRequests(), 1);
+      assertEquals(instrumenter.getClosedConnections(), 1);
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void slowRequestBodyIsEvictedWithoutReportingTheFailedRead() throws Exception {
+    // Use case: When a body trickled below the minimum read throughput is evicted while the handler reads the whole
+    // body through the request, the read the eviction fails reaches the server wrapped. It isn't reported as an
+    // unexpected exception, and the closed connection is counted once, by the eviction.
+    var handlerThread = new CompletableFuture<Thread>();
+    var thrown = new AtomicReference<Throwable>();
+    HTTPHandler handler = (req, res) -> {
+      handlerThread.complete(Thread.currentThread());
+      try {
+        req.getBodyBytes();
+      } catch (BodyException e) {
+        thrown.set(e);
+        throw e;
+      }
+      res.setStatus(200);
+    };
+
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var reported = new CopyOnWriteArrayList<Throwable>();
+    try (var server = lifecycleServer(instrumenter)
+        .withHandler(handler)
+        .withReadThroughputCalculationDelayDuration(Duration.ofMillis(100))
+        .withUnexpectedExceptionHandler(context -> reported.add(context.getThrowable()))
+        .start();
+         var socket = new Socket("127.0.0.1", server.getActualPort())) {
+      socket.setSoTimeout(15_000);
+      var out = socket.getOutputStream();
+
+      // Send the headers at full speed, then trickle the body until the server closes the connection.
+      out.write("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 400\r\n\r\n".getBytes());
+      out.flush();
+      Thread trickler = Thread.ofVirtual().start(() -> trickle(out, new byte[400]));
+
+      assertServerClosed(socket.getInputStream());
+      trickler.interrupt();
+
+      // The handler failed on the read the eviction ended, and the server finished with the connection.
+      assertTrue(handlerThread.get(5, TimeUnit.SECONDS).join(Duration.ofSeconds(5)), "The handler never completed");
+      assertTrue(thrown.get() instanceof BodyException, String.valueOf(thrown.get()));
+      assertTrue(thrown.get().getCause() instanceof SocketException, String.valueOf(thrown.get().getCause()));
+      assertEquals(reported, List.of(), "Reported " + reported);
       assertEquals(instrumenter.getClosedConnections(), 1);
     }
   }

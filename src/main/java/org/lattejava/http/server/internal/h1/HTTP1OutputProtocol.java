@@ -25,6 +25,7 @@ public class HTTP1OutputProtocol implements HTTPOutputProtocol {
   private final HTTPResponse response;
   private final ServerToSocketOutputStream serverToSocket;
   private ChunkedOutputStream chunkedSink;
+  private boolean writeFailed;
   private boolean wroteToClient;
 
   public HTTP1OutputProtocol(HTTPRequest request, HTTPResponse response, OutputStream socketOut, HTTPBuffers buffers,
@@ -164,6 +165,13 @@ public class HTTP1OutputProtocol implements HTTPOutputProtocol {
     chunkedSink = null;
   }
 
+  /**
+   * @return {@code true} once a write of the response to the socket has failed.
+   */
+  public boolean writeFailed() {
+    return writeFailed;
+  }
+
   @Override
   public boolean wroteToClient() {
     return wroteToClient;
@@ -206,8 +214,14 @@ public class HTTP1OutputProtocol implements HTTPOutputProtocol {
       }
 
       wroteToClient = true;
-      delegate.write(buffer, 0, bufferIndex);
-      delegate.flush();
+      try {
+        delegate.write(buffer, 0, bufferIndex);
+        delegate.flush();
+      } catch (IOException e) {
+        writeFailed = true;
+        throw e;
+      }
+
       bufferIndex = 0;
     }
 
@@ -222,7 +236,12 @@ public class HTTP1OutputProtocol implements HTTPOutputProtocol {
       if (buffer == null) {
         // Unbuffered: the bytes go straight to the socket, so the response is committed now.
         wroteToClient = true;
-        delegate.write(b, offset, length);
+        try {
+          delegate.write(b, offset, length);
+        } catch (IOException e) {
+          writeFailed = true;
+          throw e;
+        }
       } else {
         do {
           int remaining = buffer.length - bufferIndex;

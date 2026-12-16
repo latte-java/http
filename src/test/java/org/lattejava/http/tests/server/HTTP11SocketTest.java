@@ -285,46 +285,58 @@ public class HTTP11SocketTest extends BaseSocketTest {
   @DataProvider
   public Object[][] rejectedRequests() {
     return new Object[][]{
-        // Why the request is rejected, the request, expected status
+        // Why the request is rejected, the request, expected status, expected headers besides the ones every error
+        // response has
         {"identity is not a supported content coding", """
             POST / HTTP/1.1\r
             Host: cyberdyne-systems.com\r
             Content-Encoding: identity\r
             Content-Length: {contentLength}\r
             \r
-            {body}""", 415},
+            {body}""", 415, "accept-encoding: gzip, deflate\r\n"},
         {"one unsupported member fails a content coding list", """
             POST / HTTP/1.1\r
             Host: cyberdyne-systems.com\r
             Content-Encoding: gzip, br\r
             Content-Length: {contentLength}\r
             \r
-            {body}""", 415},
+            {body}""", 415, "accept-encoding: gzip, deflate\r\n"},
+        {"an unsupported content coding is rejected on a request with no body",
+            "GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nContent-Encoding: br\r\n\r\n", 415, "accept-encoding: gzip, deflate\r\n"},
+        {"an undecodable charset is rejected before an unsupported content coding", """
+            POST / HTTP/1.1\r
+            Host: cyberdyne-systems.com\r
+            Content-Encoding: br\r
+            Content-Type: text/plain; charset=bogus\r
+            Content-Length: {contentLength}\r
+            \r
+            {body}""", 400, ""},
         {"a Content-Length list of identical values is not collapsed", """
             POST / HTTP/1.1\r
             Host: cyberdyne-systems.com\r
             Content-Length: 5, 5\r
             \r
-            hello""", 400},
+            hello""", 400, ""},
         {"two Content-Length headers with the same value are not merged", """
             POST / HTTP/1.1\r
             Host: cyberdyne-systems.com\r
             Content-Length: {contentLength}\r
             Content-Length: {contentLength}\r
             \r
-            {body}""", 400},
-        {"DEL is not a field-value character", "GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nX-Bad: a\u007Fb\r\n\r\n", 400},
-        {"the request target must be ASCII", "GET /caf\u00e9 HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n", 400}
+            {body}""", 400, ""},
+        {"DEL is not a field-value character", "GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nX-Bad: a\u007Fb\r\n\r\n", 400, ""},
+        {"the request target must be ASCII", "GET /caf\u00e9 HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n", 400, ""}
     };
   }
 
   @Test(dataProvider = "rejectedRequests")
-  public void invalid_request_rejected(String reason, String request, int expectedStatus) throws Exception {
+  public void invalid_request_rejected(String reason, String request, int expectedStatus, String expectedHeaders) throws Exception {
     // Use case: A request the parser or validator does not accept gets the matching error status, the connection is
-    // closed, and the handler never runs.
+    // closed, and the handler never runs. Only a request rejected for its content coding gets a header besides the
+    // ones every error response has, and it lists the codings the server decodes.
     withRequest(request)
         .withHandler((req, res) -> fail("The handler should not be called"))
-        .expectResponse("HTTP/1.1 " + expectedStatus + " \r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+        .expectResponse("HTTP/1.1 " + expectedStatus + " \r\nconnection: close\r\n" + expectedHeaders + "content-length: 0\r\n\r\n");
   }
 
   @Test
