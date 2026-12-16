@@ -8,6 +8,8 @@ import module java.base;
 import module org.lattejava.http;
 import module org.testng;
 
+import java.time.Duration;
+
 import org.lattejava.http.server.internal.h2.HTTP2Frame;
 import org.lattejava.http.server.internal.h2.HTTP2FrameWriter;
 import org.lattejava.http.server.internal.h2.HTTP2WriterThread;
@@ -17,8 +19,8 @@ import static org.testng.Assert.*;
 /**
  * Unit tests for the writer-thread loop ({@link HTTP2WriterThread#run()}). Verifies that the loop batches frames already
  * queued at drain time into a single flush, exits cleanly on the sentinel even when other frames are batched ahead of
- * it, and — on a mid-batch write failure — marks the writer closed and interrupts the reader instead of propagating the
- * exception.
+ * it without interrupting the reader, and — on a mid-batch write failure — marks the writer closed and interrupts
+ * the reader instead of propagating the exception.
  */
 public class HTTP2WriterCoalescingTest {
 
@@ -102,6 +104,74 @@ public class HTTP2WriterCoalescingTest {
     assertEquals(out.flushes, 1, "Expected one flush for the batch of 5 frames; got [" + out.flushes + "]");
     // Sanity: all 5 frames hit the byte stream (9-byte header + 7-byte payload each = 16 bytes per frame).
     assertEquals(out.bytes.size(), 5 * 16, "Expected 5 frames × 16 bytes; got [" + out.bytes.size() + "]");
+  }
+
+  @Test(timeOut = 5_000)
+  public void error_closes_writer_and_interrupts_reader() throws Exception {
+    // Use case: A writer that ends with an Error, which it does not catch, still marks itself closed and interrupts
+    // the reader thread, so the connection tears down.
+    var queue = new LinkedBlockingQueue<HTTP2Frame>(128);
+    var failure = new Error("simulated failure");
+    var out = new OutputStream() {
+      @Override
+      public void write(int b) {
+        throw failure;
+      }
+    };
+    var readerStub = new Thread();
+    var writerThread = new HTTP2WriterThread(new HTTP2FrameWriter(out, new byte[9 + 16384]), readerStub, queue);
+
+    queue.put(new HTTP2Frame.DataFrame(1, 0, "data!".getBytes()));
+
+    assertSame(expectThrows(Error.class, writerThread::run), failure);
+    assertTrue(writerThread.isClosed());
+    assertTrue(readerStub.isInterrupted());
+  }
+
+  @Test(timeOut = 5_000)
+  public void join_reports_whether_writer_thread_ended() throws Exception {
+    // Use case: Joining the writer reports true when its thread was never started or has finished, and false when the
+    // wait runs out or is interrupted while the thread is still running.
+    var queue = new LinkedBlockingQueue<HTTP2Frame>(128);
+    var frameWriter = new HTTP2FrameWriter(new CountingOutputStream(), new byte[9 + 16384]);
+    var writerThread = new HTTP2WriterThread(frameWriter, new Thread(), queue);
+
+    // Never started.
+    assertTrue(writerThread.join(Duration.ofMillis(10)));
+
+    // Running, waiting for a frame.
+    writerThread.start();
+    assertFalse(writerThread.join(Duration.ofMillis(50)));
+
+    // An interrupted wait reports that the writer is still running and keeps the interrupt.
+    Thread.currentThread().interrupt();
+    assertFalse(writerThread.join(Duration.ofSeconds(4)));
+    assertTrue(Thread.interrupted());
+
+    // Stopped at the sentinel.
+    assertTrue(writerThread.requestStop());
+    assertTrue(writerThread.join(Duration.ofSeconds(4)));
+  }
+
+  @Test(timeOut = 5_000)
+  public void sentinel_exit_closes_writer_without_interrupting_reader() throws Exception {
+    // Use case: A writer that stops at the shutdown sentinel flushes what was queued, marks itself closed and leaves
+    // the reader thread uninterrupted, so the reader can still read from the socket while it tears the connection down.
+    var queue = new LinkedBlockingQueue<HTTP2Frame>(128);
+    var out = new CountingOutputStream();
+    var frameWriter = new HTTP2FrameWriter(out, new byte[9 + 16384]);
+    var readerStub = new Thread();
+    var writerThread = new HTTP2WriterThread(frameWriter, readerStub, queue);
+
+    queue.put(new HTTP2Frame.GoawayFrame(0, 0, new byte[0]));
+    assertTrue(writerThread.requestStop());
+
+    writerThread.run();
+
+    assertEquals(out.bytes.size(), 9 + 8);
+    assertEquals(out.flushes, 1);
+    assertTrue(writerThread.isClosed());
+    assertFalse(readerStub.isInterrupted(), "A clean stop must not interrupt the reader");
   }
 
   @Test(timeOut = 5_000)

@@ -145,33 +145,35 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
    * SETTINGS ACK have been drained, and the server's SETTINGS acknowledged).
    */
   protected Socket openH2CConnection(int port) throws Exception {
-    var sock = new Socket("127.0.0.1", port);
-    var out = sock.getOutputStream();
-    out.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes());
-    out.write(new byte[]{0, 0, 0, 0x4, 0, 0, 0, 0, 0});  // empty SETTINGS
-    out.flush();
+    return completeHTTP2Handshake(new Socket("127.0.0.1", port));
+  }
 
-    var in = sock.getInputStream();
-    // Drain the server's handshake flight by frame type until the SETTINGS ACK: server SETTINGS, an optional
-    // stream-0 WINDOW_UPDATE (the connection-window advertisement rides the first flight), then the ACK of our
-    // SETTINGS. Type-driven rather than positional so the drain is independent of the advertisement's presence.
-    while (true) {
-      byte[] header = in.readNBytes(9);
-      if (header.length < 9) {
-        throw new EOFException("Connection closed during the h2c handshake");
-      }
-      int length = ((header[0] & 0xFF) << 16) | ((header[1] & 0xFF) << 8) | (header[2] & 0xFF);
-      in.readNBytes(length);
-      if ((header[3] & 0xFF) == 0x4 && (header[4] & 0x1) != 0) {
-        return sock; // SETTINGS ACK — handshake complete.
-      }
-      if ((header[3] & 0xFF) == 0x4) {
-        // RFC 9113 §6.5.3 — acknowledge the server's SETTINGS, as every client does. The server applies its stream
-        // window to the streams that follow once it has this.
-        out.write(new byte[]{0, 0, 0, 0x4, 0x1, 0, 0, 0, 0});
-        out.flush();
-      }
-    }
+  /**
+   * Open an h2c prior-knowledge connection whose receive buffer is fixed before it connects, so a client that reads
+   * slowly holds the response back in the server's socket buffers, and complete the handshake as
+   * {@link #openH2CConnection(int)} does.
+   */
+  protected Socket openH2CConnection(int port, int receiveBufferSize) throws Exception {
+    // Sized before connecting. A buffer the transport sizes on its own can grow and take in the whole response.
+    var sock = new Socket();
+    sock.setReceiveBufferSize(receiveBufferSize);
+    sock.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), port));
+    return completeHTTP2Handshake(sock);
+  }
+
+  /**
+   * Open a TLS connection that negotiates {@code h2} through ALPN and return the socket after the HTTP/2 handshake is
+   * complete (server SETTINGS and SETTINGS ACK have been drained, and the server's SETTINGS acknowledged).
+   */
+  protected SSLSocket openH2TLSConnection(int port) throws Exception {
+    var sslContext = SecurityTools.clientContext(rootCertificate);
+    var sock = (SSLSocket) sslContext.getSocketFactory().createSocket("127.0.0.1", port);
+    var params = sock.getSSLParameters();
+    params.setApplicationProtocols(new String[]{"h2"});
+    sock.setSSLParameters(params);
+    sock.startHandshake();
+    assertEquals(sock.getApplicationProtocol(), "h2");
+    return (SSLSocket) completeHTTP2Handshake(sock);
   }
 
   /**
@@ -345,5 +347,38 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
         (byte) ((streamId >> 24) & 0x7F), (byte) ((streamId >> 16) & 0xFF),
         (byte) ((streamId >> 8) & 0xFF), (byte) (streamId & 0xFF)
     });
+  }
+
+  /**
+   * Sends the client connection preface and an empty SETTINGS frame on {@code sock}, drains the server's handshake
+   * flight and returns {@code sock}.
+   */
+  private Socket completeHTTP2Handshake(Socket sock) throws Exception {
+    var out = sock.getOutputStream();
+    out.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes());
+    out.write(new byte[]{0, 0, 0, 0x4, 0, 0, 0, 0, 0});  // empty SETTINGS
+    out.flush();
+
+    var in = sock.getInputStream();
+    // Drain the server's handshake flight by frame type until the SETTINGS ACK: server SETTINGS, an optional
+    // stream-0 WINDOW_UPDATE (the connection-window advertisement rides the first flight), then the ACK of our
+    // SETTINGS. Type-driven rather than positional so the drain is independent of the advertisement's presence.
+    while (true) {
+      byte[] header = in.readNBytes(9);
+      if (header.length < 9) {
+        throw new EOFException("Connection closed during the h2c handshake");
+      }
+      int length = ((header[0] & 0xFF) << 16) | ((header[1] & 0xFF) << 8) | (header[2] & 0xFF);
+      in.readNBytes(length);
+      if ((header[3] & 0xFF) == 0x4 && (header[4] & 0x1) != 0) {
+        return sock; // SETTINGS ACK — handshake complete.
+      }
+      if ((header[3] & 0xFF) == 0x4) {
+        // RFC 9113 §6.5.3 — acknowledge the server's SETTINGS, as every client does. The server applies its stream
+        // window to the streams that follow once it has this.
+        out.write(new byte[]{0, 0, 0, 0x4, 0x1, 0, 0, 0, 0});
+        out.flush();
+      }
+    }
   }
 }

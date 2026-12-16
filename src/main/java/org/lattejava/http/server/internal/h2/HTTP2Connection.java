@@ -32,6 +32,15 @@ import org.lattejava.http.server.internal.*;
  * @author Daniel DeGroff
  */
 public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
+  // The teardown reads and discards what the peer is still sending for at most this long in total, so a peer that
+  // never stops sending can't hold the connection open. A peer still reading the end of a large response keeps sending
+  // WINDOW_UPDATE until it has read it all, so this has to cover draining the socket buffers to a slow reader.
+  private static final int LINGER_MAX_MILLIS = 30_000;
+
+  // The teardown stops reading once the peer has sent nothing for this long. A peer that is still reading sends
+  // WINDOW_UPDATE as it goes, and on a slow link the gap between them can be long.
+  private static final int LINGER_QUIET_MILLIS = 1_000;
+
   private static final System.Logger logger = System.getLogger(HTTP2Connection.class.getName());
 
   private final HTTPBuffers buffers;
@@ -63,6 +72,10 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   private final HTTP2Settings peerSettings = HTTP2Settings.defaults();
 
   private final HTTP2RateLimitsTracker rateLimits;
+
+  // Released when the reader leaves its frame loop. From then on the reader's own teardown half-closes, lingers and
+  // closes the socket, so a thread that stopped the writer has nothing left to do.
+  private final CountDownLatch readerLeftLoop = new CountDownLatch(1);
 
   // Set once the connection enters graceful drain: a client GOAWAY arrived with streams still in flight, the
   // maxRequestsPerConnection bound was reached, or the server is shutting down. While true, HTTP2HeaderFrameHandler refuses new streams with
@@ -117,9 +130,10 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
     }
     evicting = true;
 
-    // Never block the reaper: a 0ms enqueue attempt, then a short-lived virtual thread flushes the GOAWAY and closes.
-    // The parked reader wakes with a SocketException, which run() classifies as a DEBUG lifecycle event. MaxAge is a
-    // graceful GOAWAY(NO_ERROR); every slow/timeout reason is GOAWAY(ENHANCE_YOUR_CALM).
+    // Never block the reaper: a 0ms enqueue attempt, then a short-lived virtual thread flushes the GOAWAY and ends the
+    // connection. If the reader does not leave on its own during the linger, the socket is closed under it: the parked
+    // reader wakes with a SocketException, which run() classifies as a DEBUG lifecycle event. MaxAge is a graceful
+    // GOAWAY(NO_ERROR); every slow/timeout reason is GOAWAY(ENHANCE_YOUR_CALM).
     HTTP2WriterThread w = writer;
     HTTP2ErrorCode code = reason == EvictionReason.MaxAge ? HTTP2ErrorCode.NO_ERROR : HTTP2ErrorCode.ENHANCE_YOUR_CALM;
     Thread.ofVirtual().name("h2-evict").start(() -> {
@@ -132,7 +146,9 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
           Thread.currentThread().interrupt();
         }
         w.requestStop();
-        w.join(Duration.ofSeconds(1));
+        if (lingerAfterWriterStop(w, Duration.ofSeconds(1))) {
+          return;
+        }
       }
       try {
         socket.close();
@@ -287,6 +303,12 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
             break;
           }
 
+          // The writer closed while this read was waiting, so nothing more can be sent. The frame is not processed.
+          if (writer.isClosed()) {
+            logger.log(Level.DEBUG, "Writer thread closed; reader exiting");
+            break;
+          }
+
           if (frame.streamId() != 0) {
             lastStreamFrameInstant = System.currentTimeMillis();
           }
@@ -363,6 +385,8 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
         logger.log(Level.ERROR, "Unhandled exception in HTTP/2 reader; emitting GOAWAY(INTERNAL_ERROR)", t);
         goAway(HTTP2ErrorCode.INTERNAL_ERROR);
       } finally {
+        readerLeftLoop.countDown();
+
         // A server shutdown that ends here (the roster emptied while reading) still owes the peer its final GOAWAY.
         if (shuttingDown) {
           sendFinalShutdownGoaway(writer);
@@ -384,19 +408,26 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
       for (Thread t : handlerThreads) {
         t.interrupt();
       }
-      // Graceful TCP teardown: shut down the output side (sends FIN to peer), drain any already-buffered
-      // inbound bytes, then close. Without draining, close() on a socket with unread receive-buffer data
-      // causes the OS to emit a TCP RST instead of a clean FIN — the peer sees "connection reset by peer".
-      // SSLSocket.shutdownOutput() is not supported (throws UnsupportedOperationException) — suppress it.
-      // The 50 ms SO_TIMEOUT limits the drain to already-buffered data: if no bytes are pending, skip()
-      // returns after one 50 ms poll and terminates cleanly without blocking test shutdown paths.
+      // Graceful TCP teardown: shut down the output side (sends FIN to the peer, after a close_notify on TLS), read
+      // and discard what the peer is still sending, then close. Closing with unread bytes in the receive buffer, or
+      // before bytes already on their way arrive, makes the OS answer with a TCP RST: the peer sees "connection reset
+      // by peer" and can lose frames it has not read yet. The half-close fails when the socket is already closed or
+      // already half-closed, which is fine.
       try {
         socket.shutdownOutput();
       } catch (Exception ignore) {
       }
+
+      // The read ends at the peer's end of stream, after LINGER_QUIET_MILLIS of silence (the timeout is an
+      // IOException), or after LINGER_MAX_MILLIS in total. Closing the socket or interrupting this thread also ends
+      // it, which is how the server's shutdown deadline stops it.
       try {
-        socket.setSoTimeout(50);
-        inputStream.skip(Long.MAX_VALUE);
+        socket.setSoTimeout(LINGER_QUIET_MILLIS);
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(LINGER_MAX_MILLIS);
+        byte[] discard = new byte[4096];
+        //noinspection StatementWithEmptyBody
+        while (System.nanoTime() < deadline && inputStream.read(discard) != -1) {
+        }
       } catch (IOException ignore) {
       }
       try {
@@ -483,10 +514,17 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
 
     sendFinalShutdownGoaway(w);
     w.requestStop();
-    w.join(Duration.ofSeconds(1));
 
-    // Wake the reader. Half-closing the input ends its read with EOF so run() still performs its graceful TCP teardown;
-    // SSLSocket does not support that, so close it instead.
+    // The writer may still be sending the end of a large response to a slow reader. The shutdown deadline still bounds
+    // this wait: it interrupts the reader, which closes the socket and ends the writer.
+    if (lingerAfterWriterStop(w, Duration.ofMillis(LINGER_MAX_MILLIS))) {
+      return;
+    }
+
+    // The reader has not left its frame loop: the peer sent nothing during the linger, or the writer did not end in
+    // time and there was no linger. Wake the reader: half-closing the input ends its read with EOF and run() goes on to
+    // its teardown. An SSLSocket shuts its input, which also wakes the reader, and then throws because the peer sent no
+    // close_notify; closing it after that is harmless.
     try {
       socket.shutdownInput();
     } catch (Exception e) {
@@ -546,8 +584,9 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
     // An error code ends the connection because of a fault, which is what connectionClosed reports. NO_ERROR is an
     // expected close: idle expiry or the request-count bound. Counted ahead of the idempotence check so a fault on a
     // connection that is already draining still counts; every caller stops reading after an error, so this runs at
-    // most once per connection. Evictions never come through here; the acceptor counts those.
-    if (code != HTTP2ErrorCode.NO_ERROR && instrumenter != null) {
+    // most once per connection. Evictions never come through here; the acceptor counts those. A fault found after the
+    // writer closed is not counted: the connection was already ending.
+    if (code != HTTP2ErrorCode.NO_ERROR && instrumenter != null && !writer.isClosed()) {
       instrumenter.connectionClosed();
     }
 
@@ -567,6 +606,42 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
   private void idleExpire() {
     logger.log(Level.DEBUG, "Idle keep-alive expired; closing with GOAWAY(NO_ERROR)");
     goAway(HTTP2ErrorCode.NO_ERROR);
+  }
+
+  /**
+   * The start of the lingering close for a thread other than the reader that has just requested the writer's stop.
+   * Waits up to {@code writerWait} for the writer to flush, half-closes the output so the peer reads the end of the
+   * stream right after the last frame, and gives the reader a moment to leave its frame loop on its own: the peer
+   * answers with its own end of stream, or sends another frame and the reader sees that the writer has stopped.
+   *
+   * <p>The wait is for the reader to leave the loop, which takes a whole frame, not for bytes to arrive. A peer whose
+   * frame takes longer than the wait to arrive, such as a large DATA frame on a slow link, is still mid-frame when the
+   * wait ends. The caller then ends the read under it, and that peer's later bytes are answered with a reset.
+   *
+   * @param writerWait How long to wait for the writer to flush what is queued before giving up on the half-close.
+   * @return True when the reader has left its frame loop. Its teardown then reads what the peer is still sending and
+   *     closes the socket, and the caller must leave the socket alone. False when the caller has to end the reader's
+   *     read itself.
+   */
+  private boolean lingerAfterWriterStop(HTTP2WriterThread w, Duration writerWait) {
+    // Half-close only once the writer thread has ended. While it is blocked in a write to a peer that stopped reading,
+    // a half-close on a TLS socket waits behind that write and can't be interrupted.
+    if (!w.join(writerWait)) {
+      return false;
+    }
+
+    // Fails when the socket is already closed, or when the reader's teardown half-closed it first.
+    try {
+      socket.shutdownOutput();
+    } catch (Exception ignore) {
+    }
+
+    try {
+      return readerLeftLoop.await(LINGER_QUIET_MILLIS, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    }
   }
 
   /**

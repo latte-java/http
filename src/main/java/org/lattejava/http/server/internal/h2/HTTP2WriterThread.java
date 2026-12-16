@@ -18,9 +18,11 @@ import java.lang.System.Logger.Level;
  *
  * <p>{@link #run()} blocks for the next frame, opportunistically drains a batch, writes each frame through the
  * {@link HTTP2FrameWriter}, and flushes once per batch. It exits when it dequeues the writer-shutdown sentinel (a
- * {@link HTTP2Frame.GoawayFrame} with {@code lastStreamId == -1}, enqueued via {@link #requestStop()}). On exit —
- * whether the clean sentinel return or a mid-write {@link IOException} from a broken pipe / peer reset — it marks
- * itself closed and interrupts the reader thread so the connection tears down.
+ * {@link HTTP2Frame.GoawayFrame} with {@code lastStreamId == -1}, enqueued via {@link #requestStop()}). On exit it
+ * marks itself closed. After the clean sentinel return it leaves the reader thread alone: whoever requested the stop
+ * ends the reader's read, and the reader can still read from the socket while it tears the connection down. After a
+ * failure, such as a mid-write {@link IOException} from a broken pipe / peer reset, it interrupts the reader thread so
+ * the connection tears down.
  *
  * @author Daniel DeGroff
  */
@@ -51,7 +53,7 @@ public class HTTP2WriterThread implements Runnable {
    * Production constructor. Creates the outbound queue, which never escapes this instance.
    *
    * @param writer       the wire-frame encoder.
-   * @param readerThread the connection reader thread, interrupted when this writer closes.
+   * @param readerThread the connection reader thread, interrupted when this writer fails.
    */
   public HTTP2WriterThread(HTTP2FrameWriter writer, Thread readerThread) {
     this(writer, readerThread, new LinkedBlockingQueue<>(128));
@@ -136,16 +138,19 @@ public class HTTP2WriterThread implements Runnable {
    * Swallows an interrupt (re-setting the calling thread's interrupt status) so teardown call sites stay terse.
    *
    * @param timeout the maximum time to wait.
+   * @return {@code true} if the writer thread has finished or was never started, {@code false} if it is still running:
+   *     the wait timed out or was interrupted.
    */
-  public void join(Duration timeout) {
+  public boolean join(Duration timeout) {
     Thread t = thread;
     if (t == null) {
-      return;
+      return true;
     }
     try {
-      t.join(timeout);
+      return t.join(timeout);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
+      return false;
     }
   }
 
@@ -161,6 +166,7 @@ public class HTTP2WriterThread implements Runnable {
 
   @Override
   public void run() {
+    boolean stopped = false;
     try {
       List<HTTP2Frame> batch = new ArrayList<>(BATCH_SIZE);
       while (true) {
@@ -174,6 +180,7 @@ public class HTTP2WriterThread implements Runnable {
           if (frame instanceof HTTP2Frame.GoawayFrame goaway && goaway.lastStreamId() == -1) {
             // Sentinel: flush whatever preceded it, then exit. Frames after the sentinel in the batch are discarded.
             writer.flush();
+            stopped = true;
             return;
           }
 
@@ -187,7 +194,12 @@ public class HTTP2WriterThread implements Runnable {
       logger.log(Level.DEBUG, "Writer thread ended unexpectedly; signaling reader", e);
     } finally {
       closed = true;
-      readerThread.interrupt();
+
+      // Interrupting the reader closes the socket when it is blocked in a read. That is right after a failure and wrong
+      // after a clean stop, where the reader still has the lingering close to do.
+      if (!stopped) {
+        readerThread.interrupt();
+      }
     }
   }
 
