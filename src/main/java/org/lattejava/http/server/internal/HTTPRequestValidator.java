@@ -7,14 +7,35 @@ package org.lattejava.http.server.internal;
 import module java.base;
 import module org.lattejava.http;
 
+import java.lang.System.Logger.Level;
+
 /**
  * Request checks that every protocol version applies the same way.
  */
 public final class HTTPRequestValidator {
+  private static final System.Logger logger = System.getLogger(HTTPRequestValidator.class.getName());
   // The codings the server decodes.
   private static final List<String> SUPPORTED_CONTENT_ENCODINGS = List.of(HTTPValues.ContentEncodings.Gzip, HTTPValues.ContentEncodings.Deflate);
 
   private HTTPRequestValidator() {
+  }
+
+  /**
+   * Logs an {@code X-Forwarded-Host} header that the request ignores because its first entry is not a host with an
+   * optional port. The request then takes its host from the {@code Host} header, and this entry in the log is the only
+   * sign of that. It is logged at DEBUG, like a rejected request, because any client can send the header.
+   *
+   * @param request The request, with its headers set.
+   */
+  public static void logIgnoredForwardedHost(HTTPRequest request) {
+    if (!logger.isLoggable(Level.DEBUG)) {
+      return;
+    }
+
+    String forwardedHost = request.getHeader(HTTPValues.Headers.XForwardedHost);
+    if (forwardedHost != null && HTTPTools.parseForwardedHost(forwardedHost) == null) {
+      logger.log(Level.DEBUG, "Ignoring the X-Forwarded-Host header because it is not a host with an optional port. The Host header is used instead. [{0}]", forwardedHost);
+    }
   }
 
   /**

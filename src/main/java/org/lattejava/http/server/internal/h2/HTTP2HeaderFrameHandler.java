@@ -136,6 +136,7 @@ public class HTTP2HeaderFrameHandler {
         socket.getInetAddress().getHostAddress());
     HTTPProcessingException rejection = HTTP2Tools.populateRequest(request, fields);
     stream.setRequest(request);
+    HTTPRequestValidator.logIgnoredForwardedHost(request);
 
     // §8.1.2.6: track declared content-length for DATA frame validation.
     for (var field : fields) {

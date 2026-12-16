@@ -421,6 +421,33 @@ public abstract class BaseTest {
   }
 
   /**
+   * Collects what the server logs while the returned resource is open. Each record whose message starts with the given
+   * prefix is added as its level followed by its first parameter.
+   */
+  protected AutoCloseable captureServerLog(String messagePrefix, List<String> captured) {
+    var capture = new java.util.logging.Handler() {
+      @Override
+      public void close() {
+      }
+
+      @Override
+      public void flush() {
+      }
+
+      @Override
+      public void publish(java.util.logging.LogRecord record) {
+        if (record.getMessage() != null && record.getMessage().startsWith(messagePrefix)) {
+          captured.add(record.getLevel() + " " + record.getParameters()[0]);
+        }
+      }
+    };
+
+    var serverLogger = java.util.logging.Logger.getLogger("org.lattejava.http");
+    serverLogger.addHandler(capture);
+    return () -> serverLogger.removeHandler(capture);
+  }
+
+  /**
    * Writes the request to the socket and returns everything the server sends until it closes the connection. The
    * request must make the server close, for example with {@code Connection: close}.
    */

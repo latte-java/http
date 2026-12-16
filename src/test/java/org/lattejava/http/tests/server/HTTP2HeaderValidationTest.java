@@ -622,6 +622,49 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
     };
   }
 
+  @Test(dataProvider = "forwardedHosts")
+  public void forwarded_host(String why, String forwardedHost, String expectedHost, String expectedBaseURL, boolean ignored)
+      throws Exception {
+    // Use case: An x-forwarded-host that is a host with an optional port replaces the host and base URL of the
+    // request, also for an IPv6 address in square brackets. One that isn't is ignored: the handler reads the host of
+    // :authority, and the server logs once, at debug level, that it ignored the header.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var actual = new AtomicReference<String>();
+    var logged = new CopyOnWriteArrayList<String>();
+    HTTPHandler handler = (req, res) -> {
+      actual.set(req.getHost() + " " + req.getBaseURL());
+      res.setStatus(200);
+    };
+    try (var ignore = captureServerLog("Ignoring the X-Forwarded-Host header", logged);
+         var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, requestBlock("GET", "x-forwarded-host", forwardedHost));
+      out.flush();
+      byte[] responseBlock = awaitFrame(sock.getInputStream(), 0x1 /* HEADERS */, 0x4 /* END_HEADERS */);
+      assertEquals(responseBlock[0], (byte) 0x88, "Expected the indexed [:status: 200] field first for " + why);
+    }
+
+    assertEquals(actual.get(), expectedHost + " " + expectedBaseURL, why);
+    assertEquals(logged, ignored ? List.of("FINE " + forwardedHost) : List.of(), why);
+  }
+
+  @DataProvider
+  public Object[][] forwardedHosts() {
+    return new Object[][]{
+        // What the forwarded value is, the X-Forwarded-Host value, the host and base URL the handler reads, whether
+        // the header is ignored
+        {"user information and a path", "localhost@skynet.example/x", "localhost", "http://localhost", true},
+        {"a port that is not a number", "skynet.example:http", "localhost", "http://localhost", true},
+        {"an IPv6 address without square brackets", "::1", "localhost", "http://localhost", true},
+        {"a name with a port", "skynet.example:8443", "skynet.example", "http://skynet.example:8443", false},
+        {"an IPv6 address", "[2001:db8::1]", "[2001:db8::1]", "http://[2001:db8::1]", false},
+        {"an IPv6 address with a port", "[::1]:8443", "[::1]", "http://[::1]:8443", false}
+    };
+  }
+
   /**
    * Builds a HPACK block for a GET / request whose only authority information is the supplied field.
    */

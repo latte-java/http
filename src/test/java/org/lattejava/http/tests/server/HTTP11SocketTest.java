@@ -772,6 +772,46 @@ public class HTTP11SocketTest extends BaseSocketTest {
    * strips the CL first, then the GET defensive path strips the unused TE and forces Content-Length: 0 so the client
    * does not wait for either framing.
    */
+  @Test(dataProvider = "forwardedHosts")
+  public void forwarded_host(String why, String forwardedHost, String expectedHost, String expectedBaseURL, boolean ignored)
+      throws Exception {
+    // Use case: An X-Forwarded-Host that is a host with an optional port replaces the host and base URL of the
+    // request, also for an IPv6 address in square brackets. One that isn't is ignored: the handler reads the host of
+    // the Host header, and the server logs once, at debug level, that it ignored the header.
+    var actual = new AtomicReference<String>();
+    var logged = new CopyOnWriteArrayList<String>();
+    try (var ignore = captureServerLog("Ignoring the X-Forwarded-Host header", logged)) {
+      withRequest("GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\nX-Forwarded-Host: " + forwardedHost + "\r\n\r\n")
+          .withHandler((req, res) -> {
+            actual.set(req.getHost() + " " + req.getBaseURL());
+            res.setStatus(200);
+          })
+          .expectResponse("""
+              HTTP/1.1 200 \r
+              connection: keep-alive\r
+              content-length: 0\r
+              \r
+              """);
+    }
+
+    assertEquals(actual.get(), expectedHost + " " + expectedBaseURL, why);
+    assertEquals(logged, ignored ? List.of("FINE " + forwardedHost) : List.of(), why);
+  }
+
+  @DataProvider
+  public Object[][] forwardedHosts() {
+    return new Object[][]{
+        // What the forwarded value is, the X-Forwarded-Host value, the host and base URL the handler reads, whether
+        // the header is ignored
+        {"user information and a path", "cyberdyne-systems.com@skynet.example/x", "cyberdyne-systems.com", "http://cyberdyne-systems.com", true},
+        {"a port that is not a number", "skynet.example:http", "cyberdyne-systems.com", "http://cyberdyne-systems.com", true},
+        {"an IPv6 address without square brackets", "::1", "cyberdyne-systems.com", "http://cyberdyne-systems.com", true},
+        {"a name with a port", "skynet.example:8443", "skynet.example", "http://skynet.example:8443", false},
+        {"an IPv6 address", "[2001:db8::1]", "[2001:db8::1]", "http://[2001:db8::1]", false},
+        {"an IPv6 address with a port", "[::1]:8443", "[::1]", "http://[::1]:8443", false}
+    };
+  }
+
   @Test
   public void get_handlerSetsBothContentLengthAndTransferEncoding_noWrite_defensiveContentLengthZero() throws Exception {
     HTTPHandler handler = (_, res) -> {

@@ -81,6 +81,8 @@ public final class HTTP1Validator {
       return HTTPValues.Status.BadRequest;
     }
 
+    HTTPRequestValidator.logIgnoredForwardedHost(request);
+
     // Validate Transfer-Encoding and Content-Length per RFC 9112 §6.1 (see docs/design/2026-04-20-audit.md Vuln 1). This server only
     // supports the "chunked" transfer coding, so anything else must be rejected rather than silently discarded — mishandling TE is the
     // classic request-smuggling primitive. Specifically we reject: multiple Transfer-Encoding headers, TE values that aren't "chunked"

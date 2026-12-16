@@ -553,6 +553,24 @@ public final class HTTPTools {
   }
 
   /**
+   * Finds the host an {@code X-Forwarded-Host} header names, which is its first comma-separated entry without
+   * surrounding whitespace.
+   *
+   * @param value The header value, or null if the request has no such header.
+   * @return The host with its optional port, or null if there is no header or its first entry is not a valid host
+   *     according to {@link #isValidHost(String)}.
+   */
+  public static String parseForwardedHost(String value) {
+    if (value == null) {
+      return null;
+    }
+
+    int comma = value.indexOf(',');
+    String host = (comma == -1 ? value : value.substring(0, comma)).trim();
+    return isValidHost(host) ? host : null;
+  }
+
+  /**
    * Parses an HTTP header value that is a standard semicolon-separated list of values.
    *
    * @param value The header value.
