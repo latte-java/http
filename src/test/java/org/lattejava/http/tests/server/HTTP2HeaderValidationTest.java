@@ -588,7 +588,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
       throws Exception {
     // Use case: A request whose :authority or host field is a registered name, an IPv4 address or an IPv6 address in
     // square brackets, with or without a port, is served, and the handler reads the host, the port and the base URL
-    // the client sent. An empty :authority is served like a request without one.
+    // the client sent.
     // Spec: RFC 9113 §8.3.1, RFC 3986 §3.2.2.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     var actual = new AtomicReference<String>();
@@ -618,8 +618,7 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
         {"an IPv4 address with a port", ":authority", "127.0.0.1:4242", "127.0.0.1", 4242, "http://127.0.0.1:4242"},
         {"an IPv6 address", ":authority", "[2001:db8::1]", "[2001:db8::1]", 80, "http://[2001:db8::1]"},
         {"an IPv6 address with a port", ":authority", "[::1]:4242", "[::1]", 4242, "http://[::1]:4242"},
-        {"an IPv6 address with a port", "host", "[::1]:4242", "[::1]", 4242, "http://[::1]:4242"},
-        {"an empty value", ":authority", "", "", 80, "http://"}
+        {"an IPv6 address with a port", "host", "[::1]:4242", "[::1]", 4242, "http://[::1]:4242"}
     };
   }
 

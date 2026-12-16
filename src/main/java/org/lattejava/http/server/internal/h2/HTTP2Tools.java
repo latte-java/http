@@ -118,7 +118,7 @@ public final class HTTP2Tools {
       }
 
       // §8.3.1: ":authority" and a "host" field carry the authority of the target URI, which is a host with an optional
-      // port and MUST NOT include userinfo. An empty value is left to mean no authority.
+      // port and MUST NOT include userinfo. An empty value isn't judged here.
       if (valueLength > 0 && (name.equals(":authority") || name.equals("host")) && !HTTPTools.isValidHost(value)) {
         return false;
       }
