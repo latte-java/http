@@ -41,6 +41,47 @@ public class HTTP2FrameReaderTest {
   }
 
   @Test
+  public void reads_frame_whose_header_arrives_in_pieces() throws Exception {
+    // Use case: A frame whose header arrives split across reads is assembled whole, and the reader reports a frame in
+    // progress from the first piece until the frame is complete.
+    byte[] payload = "hello".getBytes();
+    var bytes = new ByteArrayOutputStream();
+    bytes.write(header(payload.length, 0x0, 0x1, 7));
+    bytes.write(payload);
+
+    // Hands out a few bytes per read and records whether a frame was in progress when each read began.
+    var frameInProgress = new ArrayList<Boolean>();
+    var holder = new AtomicReference<HTTP2FrameReader>();
+    var source = new ByteArrayInputStream(bytes.toByteArray());
+    var in = new InputStream() {
+      @Override
+      public int read() {
+        frameInProgress.add(holder.get().frameStartInstant() != 0);
+        return source.read();
+      }
+
+      @Override
+      public int read(byte[] b, int off, int len) {
+        frameInProgress.add(holder.get().frameStartInstant() != 0);
+        return source.read(b, off, Math.min(len, 4));
+      }
+    };
+    var reader = new HTTP2FrameReader(in, new byte[16384], Integer.MAX_VALUE);
+    holder.set(reader);
+
+    var frame = (HTTP2Frame.DataFrame) reader.readFrame();
+    assertEquals(frame.streamId(), 7);
+    assertEquals(frame.flags(), 0x1);
+    assertEquals(frame.data(), payload);
+
+    // No frame is in progress before the first byte, one is for every read after it, and none once the frame is read.
+    assertFalse(frameInProgress.getFirst());
+    assertTrue(frameInProgress.size() > 2);
+    assertFalse(frameInProgress.subList(1, frameInProgress.size()).contains(false));
+    assertEquals(reader.frameStartInstant(), 0);
+  }
+
+  @Test
   public void reads_settings_ack_with_empty_payload() throws Exception {
     var bytes = new ByteArrayOutputStream();
     bytes.write(header(0, 0x4, 0x1, 0));
