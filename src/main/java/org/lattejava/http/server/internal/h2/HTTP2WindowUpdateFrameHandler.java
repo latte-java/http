@@ -5,8 +5,8 @@
 package org.lattejava.http.server.internal.h2;
 
 /**
- * Handles a WINDOW_UPDATE frame addressed to a specific stream. The caller is responsible for rate-limit and
- * idle/closed state checks; this handler processes only live streams in a valid state.
+ * Handles a WINDOW_UPDATE frame addressed to a specific stream. The caller is responsible for idle/closed state checks;
+ * this handler processes only live streams in a valid state.
  */
 public class HTTP2WindowUpdateFrameHandler {
   public HTTP2Result handle(HTTP2Stream stream, HTTP2Frame.WindowUpdateFrame f) {

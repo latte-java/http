@@ -5,7 +5,7 @@
 package org.lattejava.http.server;
 
 /**
- * Configuration for the five DoS-class HTTP/2 rate limits (RST_STREAM, PING, SETTINGS, empty DATA, WINDOW_UPDATE).
+ * Configuration for the four DoS-class HTTP/2 rate limits (RST_STREAM, PING, SETTINGS, empty DATA).
  * Holds per-frame-type thresholds and sliding-window durations. Instantiated with defaults by
  * {@link HTTP2Configuration} and mutated through {@link HTTP2Configuration#withRateLimits(java.util.function.Consumer)}.
  *
@@ -28,10 +28,6 @@ public class HTTP2RateLimits {
   private int settingsMax = 10;
 
   private long settingsWindowMs = 1_000L;
-
-  private int windowUpdateMax = 100;
-
-  private long windowUpdateWindowMs = 1_000L;
 
   public int getEmptyDataMax() {
     return emptyDataMax;
@@ -63,14 +59,6 @@ public class HTTP2RateLimits {
 
   public long getSettingsWindowMs() {
     return settingsWindowMs;
-  }
-
-  public int getWindowUpdateMax() {
-    return windowUpdateMax;
-  }
-
-  public long getWindowUpdateWindowMs() {
-    return windowUpdateWindowMs;
   }
 
   public HTTP2RateLimits withEmptyDataMax(int emptyDataMax) {
@@ -110,16 +98,6 @@ public class HTTP2RateLimits {
 
   public HTTP2RateLimits withSettingsWindowMs(long settingsWindowMs) {
     this.settingsWindowMs = settingsWindowMs;
-    return this;
-  }
-
-  public HTTP2RateLimits withWindowUpdateMax(int windowUpdateMax) {
-    this.windowUpdateMax = windowUpdateMax;
-    return this;
-  }
-
-  public HTTP2RateLimits withWindowUpdateWindowMs(long windowUpdateWindowMs) {
-    this.windowUpdateWindowMs = windowUpdateWindowMs;
     return this;
   }
 }

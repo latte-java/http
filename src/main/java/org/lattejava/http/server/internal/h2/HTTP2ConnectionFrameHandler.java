@@ -87,9 +87,6 @@ public class HTTP2ConnectionFrameHandler implements HTTP2FrameHandler {
   }
 
   private HTTP2Result handleWindowUpdate(HTTP2Frame.WindowUpdateFrame f) {
-    if (rateLimits.recordWindowUpdate()) {
-      return new HTTP2Result.ConnectionError(HTTP2ErrorCode.ENHANCE_YOUR_CALM);
-    }
     if (f.windowSizeIncrement() == 0) {
       return new HTTP2Result.ConnectionError(HTTP2ErrorCode.PROTOCOL_ERROR); // §6.9
     }
