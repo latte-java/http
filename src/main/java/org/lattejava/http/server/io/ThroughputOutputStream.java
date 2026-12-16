@@ -44,19 +44,30 @@ public class ThroughputOutputStream extends OutputStream {
 
   @Override
   public void write(int b) throws IOException {
-    delegate.write(b);
+    throughput.writeStarted();
+    try {
+      delegate.write(b);
+    } finally {
+      throughput.writeFinished();
+    }
+
     throughput.wrote(1);
   }
 
   @Override
   public void write(byte[] b) throws IOException {
-    delegate.write(b);
-    throughput.wrote(b.length);
+    write(b, 0, b.length);
   }
 
   @Override
   public void write(byte[] b, int off, int len) throws IOException {
-    delegate.write(b, off, len);
+    throughput.writeStarted();
+    try {
+      delegate.write(b, off, len);
+    } finally {
+      throughput.writeFinished();
+    }
+
     throughput.wrote(len);
   }
 }

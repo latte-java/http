@@ -30,7 +30,7 @@ public class HTTP2OutputStreamFragmentationTest {
     var queue = new LinkedBlockingQueue<HTTP2Frame>(128);
     var stream = new HTTP2Stream(1, HTTP2Stream.State.IDLE, false, 65535, 65535, null, null);
     var connectionWindow = new HTTP2Window(10);
-    var os = new HTTP2OutputStream(stream, HTTP2WriterThread.forQueue(queue), connectionWindow, 16);
+    var os = new HTTP2OutputStream(stream, HTTP2WriterThread.forQueue(queue), connectionWindow, 16, new Throughput(0, 0));
 
     Thread.ofVirtual().start(() -> {
       try {
@@ -195,5 +195,45 @@ public class HTTP2OutputStreamFragmentationTest {
     assertEquals(f2.data().length, 1, "Second frame: 1 byte (remaining)");
     assertEquals(f2.flags(), HTTP2Frame.FLAG_END_STREAM, "Second frame: END_STREAM");
     assertEquals(f2.data()[0], (byte) 'k');
+  }
+
+  @DataProvider
+  public Object[][] sendWindows() {
+    return new Object[][]{
+        {true},
+        {false}
+    };
+  }
+
+  @Test(dataProvider = "sendWindows")
+  public void wait_for_send_credit_is_a_wait_on_the_client(boolean streamWindow) throws Exception {
+    // Use case: A write that has to wait for send credit, on the stream or on the connection, is reported as time spent
+    // waiting on the client. A write that finds its credit is not.
+    var queue = new LinkedBlockingQueue<HTTP2Frame>(128);
+    var stream = new HTTP2Stream(1, HTTP2Stream.State.IDLE, false, 65535, streamWindow ? 10 : 65535, null, null);
+    var connectionWindow = new HTTP2Window(streamWindow ? 65535 : 10);
+    var throughput = new Throughput(0, 20);
+    var os = new HTTP2OutputStream(stream, HTTP2WriterThread.forQueue(queue), connectionWindow, 16, throughput);
+
+    // The first write spends the credit there is and waits for nothing.
+    os.write(new byte[10]);
+    os.flush();
+    assertEquals(throughput.writeThroughput(), Long.MAX_VALUE);
+
+    // The second waits until the window is opened again.
+    Thread.ofVirtual().start(() -> {
+      try {
+        Thread.sleep(50);
+        (streamWindow ? stream.sendWindow() : connectionWindow).increment(100);
+      } catch (InterruptedException ignore) {
+        Thread.currentThread().interrupt();
+      }
+    });
+    os.write(new byte[10]);
+    os.flush();
+
+    // Nothing reached a socket, so the rate over the time waited is zero.
+    assertEquals(throughput.writeThroughput(), 0);
+    assertEquals(queue.size(), 2);
   }
 }
