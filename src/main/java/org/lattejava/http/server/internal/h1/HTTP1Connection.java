@@ -275,6 +275,20 @@ public class HTTP1Connection extends BaseHTTPConnection {
       // The client closed the socket. Trace log this since it is an expected case.
       logger.log(Level.TRACE, "[{0}] Closing socket. Client closed the connection. Reason [{1}].", Thread.currentThread().threadId(), e.getMessage());
       closeSocketOnly(CloseSocketReason.Expected);
+    } catch (ParseException e) {
+      // A ParseException is an HTTPProcessingException with a 400. It is caught on its own for the case below.
+      //
+      // On a dual-protocol (h2c prior-knowledge) listener, first-request bytes that parse as neither an HTTP/2
+      // preface nor an HTTP/1.1 preamble come from a client whose protocol is unknown — an HTTP/1.1 400 would be
+      // gibberish to an HTTP/2-speaking client, so terminate silently (RFC 9113 §3.4 permits closing without a
+      // GOAWAY). Once a request has been handled the client has proven it speaks HTTP/1.1 and gets the 400.
+      if (listener.isSniffProtocolVersion() && handledRequests == 0) {
+        logger.log(Level.DEBUG, "[{0}] Closing socket. First bytes on a dual-protocol listener were neither an HTTP/2 preface nor a parseable HTTP/1.1 request. Reason [{1}] Parser state [{2}]", Thread.currentThread().threadId(), e.getMessage(), e.getState());
+        closeSocketOnly(CloseSocketReason.Unexpected);
+      } else {
+        logger.log(Level.DEBUG, "[{0}] Closing socket with status [{1}]. Bad request, failed to parse request. Reason [{2}] Parser state [{3}]", Thread.currentThread().threadId(), HTTPValues.Status.BadRequest, e.getMessage(), e.getState());
+        closeSocketOnError(request, response, HTTPValues.Status.BadRequest);
+      }
     } catch (HTTPProcessingException e) {
       // These are expected, but are things the client may want to know about. Use closeSocketOnError so we can attempt to write a response.
       logger.log(Level.DEBUG, "[{0}] Closing socket with status [{1}]. An unhandled [{2}] exception was taken. Reason [{3}].", Thread.currentThread().threadId(), e.getStatus(), e.getClass().getSimpleName(), e.getMessage());
@@ -293,18 +307,6 @@ public class HTTP1Connection extends BaseHTTPConnection {
       Level level = reason == CloseSocketReason.Expected ? Level.TRACE : Level.DEBUG;
       logger.log(level, "[{0}] Closing socket [{1}]. {2}.", Thread.currentThread().threadId(), state, message);
       closeSocketOnly(reason);
-    } catch (ParseException e) {
-      // On a dual-protocol (h2c prior-knowledge) listener, first-request bytes that parse as neither an HTTP/2
-      // preface nor an HTTP/1.1 preamble come from a client whose protocol is unknown — an HTTP/1.1 400 would be
-      // gibberish to an HTTP/2-speaking client, so terminate silently (RFC 9113 §3.4 permits closing without a
-      // GOAWAY). Once a request has been handled the client has proven it speaks HTTP/1.1 and gets the 400.
-      if (listener.isSniffProtocolVersion() && handledRequests == 0) {
-        logger.log(Level.DEBUG, "[{0}] Closing socket. First bytes on a dual-protocol listener were neither an HTTP/2 preface nor a parseable HTTP/1.1 request. Reason [{1}] Parser state [{2}]", Thread.currentThread().threadId(), e.getMessage(), e.getState());
-        closeSocketOnly(CloseSocketReason.Unexpected);
-      } else {
-        logger.log(Level.DEBUG, "[{0}] Closing socket with status [{1}]. Bad request, failed to parse request. Reason [{2}] Parser state [{3}]", Thread.currentThread().threadId(), HTTPValues.Status.BadRequest, e.getMessage(), e.getState());
-        closeSocketOnError(request, response, HTTPValues.Status.BadRequest);
-      }
     } catch (SocketException e) {
       // When the HTTPServerAcceptorThread shuts down, we will interrupt each client thread, so debug log it accordingly.
       // - This will cause the socket to throw a SocketException, so log it.
