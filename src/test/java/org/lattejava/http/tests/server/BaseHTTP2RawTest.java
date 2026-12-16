@@ -7,6 +7,8 @@ package org.lattejava.http.tests.server;
 import module java.base;
 import module org.lattejava.http;
 
+import org.lattejava.http.server.internal.h2.*;
+
 import static org.testng.Assert.*;
 
 /**
@@ -23,6 +25,22 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
       (byte) 0x41, 0x09,
       'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'
   };
+
+  /**
+   * Builds the HPACK header block of a request for {@code /} with the given method and extra headers (name and value
+   * pairs). The block refers to nothing in the dynamic table, so it can be sent on any stream of a connection.
+   */
+  protected static byte[] requestBlock(String method, String... headers) {
+    List<HPACKDynamicTable.HeaderField> fields = new ArrayList<>();
+    fields.add(new HPACKDynamicTable.HeaderField(":method", method));
+    fields.add(new HPACKDynamicTable.HeaderField(":path", "/"));
+    fields.add(new HPACKDynamicTable.HeaderField(":scheme", "http"));
+    fields.add(new HPACKDynamicTable.HeaderField(":authority", "localhost"));
+    for (int i = 0; i < headers.length; i += 2) {
+      fields.add(new HPACKDynamicTable.HeaderField(headers[i], headers[i + 1]));
+    }
+    return new HPACKEncoder(new HPACKDynamicTable(4096)).encode(fields);
+  }
 
   /** A cleartext loopback listener on an OS-assigned port that sniffs for the h2c prior-knowledge preface. */
   protected static HTTPListenerConfiguration sniffListener() {
@@ -42,6 +60,51 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
       }
       assertNotEquals(state, Thread.State.TERMINATED, "The thread ended without parking");
       assertTrue(System.nanoTime() < deadline, "The thread never parked, its state is [" + state + "]");
+      Thread.sleep(1);
+    }
+  }
+
+  /**
+   * Waits until a handler that writes without pause has stopped making progress and its thread is parked, which is the
+   * handler waiting on a full writer queue because the client isn't reading.
+   */
+  protected static void awaitStalled(AtomicReference<Thread> handlerThread, AtomicLong written)
+      throws InterruptedException {
+    awaitStalled(() -> handlerThread.get().getState() == Thread.State.WAITING, written);
+  }
+
+  /**
+   * Waits until handlers that write without pause have stopped making progress and {@code parked} reports that their
+   * threads are parked, which is the handlers waiting on a full writer queue because the client isn't reading.
+   */
+  protected static void awaitStalled(BooleanSupplier parked, AtomicLong written) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    long last = -1;
+    while (true) {
+      assertTrue(System.nanoTime() < deadline, "The handlers never stalled, they wrote [" + written.get() + "] bytes");
+      long current = written.get();
+      if (current > 0 && current == last && parked.getAsBoolean()) {
+        return;
+      }
+      last = current;
+      Thread.sleep(500);
+    }
+  }
+
+  /**
+   * Waits until {@code thread} is in {@code expected}, for a test that depends on which kind of wait a thread is in: a
+   * wait with a time limit, one without, or a wait for a monitor. Fails if the thread ends or never gets there.
+   */
+  protected static void awaitState(Thread thread, Thread.State expected) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    while (true) {
+      Thread.State state = thread.getState();
+      if (state == expected) {
+        return;
+      }
+      assertNotEquals(state, Thread.State.TERMINATED, "The thread ended before its state was [" + expected + "]");
+      assertTrue(System.nanoTime() < deadline,
+          "The thread's state is [" + state + "] and never was [" + expected + "]");
       Thread.sleep(1);
     }
   }
@@ -79,7 +142,7 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
 
   /**
    * Open an h2c prior-knowledge connection and return the socket after the handshake is complete (server SETTINGS and
-   * SETTINGS ACK have been drained).
+   * SETTINGS ACK have been drained, and the server's SETTINGS acknowledged).
    */
   protected Socket openH2CConnection(int port) throws Exception {
     var sock = new Socket("127.0.0.1", port);
@@ -102,7 +165,34 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
       if ((header[3] & 0xFF) == 0x4 && (header[4] & 0x1) != 0) {
         return sock; // SETTINGS ACK — handshake complete.
       }
+      if ((header[3] & 0xFF) == 0x4) {
+        // RFC 9113 §6.5.3 — acknowledge the server's SETTINGS, as every client does. The server applies its stream
+        // window to the streams that follow once it has this.
+        out.write(new byte[]{0, 0, 0, 0x4, 0x1, 0, 0, 0, 0});
+        out.flush();
+      }
     }
+  }
+
+  /**
+   * Opens an h2c connection for a client that never reads. Its send windows are as large as they go, so only the
+   * transport limits a response, and its receive buffer is small and fixed, so a response the transport has stopped
+   * stays stopped. The server's handshake frames are left unread.
+   */
+  protected Socket openUnreadConnection(int port) throws Exception {
+    // Sized before connecting. A buffer the transport sizes on its own can grow later and let the response move again.
+    var sock = new Socket();
+    sock.setReceiveBufferSize(16 * 1024);
+    sock.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), port));
+
+    var out = sock.getOutputStream();
+    out.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+    writeFrameHeader(out, 6, 0x4 /* SETTINGS */, 0, 0);
+    out.write(new byte[]{0x00, 0x04, 0x7F, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF}); // INITIAL_WINDOW_SIZE
+    writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 0);
+    out.write(ByteBuffer.allocate(4).putInt(Integer.MAX_VALUE - 65_535).array());
+    out.flush();
+    return sock;
   }
 
   /**
@@ -235,6 +325,14 @@ public abstract class BaseHTTP2RawTest extends BaseTest {
         return -1;
       }
     }
+  }
+
+  /**
+   * Writes one whole frame: its header and payload.
+   */
+  protected void writeFrame(OutputStream out, int type, int flags, int streamId, byte[] payload) throws Exception {
+    writeFrameHeader(out, payload.length, type, flags, streamId);
+    out.write(payload);
   }
 
   /**

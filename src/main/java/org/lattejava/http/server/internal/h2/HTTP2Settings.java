@@ -13,6 +13,11 @@ import org.lattejava.http.server.HTTP2Configuration;
  * @author Daniel DeGroff
  */
 public class HTTP2Settings {
+  /**
+   * RFC 9113 §6.9.2 — the stream window an endpoint sends against until it has its peer's SETTINGS_INITIAL_WINDOW_SIZE.
+   */
+  public static final int DEFAULT_INITIAL_WINDOW_SIZE = 65_535;
+
   private static final int SETTINGS_ENABLE_PUSH = 0x2;
 
   private static final int SETTINGS_HEADER_TABLE_SIZE = 0x1;
@@ -31,7 +36,7 @@ public class HTTP2Settings {
 
   private int headerTableSize = 4096;
 
-  private int initialWindowSize = 65535;
+  private int initialWindowSize = DEFAULT_INITIAL_WINDOW_SIZE;
 
   private int maxConcurrentStreams = 100;
 

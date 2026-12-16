@@ -497,6 +497,36 @@ public abstract class BaseTest {
     }
   }
 
+  /**
+   * Sends a request, resets the connection once the handler is running, and waits for the server to finish with the
+   * connection. The reset is a close of the TCP connection with no linger, so on a TLS connection no close alert is
+   * sent first, and the server's next read or write on the connection fails.
+   *
+   * @param scheme        The scheme to connect with.
+   * @param request       The request to send.
+   * @param handlerThread Completed by the handler with the thread it runs on.
+   * @param clientLeft    Counted down once the connection is reset, for a handler that waits for the client to leave.
+   */
+  protected void leaveWhileHandling(String scheme, byte[] request, CompletableFuture<Thread> handlerThread,
+                                    CountDownLatch clientLeft) throws Exception {
+    Thread thread;
+    try (var transport = new Socket("127.0.0.1", 4242)) {
+      Socket socket = transport;
+      if (scheme.equals("https")) {
+        var factory = SecurityTools.clientContext(rootCertificate).getSocketFactory();
+        socket = factory.createSocket(transport, "127.0.0.1", 4242, false);
+      }
+
+      socket.getOutputStream().write(request);
+      socket.getOutputStream().flush();
+      thread = handlerThread.get(5, TimeUnit.SECONDS);
+      transport.setSoLinger(true, 0);
+    }
+
+    clientLeft.countDown();
+    assertTrue(thread.join(Duration.ofSeconds(10)), "The server never finished with the connection");
+  }
+
   protected void printf(String format, Object... args) {
     if (verbose) {
       System.out.printf(SystemOutPrefix + format, args);
