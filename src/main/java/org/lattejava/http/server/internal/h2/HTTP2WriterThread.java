@@ -11,9 +11,10 @@ import java.lang.System.Logger.Level;
 
 /**
  * Owns the single virtual thread that serializes every outbound HTTP/2 frame for one connection. Producers — the reader
- * thread (PING acks, WINDOW_UPDATE, RST_STREAM, SETTINGS ack, GOAWAY) and the per-request handler threads (response
- * HEADERS, DATA, trailers) — enqueue frames through {@link #enqueueOrCloseWriter}, {@link #enqueueBlocking}, and
- * {@link #tryEnqueue}; the queue itself is private and never handed out.
+ * thread (PING acks, connection WINDOW_UPDATE, RST_STREAM, SETTINGS ack, GOAWAY) and the per-request handler threads
+ * (response HEADERS, DATA, trailers, and the stream WINDOW_UPDATE for the request body they read) — enqueue frames
+ * through {@link #enqueueOrCloseWriter}, {@link #enqueueBlocking}, and {@link #tryEnqueue}; the queue itself is private
+ * and never handed out.
  *
  * <p>{@link #run()} blocks for the next frame, opportunistically drains a batch, writes each frame through the
  * {@link HTTP2FrameWriter}, and flushes once per batch. It exits when it dequeues the writer-shutdown sentinel (a
@@ -98,8 +99,8 @@ public class HTTP2WriterThread implements Runnable {
 
   /**
    * Enqueues {@code frame} with a bounded wait. Returns {@code false} (logging at debug) if the writer is already
-   * closed, or if the queue stays full past the timeout — in which case the writer is declared closed. Reader-side and
-   * response-header callers use this; most ignore the result on fire-and-forget paths.
+   * closed, or if the queue stays full past the timeout — in which case the writer is declared closed. Reader-side,
+   * response-header and request-body-credit callers use this; most ignore the result on fire-and-forget paths.
    *
    * @param frame the frame to enqueue.
    * @return {@code true} if the frame was enqueued.

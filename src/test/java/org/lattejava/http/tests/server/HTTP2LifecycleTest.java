@@ -20,6 +20,8 @@ import static org.testng.Assert.*;
  * deadline, and cannot be held open indefinitely by stream-0 traffic (PING) or a mid-frame trickle.
  */
 public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
+  private static final int DROPS = 1000;
+
   /**
    * A client that half-closes (sends FIN but keeps reading) makes the server reader see EOF without a GOAWAY. The old
    * code answered with SEVERE + GOAWAY(INTERNAL_ERROR); the fix must close quietly, so {@code readUntilGoaway} returns
@@ -62,6 +64,46 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
       out.flush();
       assertEquals(readUntilResponseHeaders(socket.getInputStream()), 1, "In-flight stream must complete after client GOAWAY");
       socket.close();
+    }
+  }
+
+  @Test
+  public void connectionDroppedAtRequestStartEndsEveryHandler() throws Exception {
+    // Use case: A client that starts a request with a body and drops the connection leaves no handler waiting on that
+    // body. The handler starts as the connection ends, so the drop is repeated to cover the orders they can happen in.
+    var started = new AtomicInteger();
+    var ended = new AtomicInteger();
+    HTTPHandler handler = (req, _) -> {
+      started.incrementAndGet();
+      try {
+        req.getInputStream().readAllBytes();
+      } finally {
+        ended.incrementAndGet();
+      }
+    };
+
+    // HEADERS without END_STREAM for a POST.
+    byte[] block = MINIMAL_HPACK_GET.clone();
+    block[0] = (byte) 0x83; // :method: POST
+    var headers = new ByteArrayOutputStream();
+    writeFrameHeader(headers, block.length, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1);
+    headers.writeBytes(block);
+
+    try (var server = makeServer("http", handler, sniffListener()).start()) {
+      // Start a request and drop the connection, over and over.
+      for (int i = 0; i < DROPS; i++) {
+        try (var sock = openH2CConnection(server.getActualPort())) {
+          sock.getOutputStream().write(headers.toByteArray());
+        }
+      }
+
+      // Every request reached the handler, and every handler ended.
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      while (ended.get() < DROPS && System.nanoTime() < deadline) {
+        Thread.sleep(10);
+      }
+      assertEquals(started.get(), DROPS, "Not every request reached the handler");
+      assertEquals(ended.get(), DROPS, "Handlers were left waiting on a request body after their connection dropped");
     }
   }
 
@@ -346,7 +388,7 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
   @Test(groups = "timeouts")
   public void slowHandlerReadingFastRequestBodyIsNotEvicted() throws Exception {
     // Use case: A handler that consumes a quickly sent body far below the minimum read throughput is not evicted,
-    // because the time the reader spends waiting on the handler is not charged to the client.
+    // because the time the handler takes to read a body that has arrived is not charged to the client.
     var received = new AtomicInteger(-1);
     HTTPHandler handler = (req, res) -> {
       // Consume the body one frame at a time with a pause between frames.
@@ -369,8 +411,8 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
       socket.setSoTimeout(15_000);
       var out = socket.getOutputStream();
 
-      // Send the whole body at once, in more frames than the stream's pipe holds, so the reader has to wait on the
-      // handler. The total stays under the default flow-control window, so no WINDOW_UPDATE is needed.
+      // Send the whole body at once. The total stays under the default flow-control window, so no WINDOW_UPDATE is
+      // needed, and the handler takes seconds to read what the server already holds.
       int frames = 40;
       byte[] chunk = new byte[512];
       writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4, 1);
@@ -437,13 +479,53 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
     }
   }
 
+  @Test(dataProvider = "slowResponses", groups = "timeouts")
+  public void slowResponseIsNotEvicted(boolean flushFirst) throws Exception {
+    // Use case: A connection that writes a few bytes while a handler takes its time is not evicted as a slow writer,
+    // because the response is not waiting on the client. The client receives the whole response.
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(200);
+      if (flushFirst) {
+        res.getOutputStream().write('4');
+        res.flush();
+      }
+
+      // Pause for longer than the calculation delay and a pass of the reaper.
+      sleep(5_000);
+      res.getOutputStream().write('2');
+    };
+
+    try (var server = h2cServer(cfg -> cfg.withHandler(handler).withKeepAliveTimeoutDuration(Duration.ofSeconds(30)))) {
+      Socket socket = openH2CConnection(server.getActualPort());
+      socket.setSoTimeout(15_000);
+      writeSimpleGet(socket);
+
+      // When the handler writes nothing before its pause, a PING ACK is the only thing the server writes.
+      if (!flushFirst) {
+        assertPingAcked(socket);
+      }
+
+      // The response runs to its end. A GOAWAY or a close first fails the wait.
+      awaitFrame(socket.getInputStream(), 0x0, 0x1);
+      socket.close();
+    }
+  }
+
+  @DataProvider
+  public Object[][] slowResponses() {
+    return new Object[][]{
+        {false},
+        {true}
+    };
+  }
+
   /**
    * Slow-writer eviction: the client completes its request (END_STREAM) then never sends a WINDOW_UPDATE and never
    * grants the stream more credit. The handler writes a response larger than the 65,535-byte default stream window, so
    * after the first window's worth of DATA the handler parks on flow control — the {@code writingResponse()} gate stays
-   * open while {@code writeThroughput} decays below {@code minimumWriteThroughput}, and the reaper must evict. The test
-   * drains inbound DATA (which does NOT extend the H2 window — only a WINDOW_UPDATE would) so the server's GOAWAY is
-   * not wedged behind a full TCP send buffer.
+   * open, the wait for credit counts as time spent waiting on the client, {@code writeThroughput} decays below
+   * {@code minimumWriteThroughput}, and the reaper must evict. The test drains inbound DATA (which does NOT extend the
+   * H2 window — only a WINDOW_UPDATE would) so the server's GOAWAY is not wedged behind a full TCP send buffer.
    */
   @Test(groups = "timeouts")
   public void slowWriterStarvedOfWindowUpdatesIsEvicted() throws Exception {
@@ -472,6 +554,45 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
       assertTrue(code == 0xb || code == -1, // 0xb = ENHANCE_YOUR_CALM
           "Slow writer must be evicted with ENHANCE_YOUR_CALM or a plain close, got GOAWAY code [" + code + "]");
       assertTrue(elapsed < 8_000, "Slow-writer eviction did not land within the bound: [" + elapsed + "] ms");
+      socket.close();
+    }
+  }
+
+  @Test(groups = "timeouts")
+  public void slowWriterWhoseClientStopsReadingIsEvicted() throws Exception {
+    // Use case: A client that opens its flow-control windows wide and then stops reading from the socket is evicted as
+    // a slow writer, and the handler's blocked write fails.
+    var writeFailed = new CountDownLatch(1);
+    HTTPHandler handler = (_, res) -> {
+      res.setStatus(200);
+      try {
+        // Far more than the socket buffers hold, so the writer thread blocks in its socket write.
+        res.getOutputStream().write(new byte[16 * 1024 * 1024]);
+        res.getOutputStream().close();
+      } catch (IOException e) {
+        writeFailed.countDown();
+        throw e;
+      }
+    };
+
+    // The floor is far above what any wait on the client leaves, as in the HTTP/1.1 test of the same case.
+    try (var server = h2cServer(cfg -> cfg.withHandler(handler)
+                                          .withKeepAliveTimeoutDuration(Duration.ofSeconds(30))
+                                          .withMinimumWriteThroughput(1024 * 1024 * 1024)
+                                          .withProcessingTimeoutDuration(Duration.ofSeconds(30))
+                                          .withWriteThroughputCalculationDelayDuration(Duration.ofMillis(1)))) {
+      Socket socket = openH2CConnection(server.getActualPort());
+      var out = socket.getOutputStream();
+
+      // Raise the stream window and the connection window to their maximum, so flow control never holds the response.
+      writeFrameHeader(out, 6, 0x4, 0, 0);
+      out.write(new byte[]{0, 0x4, 0x7F, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF});
+      writeFrameHeader(out, 4, 0x8, 0, 0);
+      out.write(new byte[]{0x7F, (byte) 0xFF, 0, 0});
+      writeSimpleGet(socket);
+
+      // Read nothing. The eviction closes the socket under the writer and the handler's write fails.
+      assertTrue(writeFailed.await(20, TimeUnit.SECONDS), "The handler's write should have failed after the eviction");
       socket.close();
     }
   }

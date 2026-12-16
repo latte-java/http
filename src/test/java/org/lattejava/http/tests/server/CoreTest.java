@@ -1395,10 +1395,8 @@ public class CoreTest extends BaseTest {
 
   @Test(groups = "timeouts")
   public void slowHandler() throws Exception {
-    // Use case: A handler that stalls after committing part of its response is evicted as a slow writer, the client
-    // receives the truncated response followed by EOF, and the server still serves the next connection.
-    var called = new AtomicBoolean(false);
-    var clientSawEOF = new CountDownLatch(1);
+    // Use case: A handler that pauses after committing part of its response is not evicted as a slow writer, because
+    // the response is not waiting on the client. The client receives the whole response.
     HTTPHandler handler = (_, res) -> {
       res.setContentLength(2L);
       res.setStatus(200);
@@ -1408,14 +1406,8 @@ public class CoreTest extends BaseTest {
       outputStream.write('4');
       res.flush();
 
-      // Stall the first response until the client has observed the eviction.
-      if (!called.getAndSet(true)) {
-        try {
-          clientSawEOF.await(15, TimeUnit.SECONDS);
-        } catch (InterruptedException ignore) {
-        }
-      }
-
+      // Pause for longer than the calculation delay and a pass of the reaper.
+      sleep(5_000);
       outputStream.write('2');
     };
 
@@ -1425,27 +1417,15 @@ public class CoreTest extends BaseTest {
         .withWriteThroughputCalculationDelayDuration(Duration.ofSeconds(1))
         .withSendDateHeader(false)
         .start()) {
-      // The first response is cut off after the committed byte when the reaper evicts the stalled writer.
-      try (var socket = makeClientSocket("http")) {
-        socket.setSoTimeout(15_000);
-        socket.getOutputStream().write(keepAliveGet());
-        String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        clientSawEOF.countDown();
-        assertEquals(response, "HTTP/1.1 200 \r\nconnection: keep-alive\r\ncontent-length: 2\r\n\r\n4");
-      } finally {
-        clientSawEOF.countDown();
-      }
-
-      // A new connection gets the complete response.
       try (var socket = makeClientSocket("http")) {
         socket.setSoTimeout(15_000);
         String response = sendAndReadUntilClose(socket, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         assertEquals(response, "HTTP/1.1 200 \r\nconnection: close\r\ncontent-length: 2\r\n\r\n42");
       }
 
-      // Only the eviction counts as a closed connection; the stalled handler's late write does not count again.
-      assertEquals(instrumenter.getAcceptedRequests(), 2);
-      assertEquals(instrumenter.getClosedConnections(), 1);
+      // The connection closed because the response asked for it, not because the server gave up on it.
+      assertEquals(instrumenter.getAcceptedRequests(), 1);
+      assertEquals(instrumenter.getClosedConnections(), 0);
     }
   }
 

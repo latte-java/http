@@ -9,10 +9,45 @@ import module org.testng;
 
 import org.lattejava.http.server.io.Throughput;
 import org.lattejava.http.server.io.ThroughputInputStream;
+import org.lattejava.http.server.io.ThroughputOutputStream;
 
 import static org.testng.Assert.*;
 
 public class ThroughputTest {
+  @Test
+  public void readBlocked_coversOneRead() {
+    // Use case: A read that began while the client had no room to send is not charged to the client. The reads after
+    // it are, since a client that has started to send owes the rest.
+    var t = new Throughput(0, 0);
+    read(t, 1_000, 0);
+
+    t.readBlocked(true);
+    read(t, 1_000, 60_000);
+    assertEquals(t.readThroughput(System.currentTimeMillis()), Long.MAX_VALUE);
+
+    read(t, 1_000, 1_000);
+    long rate = t.readThroughput(System.currentTimeMillis());
+    assertTrue(rate > 2_500 && rate <= 3_000, "Expected only the second wait to count, got [" + rate + "]");
+  }
+
+  @Test
+  public void readBlocked_waitCountsFromWhenRoomIsGiven() throws Exception {
+    // Use case: A client with no room to send is given room while a read waits on it. The client is charged for the
+    // time it took from then on, not for the time it could not send.
+    var t = new Throughput(0, 0);
+    read(t, 1_000, 0);
+
+    t.readBlocked(true);
+    long start = System.nanoTime() - TimeUnit.SECONDS.toNanos(60);
+    t.readUnblocked(System.nanoTime());
+    Thread.sleep(100);
+    t.readFinished(1_000, start);
+
+    // Two thousand bytes over the hundred milliseconds or so since the room was given.
+    long rate = t.readThroughput(System.currentTimeMillis());
+    assertTrue(rate > 2_000 && rate <= 20_000, "Expected the wait since the room was given, got [" + rate + "]");
+  }
+
   @Test
   public void readFinished_endOfStreamRecordsNothing() {
     // Use case: A read that hits the end of the stream ends the in-progress read without counting bytes or activity.
@@ -95,6 +130,29 @@ public class ThroughputTest {
   }
 
   @Test
+  public void readUnblocked_roomGivenDuringAReadShortensItsWait() throws Exception {
+    // Use case: A client that had some room is given more while a read waits on it, so the wait counts from the instant
+    // the room was given. Room given before a read started changes nothing for that read.
+    var t = new Throughput(0, 0);
+    read(t, 1_000, 0);
+
+    long start = System.nanoTime() - TimeUnit.SECONDS.toNanos(60);
+    t.readUnblocked(System.nanoTime());
+    Thread.sleep(100);
+    t.readFinished(1_000, start);
+    long rate = t.readThroughput(System.currentTimeMillis());
+    assertTrue(rate > 2_000 && rate <= 20_000, "Expected the wait since the room was given, got [" + rate + "]");
+
+    // The room given above is older than this read, so the whole second it waited counts.
+    var later = new Throughput(0, 0);
+    read(later, 1_000, 0);
+    later.readUnblocked(System.nanoTime() - TimeUnit.SECONDS.toNanos(60));
+    read(later, 1_000, 1_000);
+    rate = later.readThroughput(System.currentTimeMillis());
+    assertTrue(rate > 1_500 && rate <= 2_000, "Expected the whole wait to count, got [" + rate + "]");
+  }
+
+  @Test
   public void resetRead_keepsTheLastActivity() {
     // Use case: Starting a new read epoch leaves the connection's last activity in place, for reads and writes alike.
     var t = new Throughput(0, 0);
@@ -131,12 +189,31 @@ public class ThroughputTest {
   }
 
   @Test
-  public void resetWriteStartsAFreshEpoch() {
-    // Use case: After a write reset, write throughput reports no measurement.
+  public void resetWriteStartsAFreshEpoch() throws Exception {
+    // Use case: After a write reset, write throughput reports no measurement until the new epoch has its own waits.
     var t = new Throughput(0, 0);
     t.wrote(1_000_000);
+    waited(t, 20);
+    assertNotEquals(t.writeThroughput(), Long.MAX_VALUE);
+
     t.resetWrite();
-    assertEquals(t.writeThroughput(System.currentTimeMillis()), Long.MAX_VALUE);
+    assertEquals(t.writeThroughput(), Long.MAX_VALUE);
+  }
+
+  @Test
+  public void resetWrite_waitInProgressIsMeasuredFromTheReset() throws Exception {
+    // Use case: A wait on the client that is in progress when a write epoch starts counts in the new epoch from the
+    // reset on, not from when the wait began.
+    var t = new Throughput(0, 0);
+    t.writeStarted();
+    Thread.sleep(200);
+    t.resetWrite();
+    t.wrote(1_000);
+    t.writeFinished();
+
+    // The time waited before the reset would hold this to a few thousand bytes per second if it counted.
+    long rate = t.writeThroughput();
+    assertTrue(rate > 5_000, "Expected a rate from the wait since the reset, got [" + rate + "]");
   }
 
   @Test
@@ -159,45 +236,128 @@ public class ThroughputTest {
   }
 
   @Test
+  public void throughputOutputStream_endsTheWaitWhenAWriteFails() throws Exception {
+    // Use case: A write that fails is no longer waiting on the client and its bytes are not counted, so the rate stops
+    // falling once the write has thrown.
+    var t = new Throughput(0, 0);
+    var out = new ThroughputOutputStream(new SlowOutputStream(1), t);
+    out.write(1);
+    assertThrows(IOException.class, () -> out.write(new byte[2]));
+
+    long rate = t.writeThroughput();
+    Thread.sleep(50);
+    assertEquals(t.writeThroughput(), rate);
+  }
+
+  @Test
+  public void throughputOutputStream_recordsEachKindOfWrite() throws Exception {
+    // Use case: Single-byte writes and array writes through ThroughputOutputStream reach the delegate and are all
+    // counted along with the time each one waited.
+    var t = new Throughput(0, 0);
+    var delegate = new SlowOutputStream(Integer.MAX_VALUE);
+    try (var out = new ThroughputOutputStream(delegate, t)) {
+      out.write(1);
+      out.write(new byte[]{2, 3});
+      out.write(new byte[]{0, 4, 5, 6, 0}, 1, 3);
+    }
+    assertEquals(delegate.toByteArray(), new byte[]{1, 2, 3, 4, 5, 6});
+
+    // Every byte counts against the time the writes waited, which makes a low, measurable rate.
+    long rate = t.writeThroughput();
+    assertTrue(rate > 5 && rate <= 100, "Expected a rate for all the bytes written, got [" + rate + "]");
+  }
+
+  @Test
   public void writeThroughput_beforeAnyWrite() {
     // Use case: Before anything has been written, write throughput reports no measurement.
     var t = new Throughput(0, 0);
-    assertEquals(t.writeThroughput(System.currentTimeMillis()), Long.MAX_VALUE);
+    assertEquals(t.writeThroughput(), Long.MAX_VALUE);
   }
 
   @Test
-  public void writeThroughput_delayBoundary() {
-    // Use case: Write throughput is withheld until the calculation delay has fully elapsed and is reported from that
-    // instant on.
-    var t = new Throughput(0, 1_000);
-    t.wrote(5_000);
-    long first = t.lastWroteInstant();
-
-    assertEquals(t.writeThroughput(first + 999), Long.MAX_VALUE);
-    assertEquals(t.writeThroughput(first + 1_000), 5_000);
-  }
-
-  @Test
-  public void writeThroughput_math() {
-    // Use case: Write throughput is the total bytes written per second since the first write, measured to the given
-    // instant and rounded to the nearest whole byte.
+  public void writeThroughput_countsOnlyTimeSpentWaiting() throws Exception {
+    // Use case: Time that passes between writes is not charged to the client, so the rate is the bytes written over the
+    // time the writes themselves waited.
     var t = new Throughput(0, 0);
-    t.wrote(1_000);
-    long first = t.lastWroteInstant();
+    long start = System.nanoTime();
+    waited(t, 20);
+    long elapsed = System.nanoTime() - start;
     t.wrote(1_000);
 
-    // Total bytes written are divided by the time since the first write, not the last.
-    assertEquals(t.writeThroughput(first + 3_000), 667);
-    assertEquals(t.writeThroughput(first + 6_000), 333);
+    Thread.sleep(400);
+
+    start = System.nanoTime();
+    waited(t, 20);
+    elapsed += System.nanoTime() - start;
+    t.wrote(1_000);
+
+    // The time waited is no longer than the two waits took, which it would be if the pause between them counted.
+    long rate = t.writeThroughput();
+    assertTrue(rate >= 2_000L * 1_000_000_000 / elapsed && rate <= 50_000,
+        "Expected a rate from the waited time only, got [" + rate + "]");
   }
 
   @Test
-  public void writeThroughput_noElapsedTime() {
-    // Use case: With no delay and no elapsed time since the first write, the rate is reported as unbounded rather than
-    // failing on a zero duration.
+  public void writeThroughput_delayBoundary() throws Exception {
+    // Use case: Write throughput is withheld until the time spent waiting on the client reaches the calculation delay
+    // and is reported from then on.
+    var withheld = new Throughput(0, 500);
+    waited(withheld, 20);
+    withheld.wrote(5_000);
+    assertEquals(withheld.writeThroughput(), Long.MAX_VALUE);
+
+    var reported = new Throughput(0, 20);
+    waited(reported, 50);
+    reported.wrote(5_000);
+    long rate = reported.writeThroughput();
+    assertTrue(rate > 0 && rate <= 100_000, "Expected a rate once the delay was waited out, got [" + rate + "]");
+  }
+
+  @Test
+  public void writeThroughput_overlappingWaitsAreCountedOnce() throws Exception {
+    // Use case: While several writers wait on the client at once, the time is charged to the client once and not once
+    // per writer.
     var t = new Throughput(0, 0);
+    long start = System.nanoTime();
+    t.writeStarted();
+    t.writeStarted();
+    Thread.sleep(100);
+    t.writeFinished();
+    t.writeFinished();
+    long elapsed = System.nanoTime() - start;
     t.wrote(1_000);
-    assertEquals(t.writeThroughput(t.lastWroteInstant()), Long.MAX_VALUE);
+
+    // The time waited is no longer than the time that passed, which a wait counted per writer would be.
+    long rate = t.writeThroughput();
+    assertTrue(rate >= 1_000L * 1_000_000_000 / elapsed, "Expected the overlap to count once, got [" + rate + "]");
+  }
+
+  @Test
+  public void writeThroughput_timeBetweenWritesIsNotCounted() throws Exception {
+    // Use case: Time that passes after a write returns is not charged to the client, so a connection that has written
+    // and is not waiting on the client has no rate however long ago the write was.
+    var t = new Throughput(0, 20);
+    t.wrote(100);
+    Thread.sleep(50);
+    t.wrote(100);
+    assertEquals(t.writeThroughput(), Long.MAX_VALUE);
+  }
+
+  @Test
+  public void writeThroughput_waitInProgressIsCounted() throws Exception {
+    // Use case: A wait on the client that has not ended is measured as it goes, with or without bytes written before
+    // it, so a client that never takes what it is sent is seen.
+    var nothingWritten = new Throughput(0, 20);
+    nothingWritten.writeStarted();
+    Thread.sleep(50);
+    assertEquals(nothingWritten.writeThroughput(), 0);
+
+    var t = new Throughput(0, 20);
+    t.wrote(1_000);
+    t.writeStarted();
+    Thread.sleep(50);
+    long rate = t.writeThroughput();
+    assertTrue(rate > 0 && rate <= 20_000, "Expected a rate that includes the wait in progress, got [" + rate + "]");
   }
 
   /**
@@ -205,6 +365,15 @@ public class ThroughputTest {
    */
   private static void read(Throughput t, long numberOfBytes, long waitedMillis) {
     t.readFinished(numberOfBytes, System.nanoTime() - waitedMillis * 1_000_000);
+  }
+
+  /**
+   * Records a wait of the given time on the client to take bytes.
+   */
+  private static void waited(Throughput t, long millis) throws InterruptedException {
+    t.writeStarted();
+    Thread.sleep(millis);
+    t.writeFinished();
   }
 
   /**
@@ -238,6 +407,48 @@ public class ThroughputTest {
         Thread.sleep(20);
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
+      }
+    }
+  }
+
+  /**
+   * An in-memory stream whose writes each wait before returning, like a write blocked on a client. Writes past the
+   * given number of them fail after the wait.
+   */
+  private static class SlowOutputStream extends OutputStream {
+    private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+
+    private int writesAllowed;
+
+    private SlowOutputStream(int writesAllowed) {
+      this.writesAllowed = writesAllowed;
+    }
+
+    public byte[] toByteArray() {
+      return bytes.toByteArray();
+    }
+
+    @Override
+    public void write(int b) throws IOException {
+      pause();
+      bytes.write(b);
+    }
+
+    @Override
+    public void write(byte[] b, int off, int len) throws IOException {
+      pause();
+      bytes.write(b, off, len);
+    }
+
+    private void pause() throws IOException {
+      try {
+        Thread.sleep(20);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+
+      if (writesAllowed-- <= 0) {
+        throw new IOException("The client is gone");
       }
     }
   }

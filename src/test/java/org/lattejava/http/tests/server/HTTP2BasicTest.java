@@ -229,8 +229,8 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
         var out = sock.getOutputStream();
         sock.setSoTimeout(5000);
 
-        // The handshake sent the connection preface and an empty SETTINGS frame.
-        long sent = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".length() + 9;
+        // The handshake sent the connection preface, an empty SETTINGS frame and a SETTINGS acknowledgment.
+        long sent = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".length() + 9 + 9;
 
         // POST / on stream 1 with the body in one DATA frame.
         byte[] postHeaders = new byte[]{
@@ -458,9 +458,8 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
 
   /**
    * RFC 9113 §5.2 — one slow handler must not stall other streams on the same connection. Stream 1's handler blocks
-   * indefinitely without reading its body, filling the 16-slot input pipe and causing the connection reader to enqueue.
-   * The reader must time out on pipe.offer() and RST_STREAM(CANCEL) the offending stream rather than blocking — stream
-   * 3 must complete despite stream 1 being stuck.
+   * indefinitely without reading its body. The connection reader holds the body within the stream's window and never
+   * waits on the handler — stream 3 must complete despite stream 1 being stuck.
    */
   @Test(timeOut = 30_000)
   public void slow_handler_does_not_stall_other_streams() throws Exception {
@@ -470,7 +469,7 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
     HTTPHandler handler = (req, res) -> {
       if (req.getPath().equals("/slow")) {
         slowHandlerStarted.countDown();
-        // Spin-wait without consuming body — pipe fills, reader's offer times out → RST_STREAM(CANCEL).
+        // Spin-wait without consuming body.
         while (!releaseHandler.get()) {
           try {
             Thread.sleep(50);
@@ -484,14 +483,11 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
 
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     var server = makeServer("http", handler, listener);
-    // Override default 10s timeout to keep this test snappy.
-    server.configuration().withHTTP2(h2 -> h2.withHandlerReadTimeout(Duration.ofSeconds(2)));
     try (var ignored = server.start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
         var out = sock.getOutputStream();
 
-        // Stream 1: POST /slow with 20KB body — well over 16 × 1KB. Reader will fill the pipe and then block
-        // on offer for 2s, then RST_STREAM.
+        // Stream 1: POST /slow with a 20KB body the handler never reads.
         byte[] slowHeaders = new byte[]{
             (byte) 0x83, // :method POST
             (byte) 0x44, 0x05, '/', 's', 'l', 'o', 'w', // :path /slow (literal w/ indexing, name idx 4)
@@ -502,7 +498,7 @@ public class HTTP2BasicTest extends BaseHTTP2RawTest {
         writeFrameHeader(out, slowHeaders.length, 0x1, 0x4 /* END_HEADERS, no END_STREAM */, 1);
         out.write(slowHeaders);
 
-        // Fire data in chunks well past the 16-slot pipe capacity.
+        // Send the whole body.
         byte[] chunk = new byte[1024];
         for (int i = 0; i < 20; i++) {
           writeFrameHeader(out, chunk.length, 0x0, 0, 1);

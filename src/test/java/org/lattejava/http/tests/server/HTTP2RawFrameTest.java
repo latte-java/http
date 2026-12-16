@@ -254,9 +254,7 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
 
   /**
    * RFC 9113 §6.9.1 — a DATA frame larger than the stream's available receive window is a stream error of type
-   * FLOW_CONTROL_ERROR. Today the underflow throws internally and surfaces as GOAWAY(INTERNAL_ERROR); the HTTP2Window
-   * migration maps it correctly. Debit and replenish run inline on the reader thread, so the only reachable overrun is
-   * a single frame exceeding available credit — hence the tiny configured window.
+   * FLOW_CONTROL_ERROR. The client has acknowledged the server's SETTINGS, so the configured window applies.
    */
   @Test
   public void data_exceeding_stream_window_triggers_flow_control_error() throws Exception {
@@ -291,7 +289,7 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
   @Test
   public void data_on_forgotten_closed_stream_is_ignored() throws Exception {
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
-    // The handler reads the body: the 101 reset streams park in the body read until the RST EOFs their pipe, and by
+    // The handler reads the body: the 101 reset streams park in the body read until the RST fails that read, and by
     // then the stream is CLOSED so the response is suppressed (HTTP2OutputProtocol.commitHeaders null-sinks reset
     // streams). Net effect: the ONLY response frames on the wire come from the final request, so the assertion below
     // genuinely proves the post-eviction request was served.
@@ -1900,7 +1898,9 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
       received.set(req.getInputStream().readAllBytes().length);
       res.setStatus(200);
     };
-    try (var server = makeServer("http", handler, listener).start()) {
+    // The stream window is raised above the upload, because this client sends without waiting for stream credit. That
+    // leaves the connection window as the one the padding is counted against.
+    try (var server = makeServer("http", handler, listener).withHTTP2(h2 -> h2.withInitialWindowSize(1 << 20)).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
         var out = sock.getOutputStream();
         writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 /* END_HEADERS */, 1);
@@ -2642,7 +2642,8 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     }
   }
 
-  /** Design §2.1 bug 1 / §2.5 — an upload burst beyond the old 64 KB connection window completes under the default. */
+  /** Design §2.1 bug 1 / §2.5 — an upload burst beyond the old 64 KB connection window completes under the default
+   * connection window. */
   @Test
   public void upload_beyond_old_connection_window_completes() throws Exception {
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
@@ -2651,7 +2652,9 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
       received.set(req.getInputStream().readAllBytes().length);
       res.setStatus(200);
     };
-    try (var server = makeServer("http", handler, listener).start()) {
+    // The stream window is raised above the upload, because this client sends without waiting for stream credit. That
+    // leaves the connection window as the only one that could hold the upload back.
+    try (var server = makeServer("http", handler, listener).withHTTP2(h2 -> h2.withInitialWindowSize(1 << 20)).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
         var out = sock.getOutputStream();
         writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 /* END_HEADERS */, 1);
@@ -3061,118 +3064,35 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     }
   }
 
-  @Test
-  public void handler_not_reading_body_is_cancelled_after_handler_read_timeout() throws Exception {
-    // Use case: When a handler stops consuming its request body, the stream is cancelled with RST_STREAM(CANCEL) after
-    // the handler read timeout and the connection keeps serving.
-    CountDownLatch release = new CountDownLatch(1);
-    HTTPHandler handler = (req, res) -> {
-      try {
-        release.await(10, TimeUnit.SECONDS);
-      } catch (InterruptedException ignore) {
-      }
-      res.setStatus(200);
-    };
-    try (var server = makeServer("http", handler, sniffListener())
-        .withHTTP2(h2 -> h2.withHandlerReadTimeout(Duration.ofMillis(200))).start();
-         var sock = openH2CConnection(server.getActualPort())) {
-      var out = sock.getOutputStream();
-      // Open stream 1 with a body pending; the handler never reads it.
-      writeFrameHeader(out, MINIMAL_HPACK_GET.length, 0x1, 0x4 /* END_HEADERS */, 1);
-      out.write(MINIMAL_HPACK_GET);
-      // More one-byte DATA frames than the per-stream body pipe holds.
-      for (int i = 0; i < 20; i++) {
-        writeFrameHeader(out, 1, 0x0 /* DATA */, 0, 1);
-        out.write('x');
-      }
-      out.flush();
-
-      sock.setSoTimeout(5000);
-      int code = readUntilRstStream(sock.getInputStream());
-      assertEquals(code, 0x8, "Expected RST_STREAM(CANCEL=0x8); got: " + code);
-      assertPingAcked(sock);
-      release.countDown();
-    }
-  }
-
   @Test(dataProvider = "trailersOrNot")
-  public void end_of_body_on_unread_full_pipe_cancels_stream(boolean trailers) throws Exception {
-    // Use case: The end of a request body arrives while the handler has left a full pipe of body data unread. After the
-    // handler read timeout the stream is cancelled, the handler's read fails, and the connection serves other streams.
+  public void end_of_body_on_unread_full_window_is_delivered_once_handler_reads(boolean trailers) throws Exception {
+    // Use case: The end of a request body arrives while the handler has left a whole stream window of body data unread.
+    // The stream is not reset and the connection serves other streams. Once the handler reads, it gets the whole body,
+    // and its trailers, and the response is sent.
     var calls = new AtomicInteger();
-    var release = new CountDownLatch(1);
-    var outcome = new CompletableFuture<Object>();
-    HTTPHandler handler = (req, res) -> {
-      if (calls.incrementAndGet() == 1) {
-        release.await();
-        try {
-          outcome.complete(req.getInputStream().readAllBytes().length);
-        } catch (IOException e) {
-          outcome.complete(e);
-          throw e;
-        }
-      }
-      res.setStatus(200);
-    };
-    try (var server = makeServer("http", handler, sniffListener())
-        .withHTTP2(h2 -> h2.withHandlerReadTimeout(Duration.ofMillis(200))).start();
-         var sock = openH2CConnection(server.getActualPort())) {
-      sock.setSoTimeout(5000);
-      var out = sock.getOutputStream();
-      var in = sock.getInputStream();
-
-      // Fill the stream's body pipe with the smallest frames, then end the body.
-      writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, postWithContentLength(null));
-      for (int i = 0; i < HTTP2Stream.BODY_PIPE_CAPACITY; i++) {
-        writeFrame(out, 0x0 /* DATA */, 0, 1, new byte[1]);
-      }
-      if (trailers) {
-        writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, LITERAL_TRAILER);
-      } else {
-        writeFrame(out, 0x0 /* DATA */, 0x1 /* END_STREAM */, 1, new byte[0]);
-      }
-      out.flush();
-
-      // The stream is cancelled while its handler still has not read.
-      assertEquals(readUntilRstStream(in), 0x8 /* CANCEL */);
-
-      // The connection answers a PING and serves another stream.
-      assertPingAcked(sock);
-      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3, MINIMAL_HPACK_GET);
-      out.flush();
-      assertEquals(readUntilResponseHeaders(in), 3);
-
-      // The handler's read of the cancelled body fails.
-      release.countDown();
-      assertTrue(outcome.get(5, TimeUnit.SECONDS) instanceof EOFException, String.valueOf(outcome.get()));
-    } finally {
-      release.countDown();
-    }
-  }
-
-  @Test(dataProvider = "trailersOrNot")
-  public void end_of_body_on_full_pipe_is_delivered_once_handler_reads(boolean trailers) throws Exception {
-    // Use case: The end of a request body arrives while the body pipe is full, and the handler starts reading within
-    // the handler read timeout. The handler gets the whole body, and its trailers, and the response is sent.
     var release = new CountDownLatch(1);
     var bodyLength = new CompletableFuture<Integer>();
     var trailer = new AtomicReference<String>();
     HTTPHandler handler = (req, res) -> {
-      release.await();
-      int length = req.getInputStream().readAllBytes().length;
-      trailer.set(req.getTrailer("x-trailer"));
-      bodyLength.complete(length);
+      if (calls.incrementAndGet() == 1) {
+        release.await();
+        int length = req.getInputStream().readAllBytes().length;
+        trailer.set(req.getTrailer("x-trailer"));
+        bodyLength.complete(length);
+      }
       res.setStatus(200);
     };
     try (var server = makeServer("http", handler, sniffListener()).start();
          var sock = openH2CConnection(server.getActualPort())) {
       sock.setSoTimeout(5000);
       var out = sock.getOutputStream();
+      var in = sock.getInputStream();
 
-      // Fill the stream's body pipe with the smallest frames, then end the body.
+      // Spend the whole stream window, then end the body.
+      int window = 65_535;
       writeFrame(out, 0x1 /* HEADERS */, 0x4 /* END_HEADERS */, 1, postWithContentLength(null));
-      for (int i = 0; i < HTTP2Stream.BODY_PIPE_CAPACITY; i++) {
-        writeFrame(out, 0x0 /* DATA */, 0, 1, new byte[1]);
+      for (int sent = 0; sent < window; sent += 16_384) {
+        writeFrame(out, 0x0 /* DATA */, 0, 1, new byte[Math.min(16_384, window - sent)]);
       }
       if (trailers) {
         writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, LITERAL_TRAILER);
@@ -3181,12 +3101,16 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
       }
       out.flush();
 
-      // Give the end of the body time to reach the full pipe before the handler reads.
-      Thread.sleep(200);
-      release.countDown();
+      // The connection answers a PING and serves another stream while the handler still has not read.
+      assertPingAcked(sock);
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3, MINIMAL_HPACK_GET);
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 3);
 
-      assertEquals(readUntilResponseHeaders(sock.getInputStream()), 1);
-      assertEquals(bodyLength.get(5, TimeUnit.SECONDS), Integer.valueOf(16));
+      // The handler reads the whole body and answers.
+      release.countDown();
+      assertEquals(readUntilResponseHeaders(in), 1);
+      assertEquals(bodyLength.get(5, TimeUnit.SECONDS), Integer.valueOf(window));
       assertEquals(trailer.get(), trailers ? "v" : null);
     } finally {
       release.countDown();
@@ -3290,11 +3214,6 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     return new byte[]{(byte) (value >> 24), (byte) (value >> 16), (byte) (value >> 8), (byte) value};
   }
 
-  /** Writes one whole frame: its header and payload. */
-  private void writeFrame(OutputStream out, int type, int flags, int streamId, byte[] payload) throws Exception {
-    writeFrameHeader(out, payload.length, type, flags, streamId);
-    out.write(payload);
-  }
 
   @FunctionalInterface
   private interface FrameScript {
@@ -3324,5 +3243,4 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
       }
     }
   }
-
 }
