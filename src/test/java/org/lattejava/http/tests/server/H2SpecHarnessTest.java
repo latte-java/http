@@ -65,8 +65,14 @@ public class H2SpecHarnessTest extends BaseTest {
       throw new SkipException("h2spec not installed at [" + H2SPEC_BIN + "] — run tools/install-h2spec.sh");
     }
 
+    // The handler reads the request to its end before it responds. Several cases open a request, leave it unfinished
+    // and send an invalid frame on it. A response sent before that frame arrives ends the stream with
+    // RST_STREAM(NO_ERROR) (RFC 9113 section 8.1), and the late frame is then discarded (section 5.1), so the case would
+    // pass or fail on timing.
+    //
     // h2spec skips the negative-window case of section 6.9.2 unless the response body is at least 5 bytes.
     HTTPHandler handler = (req, res) -> {
+      req.getInputStream().readAllBytes();
       res.setStatus(200);
       try (var os = res.getOutputStream()) {
         os.write("h2spec".getBytes());
