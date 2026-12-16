@@ -134,7 +134,8 @@ public class HTTP2RequestContentEncodingTest extends BaseHTTP2RawTest {
   @Test
   public void undecodable_charset_is_rejected_before_unsupported_content_encoding() throws Exception {
     // Use case: A request with a Content-Type charset that can't be decoded and a content coding the server can't
-    // decode is answered with 400, the same status HTTP/1.1 picks, and the handler is not called.
+    // decode is answered with 400, the same status HTTP/1.1 picks, and the handler is not called. The response
+    // carries the status alone, because it is not the content coding that was refused.
     var handlerCalls = new AtomicInteger();
     HTTPHandler handler = (_, res) -> {
       handlerCalls.incrementAndGet();
@@ -152,7 +153,7 @@ public class HTTP2RequestContentEncodingTest extends BaseHTTP2RawTest {
       out.flush();
 
       Response response = readResponse(socket.getInputStream(), new HPACKDecoder(new HPACKDynamicTable(4096)), 1);
-      assertEquals(response.status(), "400");
+      assertEquals(response.headers(), List.of(new HPACKDynamicTable.HeaderField(":status", "400")));
       assertEquals(handlerCalls.get(), 0);
     }
   }
@@ -160,8 +161,8 @@ public class HTTP2RequestContentEncodingTest extends BaseHTTP2RawTest {
   @Test(dataProvider = "unsupportedContentEncodings")
   public void unsupported_content_encoding_is_rejected(String method, List<String> contentEncodings, Body body) throws Exception {
     // Use case: A request that names a content coding the server can't decode, alone or next to one it can, is answered
-    // with a 415 that carries only its status, whatever its method and whether or not it has a body or a content-length
-    // header. Neither the handler nor the unexpected exception handler is called.
+    // with a 415 that lists the codings the server decodes, whatever its method and whether or not it has a body or a
+    // content-length header. Neither the handler nor the unexpected exception handler is called.
     var handlerCalls = new AtomicInteger();
     HTTPHandler handler = (_, res) -> {
       handlerCalls.incrementAndGet();
@@ -182,9 +183,10 @@ public class HTTP2RequestContentEncodingTest extends BaseHTTP2RawTest {
       // Send the whole request.
       writeRequest(out, 1, method, contentEncodings, body, "This body is never decoded.".getBytes(StandardCharsets.UTF_8));
 
-      // The response carries the status alone, the handler is not called and the request counts as a bad one.
+      // The response carries the status and the codings the server decodes. The handler isn't called.
       Response rejected = readResponse(in, decoder, 1);
-      assertEquals(rejected.headers(), List.of(new HPACKDynamicTable.HeaderField(":status", "415")));
+      assertEquals(rejected.headers(), List.of(new HPACKDynamicTable.HeaderField(":status", "415"),
+          new HPACKDynamicTable.HeaderField("accept-encoding", "gzip, deflate")));
       assertEquals(rejected.bodyLength(), 0);
       assertEquals(handlerCalls.get(), 0);
       assertEquals(instrumenter.getBadRequests(), 1);

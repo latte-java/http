@@ -47,6 +47,17 @@ public class HTTPRequestValidatorTest extends BaseTest {
     };
   }
 
+  @DataProvider
+  public Object[][] errorResponses() {
+    return new Object[][]{
+        // Response status, Content-Encoding header lines of the request, the Accept-Encoding the response gets
+        {415, List.of("br"), "gzip, deflate"},
+        {415, List.of(), null},
+        {415, List.of("gzip"), null},
+        {400, List.of("br"), null}
+    };
+  }
+
   @Test(dataProvider = "contentEncodings")
   public void findUnsupportedContentEncoding(List<String> headerLines, String expected) {
     // Use case: The first content coding that is not one the server decodes is reported as it was sent, wherever it
@@ -58,5 +69,21 @@ public class HTTPRequestValidatorTest extends BaseTest {
     }
 
     assertEquals(HTTPRequestValidator.findUnsupportedContentEncoding(request), expected);
+  }
+
+  @Test(dataProvider = "errorResponses")
+  public void setAcceptEncoding(int status, List<String> headerLines, String expected) {
+    // Use case: Only a 415 that answers a request naming a content coding the server can't decode lists the codings
+    // the server decodes. A 415 for any other reason, and any other status, gets no Accept-Encoding.
+    HTTPRequest request = new HTTPRequest();
+    for (String headerLine : headerLines) {
+      request.addHeader(HTTPValues.Headers.ContentEncoding, headerLine);
+    }
+    HTTPResponse response = new HTTPResponse();
+    response.setStatus(status);
+
+    HTTPRequestValidator.setAcceptEncoding(request, response);
+
+    assertEquals(response.getHeader(HTTPValues.Headers.AcceptEncoding), expected);
   }
 }

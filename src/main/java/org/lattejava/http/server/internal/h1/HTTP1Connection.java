@@ -156,7 +156,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
         // Ensure the preamble is valid
         Integer status = HTTP1Validator.validatePreamble(request);
         if (status != null) {
-          closeSocketOnError(response, status);
+          closeSocketOnError(request, response, status);
           return;
         }
 
@@ -183,7 +183,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
             // Otherwise, transition the state to Read
             enterReadPhase();
           } else {
-            closeSocketOnError(response, HTTPValues.Status.ExpectationFailed);
+            closeSocketOnError(request, response, HTTPValues.Status.ExpectationFailed);
             return;
           }
         }
@@ -216,7 +216,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
           logger.log(Level.TRACE, "[{0}] Handler completed successfully", Thread.currentThread().threadId());
         } catch (SocketException | SocketTimeoutException e) {
           // From the handler these are IO failures like any other. The outer catches are for this connection's socket.
-          closeSocketOnIOException(protocol, response, e);
+          closeSocketOnIOException(protocol, request, response, e);
           return;
         } finally {
           // Clean up temporary files if instructed to do so.
@@ -278,7 +278,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
     } catch (HTTPProcessingException e) {
       // These are expected, but are things the client may want to know about. Use closeSocketOnError so we can attempt to write a response.
       logger.log(Level.DEBUG, "[{0}] Closing socket with status [{1}]. An unhandled [{2}] exception was taken. Reason [{3}].", Thread.currentThread().threadId(), e.getStatus(), e.getClass().getSimpleName(), e.getMessage());
-      closeSocketOnError(response, e.getStatus());
+      closeSocketOnError(request, response, e.getStatus());
     } catch (TooManyBytesToDrainException e) {
       // The request handler did not read the entire InputStream, we tried to drain it but there were more bytes remaining than the configured maximum.
       // - Close the connection, unless we drain it, the connection cannot be re-used.
@@ -303,7 +303,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
         closeSocketOnly(CloseSocketReason.Unexpected);
       } else {
         logger.log(Level.DEBUG, "[{0}] Closing socket with status [{1}]. Bad request, failed to parse request. Reason [{2}] Parser state [{3}]", Thread.currentThread().threadId(), HTTPValues.Status.BadRequest, e.getMessage(), e.getState());
-        closeSocketOnError(response, HTTPValues.Status.BadRequest);
+        closeSocketOnError(request, response, HTTPValues.Status.BadRequest);
       }
     } catch (SocketException e) {
       // When the HTTPServerAcceptorThread shuts down, we will interrupt each client thread, so debug log it accordingly.
@@ -315,7 +315,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
       }
       closeSocketOnly(CloseSocketReason.Expected);
     } catch (IOException e) {
-      closeSocketOnIOException(protocol, response, e);
+      closeSocketOnIOException(protocol, request, response, e);
     } catch (Throwable e) {
       // A failed read or write on the connection also arrives here, wrapped by getBodyBytes() or by the handler.
       if (clientGone(protocol, e)) {
@@ -330,7 +330,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
       }
 
       // Signal an error
-      closeSocketOnError(response, context.getStatusCode());
+      closeSocketOnError(request, response, context.getStatusCode());
     } finally {
       if (instrumenter != null) {
         instrumenter.workerStopped();
@@ -403,7 +403,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
     closeSocketOnly(CloseSocketReason.Expected);
   }
 
-  private void closeSocketOnError(HTTPResponse response, int status) {
+  private void closeSocketOnError(HTTPRequest request, HTTPResponse response, int status) {
     if (status >= 400 && status <= 499 && instrumenter != null) {
       instrumenter.badRequest();
     }
@@ -421,6 +421,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
         response.reset();
         response.setHeader(HTTPValues.Headers.Connection, HTTPValues.Connections.Close);
         response.setStatus(status);
+        HTTPRequestValidator.setAcceptEncoding(request, response);
         response.setContentLength(0L);
         response.close();
       }
@@ -432,12 +433,12 @@ public class HTTP1Connection extends BaseHTTPConnection {
     }
   }
 
-  private void closeSocketOnIOException(HTTP1OutputProtocol protocol, HTTPResponse response, IOException e) {
+  private void closeSocketOnIOException(HTTP1OutputProtocol protocol, HTTPRequest request, HTTPResponse response, IOException e) {
     if (clientGone(protocol, e)) {
       closeSocketOnClientGone(e);
     } else {
       logger.log(Level.DEBUG, MessageFormat.format("[{0}] Closing socket with status [{1}]. An IO exception was thrown during processing. These are pretty common.", Thread.currentThread().threadId(), HTTPValues.Status.InternalServerError), e);
-      closeSocketOnError(response, HTTPValues.Status.InternalServerError);
+      closeSocketOnError(request, response, HTTPValues.Status.InternalServerError);
     }
   }
 

@@ -307,8 +307,9 @@ public class HTTP2CompressionTest extends BaseTest {
   @Test(dataProvider = "unsupportedEncodingBodySizes")
   public void unsupported_request_content_encoding_h2(int bodySize) throws Exception {
     // Use case: Over HTTP/2 with TLS, a request that names a content coding the server can't decode is answered with an
-    // empty 415 without calling the handler, the same answer the HTTP/1.1 client gets in CompressionTest. The client
-    // gets that answer whether it had sent the whole body or was still sending it when the stream was reset.
+    // empty 415 that lists the codings the server decodes, without calling the handler, the same answer the HTTP/1.1
+    // client gets in CompressionTest. The client gets that answer whether it had sent the whole body or was still
+    // sending it when the stream was reset.
     AtomicInteger handlerCalls = new AtomicInteger();
     HTTPHandler handler = (_, res) -> {
       handlerCalls.incrementAndGet();
@@ -327,6 +328,7 @@ public class HTTP2CompressionTest extends BaseTest {
 
       assertEquals(resp.statusCode(), 415);
       assertEquals(resp.version(), HttpClient.Version.HTTP_2);
+      assertEquals(resp.headers().allValues(HTTPValues.Headers.AcceptEncoding), List.of("gzip, deflate"));
       assertEquals(resp.body(), "");
       assertEquals(handlerCalls.get(), 0);
     }
