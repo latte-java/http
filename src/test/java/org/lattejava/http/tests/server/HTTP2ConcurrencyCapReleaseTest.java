@@ -6,8 +6,18 @@ package org.lattejava.http.tests.server;
 
 import module java.base;
 import module org.lattejava.http;
+import module org.testng;
 
-import org.testng.annotations.Test;
+import org.lattejava.http.server.internal.h2.HPACKDynamicTable;
+import org.lattejava.http.server.internal.h2.HPACKEncoder;
+import org.lattejava.http.server.internal.h2.HTTP2Frame;
+import org.lattejava.http.server.internal.h2.HTTP2OutputProtocol;
+import org.lattejava.http.server.internal.h2.HTTP2OutputStream;
+import org.lattejava.http.server.internal.h2.HTTP2Settings;
+import org.lattejava.http.server.internal.h2.HTTP2Stream;
+import org.lattejava.http.server.internal.h2.HTTP2StreamRegistry;
+import org.lattejava.http.server.internal.h2.HTTP2Window;
+import org.lattejava.http.server.internal.h2.HTTP2WriterThread;
 
 import static org.testng.Assert.*;
 
@@ -75,6 +85,89 @@ public class HTTP2ConcurrencyCapReleaseTest extends BaseHTTP2RawTest {
         release.countDown();
       }
     }
+  }
+
+  @DataProvider
+  public Object[][] finalFrames() {
+    return new Object[][]{
+        {0, false},  // Empty close: a lone zero-length DATA frame.
+        {5, false},  // Fits one DATA frame: the fast path.
+        {40, false}, // Larger than a DATA frame: the fragment loop.
+        {0, true}    // Trailers: a HEADERS frame.
+    };
+  }
+
+  @Test
+  public void open_request_keeps_its_slot_after_response_ends() throws Exception {
+    // Use case: A stream whose response ended while the client is still sending the request is half-closed, so it
+    // still counts toward the limit and a new stream at the cap is refused. Spec: RFC 9113 §5.1.2.
+    var settings = HTTP2Settings.defaults().withMaxConcurrentStreams(1);
+    var registry = new HTTP2StreamRegistry(settings, HTTP2Settings.defaults(), null);
+    var stream = new HTTP2Stream(1, HTTP2Stream.State.OPEN, false, 65535, 65535, null, registry);
+    assertTrue(stream.open());
+
+    var os = new HTTP2OutputStream(stream, HTTP2WriterThread.forQueue(new LinkedBlockingQueue<>()), 16);
+    os.close();
+
+    assertEquals(stream.state(), HTTP2Stream.State.HALF_CLOSED_LOCAL);
+    assertFalse(new HTTP2Stream(3, HTTP2Stream.State.IDLE, false, 65535, 65535, null, registry).open());
+  }
+
+  @Test(dataProvider = "finalFrames")
+  public void replacement_stream_opens_as_soon_as_final_frame_is_queued(int size, boolean trailers) throws Exception {
+    // Use case: A client at the concurrency limit that reads a response's final frame and opens a replacement before
+    // the handler's thread has taken the finished stream out of the roster gets the new stream, not a refusal.
+    // Spec: RFC 9113 §5.1.2.
+    var settings = HTTP2Settings.defaults().withMaxConcurrentStreams(1);
+    var registry = new HTTP2StreamRegistry(settings, HTTP2Settings.defaults(), null);
+    var stream = new HTTP2Stream(1, HTTP2Stream.State.HALF_CLOSED_REMOTE, false, 65535, 65535, null, registry);
+    assertTrue(stream.open());
+
+    // A writer queue that opens the replacement the moment the END_STREAM frame is in it, which is where the reader
+    // thread opens it when the writer and the client are faster than the handler's thread.
+    var replacement = new HTTP2Stream(3, HTTP2Stream.State.IDLE, false, 65535, 65535, null, registry);
+    var replacementOpened = new ArrayList<Boolean>();
+    var finishedStillLive = new ArrayList<Boolean>();
+    var queue = new LinkedBlockingQueue<HTTP2Frame>() {
+      @Override
+      public boolean offer(HTTP2Frame frame, long timeout, TimeUnit unit) throws InterruptedException {
+        boolean queued = super.offer(frame, timeout, unit);
+        openReplacement(frame);
+        return queued;
+      }
+
+      @Override
+      public void put(HTTP2Frame frame) throws InterruptedException {
+        super.put(frame);
+        openReplacement(frame);
+      }
+
+      private void openReplacement(HTTP2Frame frame) {
+        if ((frame.flags() & HTTP2Frame.FLAG_END_STREAM) != 0) {
+          finishedStillLive.add(registry.live(stream.streamId()) != null);
+          replacementOpened.add(replacement.open());
+        }
+      }
+    };
+
+    // End the response with a DATA frame or with trailers.
+    var writer = HTTP2WriterThread.forQueue(queue);
+    if (trailers) {
+      var response = new HTTPResponse();
+      response.setTrailer("x-checksum", "abc");
+      new HTTP2OutputProtocol(response, stream, new HPACKEncoder(new HPACKDynamicTable(4096)), writer,
+          new HTTP2Window(65535), HTTP2Settings.defaults(), new Throughput(0, 0)).commitTrailers();
+    } else {
+      var os = new HTTP2OutputStream(stream, writer, 16);
+      os.write(new byte[size]);
+      os.close();
+    }
+
+    // The finished stream was still in the roster when its final frame was queued, and the replacement opened anyway.
+    assertEquals(finishedStillLive, List.of(true));
+    assertEquals(replacementOpened, List.of(true));
+    assertNull(registry.live(stream.streamId()));
+    assertNotNull(registry.live(replacement.streamId()));
   }
 
   /**

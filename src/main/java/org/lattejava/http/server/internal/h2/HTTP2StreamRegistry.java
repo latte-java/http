@@ -221,7 +221,10 @@ public class HTTP2StreamRegistry {
 
     highestOpenedStreamId.getAndUpdate(cur -> Math.max(cur, streamId));
 
-    if (openStreams.size() >= localSettings.maxConcurrentStreams()) {
+    // RFC 9113 §5.1.2 — only open and half-closed streams count toward the limit. A stream whose final frame is queued
+    // is still in the roster for a moment, and the peer may already have read that frame and opened its replacement.
+    int max = localSettings.maxConcurrentStreams();
+    if (openStreams.size() >= max && openStreams.values().stream().filter(s -> !s.isClosing()).count() >= max) {
       return false;
     }
     openStreams.put(streamId, stream);

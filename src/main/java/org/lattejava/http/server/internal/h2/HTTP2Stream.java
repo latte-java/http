@@ -34,6 +34,11 @@ public class HTTP2Stream implements HTTP2FrameHandler {
   // The request body. Null for a request that ended with its HEADERS frame, and for a stream that never got a handler.
   private volatile HTTP2InputStream body;
 
+  // True once the frame that closes this stream is being queued. The stream stays in the roster until that frame is in
+  // the writer queue, but it no longer counts toward MAX_CONCURRENT_STREAMS. Set by the handler's thread, read by the
+  // reader thread.
+  private volatile boolean closing;
+
   private long declaredContentLength = -1; // -1 means unset
 
   // True while the handler is inside a write of the response body. Set by the handler's thread, read by the reader
@@ -99,11 +104,10 @@ public class HTTP2Stream implements HTTP2FrameHandler {
 
   /**
    * Applies a SEND_*_END_STREAM {@code event} right after the END_STREAM-bearing frame is queued to the writer, so a
-   * stream that has left the roster always has its final frame queued, and releases this stream's
-   * MAX_CONCURRENT_STREAMS slot when that send closes the stream entirely. RFC 9113 §5.1.2 —
-   * the peer counts the stream as closed as soon as the frame arrives and may immediately open a replacement, so
-   * delaying the roster release until handler-thread cleanup causes spurious REFUSED_STREAM at the cap. A no-op when
-   * the stream is already closed (e.g. reset by the client) — the RST path owns that cleanup.
+   * stream that has left the roster always has its final frame queued, and removes this stream from the roster when
+   * that send closes the stream entirely. Its MAX_CONCURRENT_STREAMS slot was released before the frame was queued
+   * (see {@link #markClosing()}). A no-op when the stream is already closed (e.g. reset by the client) — the RST path
+   * owns that cleanup.
    */
   public synchronized void applySendEndStream(Event event) {
     try {
@@ -217,6 +221,23 @@ public class HTTP2Stream implements HTTP2FrameHandler {
 
   public boolean inResponseWrite() {
     return inResponseWrite;
+  }
+
+  /**
+   * @return True once the frame that closes this stream is being queued, or is queued. See {@link #markClosing()}.
+   */
+  public boolean isClosing() {
+    return closing;
+  }
+
+  /**
+   * Releases this stream's MAX_CONCURRENT_STREAMS slot. Call it just before queueing the frame that carries the
+   * response's END_STREAM. RFC 9113 §5.1.2 — the peer counts the stream as closed as soon as it reads that frame and
+   * may open a replacement before this stream has left the roster. A stream whose request has not ended stays open
+   * after that frame, so it keeps its slot.
+   */
+  public synchronized void markClosing() {
+    closing = state == State.HALF_CLOSED_REMOTE || state == State.CLOSED;
   }
 
   /**

@@ -125,6 +125,7 @@ public class HTTP2OutputProtocol implements HTTPOutputProtocol {
         streamReset = true;
         return;
       }
+      stream.markClosing();
       encodeAndEnqueue(trailerFields, HTTP2Frame.FLAG_END_HEADERS | HTTP2Frame.FLAG_END_STREAM);
       if (stream.state() == HTTP2Stream.State.CLOSED) {
         stream.close();
