@@ -48,6 +48,21 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
     return encoder.encode(fields);
   }
 
+  /**
+   * Builds a HPACK block for a GET / request whose only authority information is the supplied {@code :authority} and
+   * {@code host} fields, given as name and value pairs. A {@code :authority} field goes first, with the pseudo-headers.
+   */
+  private byte[] hpackWithHosts(String... hostFields) {
+    var fields = new ArrayList<HPACKDynamicTable.HeaderField>();
+    fields.add(new HPACKDynamicTable.HeaderField(":method", "GET"));
+    fields.add(new HPACKDynamicTable.HeaderField(":path", "/"));
+    fields.add(new HPACKDynamicTable.HeaderField(":scheme", "http"));
+    for (int i = 0; i < hostFields.length; i += 2) {
+      fields.add(new HPACKDynamicTable.HeaderField(hostFields[i], hostFields[i + 1]));
+    }
+    return hpackExact(fields);
+  }
+
   // ─── §8.1.2/1: uppercase header name ────────────────────────────────────────────────────────────
 
   /**
@@ -369,6 +384,95 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
         assertEquals(errorCode, 0x1, "Expected RST_STREAM(PROTOCOL_ERROR=0x1) for duplicated :method; got: " + errorCode);
       }
     }
+  }
+
+  // ─── §8.3.1: host and :authority ────────────────────────────────────────────────────────────────
+
+  @Test(dataProvider = "conflictingHosts")
+  public void host_that_conflicts_with_authority_or_repeats_triggers_rst_stream(String[] hostFields) throws Exception {
+    // Use case: A request whose host field differs from :authority, or that has more than one host field, is
+    // malformed: the stream is reset with PROTOCOL_ERROR, the handler never runs and the connection keeps serving.
+    // Spec: RFC 9113 §8.3.1.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var handlerCalls = new AtomicInteger();
+    HTTPHandler handler = (_, res) -> {
+      handlerCalls.incrementAndGet();
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // The stream with the conflicting or repeated host is reset.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, hpackWithHosts(hostFields));
+      out.flush();
+      assertEquals(readUntilRstStream(in), 0x1);
+      assertEquals(handlerCalls.get(), 0);
+
+      // A following request on the same connection is answered.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3, hpackWith(List.of()));
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 3);
+      assertEquals(handlerCalls.get(), 1);
+    }
+  }
+
+  @DataProvider
+  public Object[][] conflictingHosts() {
+    return new Object[][]{
+        // A host that names another server than :authority
+        {new String[]{":authority", "a.example", "host", "b.example"}},
+        // The same name with another port
+        {new String[]{":authority", "a.example", "host", "a.example:8080"}},
+        // The same name in another case: the comparison is exact
+        {new String[]{":authority", "a.example", "host", "A.example"}},
+        // Two host fields that differ, without :authority
+        {new String[]{"host", "a.example", "host", "b.example"}},
+        // Two host fields that are the same, without :authority
+        {new String[]{"host", "a.example", "host", "a.example"}},
+        // Two host fields that both match :authority
+        {new String[]{":authority", "a.example", "host", "a.example", "host", "a.example"}}
+    };
+  }
+
+  @Test(dataProvider = "consistentHosts")
+  public void host_that_matches_authority_or_stands_alone_reaches_the_handler(String[] hostFields) throws Exception {
+    // Use case: A request with only :authority, only a host field, or both with the same value is served, and the
+    // handler reads that one value from the request's host and from its Host header.
+    // Spec: RFC 9113 §8.3.1.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var host = new AtomicReference<String>();
+    var hostHeaders = new AtomicReference<List<String>>();
+    HTTPHandler handler = (req, res) -> {
+      host.set(req.getHost());
+      hostHeaders.set(req.getHeaders("Host"));
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, hpackWithHosts(hostFields));
+      out.flush();
+      byte[] responseBlock = awaitFrame(sock.getInputStream(), 0x1 /* HEADERS */, 0x4 /* END_HEADERS */);
+      assertEquals(responseBlock[0], (byte) 0x88, "Expected the indexed [:status: 200] field first");
+
+      // Every value the handler can read for the host is the one the client sent.
+      assertEquals(host.get(), "a.example");
+      assertEquals(Set.copyOf(hostHeaders.get()), Set.of("a.example:8080"));
+    }
+  }
+
+  @DataProvider
+  public Object[][] consistentHosts() {
+    return new Object[][]{
+        {new String[]{":authority", "a.example:8080"}},
+        {new String[]{"host", "a.example:8080"}},
+        {new String[]{":authority", "a.example:8080", "host", "a.example:8080"}}
+    };
   }
 
   // ─── §8.2.1: field name and value character rules ───────────────────────────────────────────────
