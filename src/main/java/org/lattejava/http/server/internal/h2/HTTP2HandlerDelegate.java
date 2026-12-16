@@ -40,12 +40,15 @@ public class HTTP2HandlerDelegate implements Runnable {
 
   private final HTTP2Stream stream;
 
+  private final Throughput throughput;
+
   private final HTTP2WriterThread writer;
 
   public HTTP2HandlerDelegate(HTTPServerConfiguration configuration, HTTP2Window connectionSendWindow,
                               HPACKEncoder encoder, Set<Thread> handlerThreads, Instrumenter instrumenter,
                               HTTP2Settings peerSettings, HTTPProcessingException rejection, HTTPRequest request,
-                              HTTPResponse response, HTTP2Stream stream, HTTP2WriterThread writer) {
+                              HTTPResponse response, HTTP2Stream stream, Throughput throughput,
+                              HTTP2WriterThread writer) {
     this.configuration = configuration;
     this.connectionSendWindow = connectionSendWindow;
     this.encoder = encoder;
@@ -56,18 +59,19 @@ public class HTTP2HandlerDelegate implements Runnable {
     this.request = request;
     this.response = response;
     this.stream = stream;
+    this.throughput = throughput;
     this.writer = writer;
   }
 
   @Override
   public void run() {
     Thread self = Thread.currentThread();
-    handlerThreads.add(self);
     try {
       // Use a lazy-header output stream: HEADERS are emitted on the first write or flush so that the
       // handler can interleave request reads and response writes (required for bidi-streaming).
       // RFC 9113 §8.1 requires HEADERS to precede DATA frames — the HTTP2OutputProtocol enforces this.
-      var protocol = new HTTP2OutputProtocol(response, stream, encoder, writer, connectionSendWindow, peerSettings);
+      var protocol = new HTTP2OutputProtocol(response, stream, encoder, writer, connectionSendWindow, peerSettings,
+          throughput);
       HTTPOutputStream outputStream = new HTTPOutputStream(configuration, request, response, protocol);
       // RFC 9110 §9.3.2 — a response to HEAD must not carry content. The HEADERS are emitted as a GET would produce
       // them and the stream ends with an empty DATA frame.
