@@ -21,8 +21,8 @@ import static org.testng.Assert.*;
  * compliant handshake, and the {@code readUntilGoaway} helper drains frames until GOAWAY arrives.
  *
  * <p>Each guard also has a boundary test against a small configured threshold: exactly the maximum number of frames in
- * the window is served, and one more trips the guard. The empty-DATA and stream-level WINDOW_UPDATE floods are sent on
- * an open stream whose handler waits for a body that never ends.
+ * the window is served, and one more trips the guard. The empty-DATA flood is sent on an open stream whose handler
+ * waits for a body that never ends.
  *
  * @author Daniel DeGroff
  */
@@ -212,22 +212,51 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
   }
 
   @Test
-  public void window_update_flood_triggers_goaway() throws Exception {
-    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
-    HTTPHandler handler = (req, res) -> res.setStatus(200);
-    try (var server = makeServer("http", handler, listener).start()) {
-      try (var sock = openH2CConnection(server.getActualPort())) {
-        var out = sock.getOutputStream();
-        // WINDOW_UPDATE flood: 110 within 1s (default threshold is 100/s).
-        for (int i = 0; i < 110; i++) {
-          writeFrameHeader(out, 4, 0x8, 0, 0);   // WINDOW_UPDATE on stream 0, length 4
-          out.write(new byte[]{0, 0, 0, 0x1});   // increment 1
-        }
-        out.flush();
-        sock.setSoTimeout(5000);
-        int errorCode = readUntilGoaway(sock.getInputStream());
-        assertEquals(errorCode, 0xb, "Expected GOAWAY(ENHANCE_YOUR_CALM=0xb), got: " + errorCode);
+  public void window_update_per_data_frame_download_completes() throws Exception {
+    // Use case: A client that returns window credit after every DATA frame it receives, as HAProxy and Go's client do,
+    // receives the whole of a large response body.
+    int size = 4 * 1024 * 1024;
+    HTTPHandler handler = (req, res) -> {
+      res.setStatus(200);
+      res.setContentLength(size);
+      try (var out = res.getOutputStream()) {
+        out.write(new byte[size]);
       }
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+      sock.setSoTimeout(5000);
+
+      // Request the body.
+      writeFrame(out, 0x1 /* HEADERS */, 0x5 /* END_STREAM | END_HEADERS */, 1, MINIMAL_HPACK_GET);
+      out.flush();
+
+      // Read the body, returning each DATA frame's length to the stream and connection windows as it arrives.
+      long received = 0;
+      while (true) {
+        int[] header = readFrameHeader(in);
+        byte[] payload = in.readNBytes(header[3]);
+        assertEquals(payload.length, header[3], "EOF while reading a frame payload");
+        if (header[0] == 0x7 /* GOAWAY */) {
+          fail("GOAWAY with error code [" + goawayErrorCode(payload) + "] after [" + received + "] body bytes");
+        }
+        if (header[0] != 0x0 /* DATA */) {
+          continue;
+        }
+        received += payload.length;
+        if ((header[1] & 0x1 /* END_STREAM */) != 0) {
+          break;
+        }
+        if (payload.length > 0) {
+          byte[] increment = ByteBuffer.allocate(4).putInt(payload.length).array();
+          writeFrame(out, 0x8 /* WINDOW_UPDATE */, 0, 1, increment);
+          writeFrame(out, 0x8 /* WINDOW_UPDATE */, 0, 0, increment);
+          out.flush();
+        }
+      }
+      assertEquals(received, size);
     }
   }
 
@@ -270,16 +299,6 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
         // with (or -1 for none), the frame
         {"empty DATA", limit(rl -> rl.withEmptyDataMax(MAX).withEmptyDataWindowMs(60_000)), true, -1,
             frame((out, i) -> writeFrameHeader(out, 0, 0x0 /* DATA */, 0, 1))},
-        {"stream WINDOW_UPDATE", limit(rl -> rl.withWindowUpdateMax(MAX).withWindowUpdateWindowMs(60_000)), true, -1,
-            frame((out, i) -> {
-              writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 1);
-              out.write(new byte[]{0, 0, 0, 0x1});
-            })},
-        {"connection WINDOW_UPDATE", limit(rl -> rl.withWindowUpdateMax(MAX).withWindowUpdateWindowMs(60_000)), false, -1,
-            frame((out, i) -> {
-              writeFrameHeader(out, 4, 0x8 /* WINDOW_UPDATE */, 0, 0);
-              out.write(new byte[]{0, 0, 0, 0x1});
-            })},
         {"PING", limit(rl -> rl.withPingMax(MAX).withPingWindowMs(60_000)), false, 0x6,
             frame((out, i) -> {
               writeFrameHeader(out, 8, 0x6 /* PING */, 0, 0);

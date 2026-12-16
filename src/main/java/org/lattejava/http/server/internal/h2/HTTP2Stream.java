@@ -358,10 +358,6 @@ public class HTTP2Stream implements HTTP2FrameHandler {
   }
 
   private HTTP2Result handleWindowUpdate(HTTP2Frame.WindowUpdateFrame f) {
-    // WINDOW_UPDATE flood guard runs before state checks, as today.
-    if (handlers.rateLimits().recordWindowUpdate()) {
-      return new HTTP2Result.ConnectionError(HTTP2ErrorCode.ENHANCE_YOUR_CALM);
-    }
     return switch (state()) {
       case IDLE -> (streamId & 1) == 1
           ? new HTTP2Result.ConnectionError(HTTP2ErrorCode.PROTOCOL_ERROR)  // §5.1

@@ -9,7 +9,7 @@ import module java.base;
 import org.lattejava.http.server.HTTP2RateLimits;
 
 /**
- * Per-connection sliding-window counters for the five DoS-class HTTP/2 attacks. Each {@code record*} call appends now()
+ * Per-connection sliding-window counters for the four DoS-class HTTP/2 attacks. Each {@code record*} call appends now()
  * to its deque, prunes entries older than the configured window, and returns {@code true} when the per-window threshold
  * has been crossed — the caller emits GOAWAY(ENHANCE_YOUR_CALM).
  *
@@ -26,7 +26,6 @@ public class HTTP2RateLimitsTracker {
   private final ArrayDeque<Long> ping = new ArrayDeque<>();
   private final ArrayDeque<Long> rstStream = new ArrayDeque<>();
   private final ArrayDeque<Long> settings = new ArrayDeque<>();
-  private final ArrayDeque<Long> windowUpdate = new ArrayDeque<>();
 
   public HTTP2RateLimitsTracker(HTTP2RateLimits config) {
     this.config = config;
@@ -46,10 +45,6 @@ public class HTTP2RateLimitsTracker {
 
   public boolean recordSettings() {
     return record(settings, config.getSettingsMax(), config.getSettingsWindowMs());
-  }
-
-  public boolean recordWindowUpdate() {
-    return record(windowUpdate, config.getWindowUpdateMax(), config.getWindowUpdateWindowMs());
   }
 
   private static boolean record(ArrayDeque<Long> q, int max, long windowMs) {
