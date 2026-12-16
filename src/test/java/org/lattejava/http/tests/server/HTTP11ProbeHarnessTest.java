@@ -28,12 +28,8 @@ public class HTTP11ProbeHarnessTest extends BaseTest {
   private static final Map<String, Known> KNOWN_NON_PASSING = Map.ofEntries(
       known("COMP-ASTERISK-WITH-GET", "Fail", "The request-target reaches the handler as the path, and the probe's handler answers every path."),
       known("COMP-CHUNKED-NO-FINAL", "Fail", "A body read that times out in the handler is answered with a 500 where the probe accepts a 400 or no response."),
-      known("COMP-HOST-WITH-PATH", "Fail", "Open defect: the Host value isn't checked against the Host grammar, so a path in it is accepted."),
-      known("COMP-HOST-WITH-USERINFO", "Fail", "Open defect: the Host value isn't checked against the Host grammar, so userinfo in it is accepted."),
       known("COMP-METHOD-CONNECT", "Fail", "CONNECT reaches the handler like any other method, and the probe's handler answers it with a framed 200."),
       known("COMP-POST-CL-UNDERSEND", "Fail", "A body read that times out in the handler is answered with a 500 where the probe accepts a 400 or no response."),
-      known("MAL-CHUNK-SIZE-OVERFLOW", "Fail", "Open defect: an over-long chunk size fails the handler's read with a ChunkException, which is answered with a 500."),
-      known("SMUG-MULTIPLE-HOST-COMMA", "Fail", "Open defect: the Host value isn't checked against the Host grammar, so a comma-separated list is accepted."),
       known("COMP-ABSOLUTE-FORM", "Warn", "An absolute-form target is accepted but reaches the handler unparsed, so it isn't routed by its path."),
       known("COMP-ACCEPT-NONSENSE", "Warn", "Content negotiation is the handler's job."),
       known("COMP-DUPLICATE-CT", "Warn", "Repeated Content-Type headers are passed to the handler."),
