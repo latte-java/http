@@ -117,6 +117,12 @@ public final class HTTP2Tools {
         }
       }
 
+      // §8.3.1: ":authority" and a "host" field carry the authority of the target URI, which is a host with an optional
+      // port and MUST NOT include userinfo. An empty value isn't judged here.
+      if (valueLength > 0 && (name.equals(":authority") || name.equals("host")) && !HTTPTools.isValidHost(value)) {
+        return false;
+      }
+
       boolean isPseudo = name.startsWith(":");
       if (isPseudo) {
         // §8.1.2.1/3: pseudo-headers are forbidden in trailers.

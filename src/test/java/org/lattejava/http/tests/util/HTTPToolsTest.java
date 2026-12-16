@@ -70,6 +70,94 @@ public class HTTPToolsTest extends BaseTest {
     assertMaxConfiguredSize("text/unexpected/value", 6, configuration);
   }
 
+  @Test(dataProvider = "invalidHosts")
+  public void isValidHost_invalid(String why, String value) {
+    // Use case: A value that is not a host with an optional port is not a valid Host header or :authority value.
+    // Spec: RFC 9110 §7.2, RFC 3986 §3.2.2.
+    assertFalse(HTTPTools.isValidHost(value), why);
+  }
+
+  @DataProvider
+  public Object[][] invalidHosts() {
+    return new Object[][]{
+        // What makes the value invalid, the value
+        {"an empty value", ""},
+        {"user information", "user@example.com"},
+        {"user information with a password", "user:secret@example.com"},
+        {"another host after a port and an at sign", "example.com:443@other.example"},
+        {"a path", "example.com/path"},
+        {"a backslash", "example.com\\path"},
+        {"a query", "example.com?name=value"},
+        {"a fragment", "example.com#fragment"},
+        {"a scheme", "http://example.com"},
+        {"a comma followed by a space", "example.com, other.example"},
+        {"a space", "exam ple.com"},
+        {"a tab", "example.com\t"},
+        {"a control character", "example.com\u007F"},
+        {"a character outside ASCII", "b\u00FCcher.example"},
+        {"a character whose low byte is a letter", "ex\u0141mple.com"},
+        {"a port that is not a number", "example.com:http"},
+        {"a port followed by letters", "example.com:80a"},
+        {"a negative port", "example.com:-1"},
+        {"a port above the highest port", "example.com:65536"},
+        {"a port too long for an int", "example.com:99999999999999999999"},
+        {"two ports", "example.com:80:8080"},
+        {"a port and no host", ":8080"},
+        {"a percent sign at the end", "example.com%"},
+        {"a percent sign followed by one hexadecimal digit", "example%4"},
+        {"a percent sign that does not encode an octet", "example%zz.com"},
+        {"an IPv6 address without square brackets", "::1"},
+        {"an IPv6 address without the closing bracket", "[::1"},
+        {"empty square brackets", "[]"},
+        {"a name in square brackets", "[example.com]"},
+        {"an IPv6 address with a character that is not hexadecimal", "[::g]"},
+        {"an IPv6 address with an empty zone", "[fe80::1%]"},
+        {"text after an IPv6 address", "[::1]example.com"},
+        {"an IPv6 address with a port that is not a number", "[::1]:http"},
+        {"an address of a future IP version without a version", "[v.fe80]"},
+        {"an address of a future IP version without an address", "[v1.]"}
+    };
+  }
+
+  @Test(dataProvider = "validHosts")
+  public void isValidHost_valid(String why, String value) {
+    // Use case: A registered name, an IPv4 address or an IPv6 address in square brackets, with or without a port, is a
+    // valid Host header or :authority value.
+    // Spec: RFC 9110 §7.2, RFC 3986 §3.2.2.
+    assertTrue(HTTPTools.isValidHost(value), why);
+  }
+
+  @DataProvider
+  public Object[][] validHosts() {
+    return new Object[][]{
+        // What the value is, the value
+        {"a name", "example.com"},
+        {"a single label", "localhost"},
+        {"a name with a port", "example.com:8080"},
+        {"a name in upper case", "EXAMPLE.Com"},
+        {"a name with a trailing dot", "example.com.:8080"},
+        {"a name with an underscore", "my_service.internal"},
+        {"a name with a hyphen and a tilde", "my-service~1.internal"},
+        {"an internationalized name in its ASCII form", "xn--bcher-kva.example"},
+        {"a name with a percent-encoded octet", "caf%C3%A9.example"},
+        {"a name with the other characters a registered name allows", "a!$&'()*+,;=b"},
+        {"a name with a comma", "example.com,other.example"},
+        {"a name with an empty port", "example.com:"},
+        {"the lowest port", "example.com:0"},
+        {"the highest port", "example.com:65535"},
+        {"a port with leading zeros", "example.com:00080"},
+        {"an IPv4 address", "192.0.2.1"},
+        {"an IPv4 address with a port", "192.0.2.1:8080"},
+        {"an IPv6 address", "[2001:db8::1]"},
+        {"the IPv6 loopback address with a port", "[::1]:8080"},
+        {"an IPv6 address in upper case", "[2001:DB8::A]:443"},
+        {"an IPv6 address that ends in an IPv4 address", "[::ffff:192.0.2.1]"},
+        {"an IPv6 address with a zone", "[fe80::1%eth0]:8080"},
+        {"an IPv6 address with a zone after an encoded percent sign", "[fe80::1%25eth0]"},
+        {"an address of a future IP version", "[v1.fe80::a+b]:8080"}
+    };
+  }
+
   @Test
   public void parseAcceptEncoding() {
     // Use case: the acceptable codings come back ordered by weight, in the order sent where the weights are equal, and

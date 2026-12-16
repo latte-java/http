@@ -479,6 +479,9 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    * resolved via {@link #getScheme()} (honoring {@code X-Forwarded-Proto}), the host via {@link #getHost()} (honoring
    * {@code X-Forwarded-Host}), and the port via the internal proxy-aware port resolution. The standard ports (80 for
    * http, 443 for https) are omitted.
+   * <p>
+   * An {@code X-Forwarded-Host} whose first entry is not a host with an optional port is ignored, so the host and port
+   * come from the {@code Host} header. The value as sent is still available from {@link #getHeader(String)}.
    *
    * <pre>{@code
    * HTTPRequest request = ...;
@@ -852,6 +855,9 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    * Returns the host name for this request without the port. If an {@code X-Forwarded-Host} header is present, its
    * first comma-separated entry is used (with any {@code :port} suffix stripped); otherwise the host parsed from the
    * {@code Host} header is returned.
+   * <p>
+   * An {@code X-Forwarded-Host} whose first entry is not a host with an optional port is ignored, and the host of the
+   * {@code Host} header is returned. The value as sent is still available from {@link #getHeader(String)}.
    *
    * <pre>{@code
    * HTTPRequest request = ...;
@@ -862,22 +868,13 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
    * @return The host name, or {@code null} if none is known.
    */
   public String getHost() {
-    String xHost = getHeader(HTTPValues.Headers.XForwardedHost);
+    String xHost = HTTPTools.parseForwardedHost(getHeader(HTTPValues.Headers.XForwardedHost));
     if (xHost == null) {
       return host;
     }
 
-    String[] xHosts = xHost.split(",");
-    if (xHosts.length > 1) {
-      xHost = xHosts[0];
-    }
-
-    int colon = xHost.indexOf(':');
-    if (colon > 0) {
-      return xHost.substring(0, colon);
-    }
-
-    return xHost.trim();
+    int colon = findPortColon(xHost);
+    return colon > 0 ? xHost.substring(0, colon) : xHost;
   }
 
   /**
@@ -1794,7 +1791,7 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
         }
         break;
       case HTTPValues.Headers.HostLower:
-        int colon = value.indexOf(':');
+        int colon = findPortColon(value);
         if (colon > 0) {
           this.host = value.substring(0, colon);
           String portString = value.substring(colon + 1);
@@ -1857,6 +1854,18 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
   }
 
   /**
+   * Finds the colon that separates the host from the port in a {@code Host} or {@code X-Forwarded-Host} value. The
+   * port follows the last colon, unless that colon is inside an IPv6 address in square brackets.
+   *
+   * @param value The host with an optional port.
+   * @return The index of the colon, or -1 if the value has no port.
+   */
+  private static int findPortColon(String value) {
+    int colon = value.lastIndexOf(':');
+    return colon < value.lastIndexOf(']') ? -1 : colon;
+  }
+
+  /**
    * Parses the {@code X-Forwarded-Port} header.
    *
    * @return The port, or -1 if the header is missing or isn't a port number between 1 and 65535 made only of digits.
@@ -1898,9 +1907,9 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
       return serverPort;
     }
 
-    // If we don't have a host header, nothing to do here.
+    // If we don't have a host header, or it is ignored because it isn't a host with an optional port, nothing to do here.
     String xHost = getHeader(HTTPValues.Headers.XForwardedHost);
-    if (xHost == null) {
+    if (HTTPTools.parseForwardedHost(xHost) == null) {
       return serverPort;
     }
 

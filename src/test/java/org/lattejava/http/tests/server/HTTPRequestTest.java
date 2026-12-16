@@ -803,8 +803,8 @@ public class HTTPRequestTest {
     assertBaseURL("http://acme.com:8080",
         "X-Forwarded-Host", "acme.com");
 
-    // Use case 6: Malformed X-Forwarded-Host header, so we'll ignore the port on the -Host header.
-    assertBaseURL("https://acme.com:8080",
+    // Use case 6: Malformed X-Forwarded-Host header, so it is ignored and the host and port of the connection are used.
+    assertBaseURL("https://localhost:8080",
         "X-Forwarded-Host", "acme.com:##",
         "X-Forwarded-Proto", "https");
 
@@ -824,6 +824,47 @@ public class HTTPRequestTest {
           request.setScheme("https");
         },
         "X-Forwarded-Proto", "http");
+  }
+
+  @Test(dataProvider = "ignoredForwardedHosts")
+  public void getBaseURL_ignoredForwardedHost(String forwardedHost) {
+    // Use case: An X-Forwarded-Host that is not a host with an optional port is ignored, so the host comes from the
+    // connection. The forwarded scheme and port still apply as they do without a forwarded host, and the raw header
+    // stays readable.
+    assertBaseURL("http://localhost:8080",
+        "X-Forwarded-Host", forwardedHost);
+    assertBaseURL("https://localhost:8080",
+        "X-Forwarded-Host", forwardedHost,
+        "X-Forwarded-Proto", "https");
+    assertBaseURL("http://localhost:8443",
+        "X-Forwarded-Host", forwardedHost,
+        "X-Forwarded-Port", "8443");
+    assertBaseURL("https://localhost",
+        "X-Forwarded-Host", forwardedHost,
+        "X-Forwarded-Port", "443",
+        "X-Forwarded-Proto", "https");
+
+    HTTPRequest request = new HTTPRequest();
+    request.setHost("localhost");
+    request.setHeader(HTTPValues.Headers.XForwardedHost, forwardedHost);
+    assertEquals(request.getHost(), "localhost");
+    assertEquals(request.getHeader(HTTPValues.Headers.XForwardedHost), forwardedHost);
+  }
+
+  @DataProvider
+  public Object[][] ignoredForwardedHosts() {
+    return new Object[][]{
+        // User information and a path
+        {"acme.com@evil.example/x"},
+        // A port that is not a number
+        {"acme.com:##"},
+        // An IPv6 address without square brackets
+        {"::1"},
+        // A list whose first entry is not a host
+        {"acme.com/x, example.com"},
+        // An empty value
+        {""}
+    };
   }
 
   @Test
@@ -865,6 +906,10 @@ public class HTTPRequestTest {
 
     // Multiple hosts with spacing and ports
     assertGetHost("acme.com:41 ,  example.com:42 ", "acme.com");
+
+    // IPv6 address in square brackets, with and without a port
+    assertGetHost("[2001:db8::1]", "[2001:db8::1]");
+    assertGetHost("[2001:db8::1]:8443", "[2001:db8::1]");
   }
 
   @Test
