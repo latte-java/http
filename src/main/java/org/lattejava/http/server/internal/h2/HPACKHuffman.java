@@ -534,7 +534,7 @@ public final class HPACKHuffman {
     LENGTHS[247] = 27;
     CODES[248] = 0x7ffffeb;
     LENGTHS[248] = 27;
-    CODES[249] = 0xfffffe0;
+    CODES[249] = 0xffffffe;
     LENGTHS[249] = 28;
     CODES[250] = 0x7ffffec;
     LENGTHS[250] = 27;
@@ -546,8 +546,8 @@ public final class HPACKHuffman {
     LENGTHS[253] = 27;
     CODES[254] = 0x7fffff0;
     LENGTHS[254] = 27;
-    CODES[255] = 0xfffffe1;
-    LENGTHS[255] = 28;
+    CODES[255] = 0x3ffffee;
+    LENGTHS[255] = 26;
     // EOS
     CODES[256] = 0x3fffffff;
     LENGTHS[256] = 30;
