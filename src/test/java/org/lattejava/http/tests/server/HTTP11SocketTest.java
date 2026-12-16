@@ -1051,6 +1051,46 @@ public class HTTP11SocketTest extends BaseSocketTest {
    *    Host header field with an invalid field-value.
    * </pre>
    */
+  @Test(dataProvider = "invalidHostValues")
+  public void host_header_invalid_value(String why, String host) throws Exception {
+    // Use case: A Host header that is not a host with an optional port is rejected as a bad request, the connection is
+    // closed and the handler never runs, so nothing but a host and a port reaches the request's host or base URL.
+    // Spec: RFC 9112 §3.2.
+    withRequest("GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n")
+        .withHandler((req, res) -> fail("The handler should not be called for a Host with " + why))
+        .expectResponse("""
+            HTTP/1.1 400 \r
+            connection: close\r
+            content-length: 0\r
+            \r
+            """);
+  }
+
+  @DataProvider
+  public Object[][] invalidHostValues() {
+    return new Object[][]{
+        // What the value has that a host with an optional port can't have, the Host value
+        {"user information", "admin@cyberdyne-systems.com"},
+        {"user information with a password", "admin:secret@cyberdyne-systems.com"},
+        {"another host after a port and an at sign", "cyberdyne-systems.com:443@skynet.example"},
+        {"a path", "cyberdyne-systems.com/path"},
+        {"a query", "cyberdyne-systems.com?name=value"},
+        {"a scheme", "http://cyberdyne-systems.com"},
+        {"a list of hosts", "cyberdyne-systems.com, skynet.example"},
+        {"a list of hosts without a space", "cyberdyne-systems.com,skynet.example"},
+        {"a space", "cyberdyne systems.com"},
+        {"a port that is not a number", "cyberdyne-systems.com:http"},
+        {"a port followed by letters", "cyberdyne-systems.com:80a"},
+        {"a port above the highest port", "cyberdyne-systems.com:65536"},
+        {"two ports", "cyberdyne-systems.com:80:8080"},
+        {"a port and no host", ":8080"},
+        {"an IPv6 address without square brackets", "::1"},
+        {"an IPv6 address without the closing bracket", "[::1"},
+        {"text after an IPv6 address", "[::1]skynet.example"},
+        {"a percent sign that does not encode an octet", "cyberdyne%systems.com"}
+    };
+  }
+
   @Test(invocationCount = 100)
   public void host_header_required() throws Exception {
     // Host header is required, return 400 if not provided
@@ -1084,6 +1124,44 @@ public class HTTP11SocketTest extends BaseSocketTest {
         content-length: 0\r
         \r
         """);
+  }
+
+  @Test(dataProvider = "validHostValues")
+  public void host_header_valid_value(String why, String host, String expectedHost, int expectedPort, String expectedBaseURL)
+      throws Exception {
+    // Use case: A Host header that is a registered name, an IPv4 address or an IPv6 address in square brackets, with or
+    // without a port, is served, and the handler reads the host, the port and the base URL the client sent.
+    // Spec: RFC 9110 §7.2, RFC 3986 §3.2.2.
+    var actual = new AtomicReference<String>();
+    withRequest("GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n")
+        .withHandler((req, res) -> {
+          actual.set(req.getHost() + " " + req.getPort() + " " + req.getBaseURL());
+          res.setStatus(200);
+        })
+        .expectResponse("""
+            HTTP/1.1 200 \r
+            connection: keep-alive\r
+            content-length: 0\r
+            \r
+            """);
+    assertEquals(actual.get(), expectedHost + " " + expectedPort + " " + expectedBaseURL, why);
+  }
+
+  @DataProvider
+  public Object[][] validHostValues() {
+    return new Object[][]{
+        // What the value is, the Host value, then the host, port and base URL the handler reads
+        {"a name", "cyberdyne-systems.com", "cyberdyne-systems.com", 80, "http://cyberdyne-systems.com"},
+        {"a name with a port", "cyberdyne-systems.com:8080", "cyberdyne-systems.com", 8080, "http://cyberdyne-systems.com:8080"},
+        {"a name in upper case", "CYBERDYNE-Systems.com:8080", "CYBERDYNE-Systems.com", 8080, "http://cyberdyne-systems.com:8080"},
+        {"a name with a trailing dot", "cyberdyne-systems.com.", "cyberdyne-systems.com.", 80, "http://cyberdyne-systems.com."},
+        {"a name with an underscore", "sky_net.internal:9000", "sky_net.internal", 9000, "http://sky_net.internal:9000"},
+        {"a name with a percent-encoded octet", "caf%C3%A9.example", "caf%C3%A9.example", 80, "http://caf%c3%a9.example"},
+        {"an IPv4 address with a port", "127.0.0.1:4242", "127.0.0.1", 4242, "http://127.0.0.1:4242"},
+        {"an IPv6 address", "[2001:db8::1]", "[2001:db8::1]", 80, "http://[2001:db8::1]"},
+        {"an IPv6 address with a port", "[::1]:4242", "[::1]", 4242, "http://[::1]:4242"},
+        {"an IPv6 address with a zone and a port", "[fe80::1%eth0]:4242", "[fe80::1%eth0]", 4242, "http://[fe80::1%eth0]:4242"}
+    };
   }
 
   /**

@@ -71,6 +71,16 @@ public final class HTTP1Validator {
       return HTTPValues.Status.BadRequest;
     }
 
+    // The value must be uri-host [ ":" port ] (RFC 9112 §3.2). The handler reads it through getHost() and getBaseURL(), so user
+    // information, a path or a list of hosts must not get that far.
+    if (!HTTPTools.isValidHost(hostHeaders.getFirst())) {
+      if (debugEnabled) {
+        logger.log(Level.DEBUG, "Invalid request. Invalid Host header. [{0}]", hostHeaders.getFirst());
+      }
+
+      return HTTPValues.Status.BadRequest;
+    }
+
     // Validate Transfer-Encoding and Content-Length per RFC 9112 §6.1 (see docs/design/2026-04-20-audit.md Vuln 1). This server only
     // supports the "chunked" transfer coding, so anything else must be rejected rather than silently discarded — mishandling TE is the
     // classic request-smuggling primitive. Specifically we reject: multiple Transfer-Encoding headers, TE values that aren't "chunked"

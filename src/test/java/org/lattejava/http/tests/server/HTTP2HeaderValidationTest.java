@@ -531,6 +531,110 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
     }
   }
 
+  // ─── §8.3.1: :authority and host values ─────────────────────────────────────────────────────────
+
+  @Test(dataProvider = "invalidAuthorities")
+  public void authority_or_host_that_is_not_a_host_and_port_triggers_rst_stream(String why, String name, String value) throws Exception {
+    // Use case: A request whose :authority or host field is not a host with an optional port is malformed: the stream
+    // is reset with PROTOCOL_ERROR, the handler never runs and the connection keeps serving.
+    // Spec: RFC 9113 §8.3.1.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var handlerCalls = new AtomicInteger();
+    HTTPHandler handler = (_, res) -> {
+      handlerCalls.incrementAndGet();
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // The stream with the invalid value is reset.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, hpackWithAuthority(name, value));
+      out.flush();
+      assertEquals(readUntilRstStream(in), 0x1, why);
+      assertEquals(handlerCalls.get(), 0, why);
+
+      // A following request on the same connection is answered.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3, hpackWith(List.of()));
+      out.flush();
+      assertEquals(readUntilResponseHeaders(in), 3, why);
+      assertEquals(handlerCalls.get(), 1, why);
+    }
+  }
+
+  @DataProvider
+  public Object[][] invalidAuthorities() {
+    return new Object[][]{
+        // What the value has that a host with an optional port can't have, the field, the value
+        {"user information", ":authority", "admin@a.example"},
+        {"user information with a password", ":authority", "admin:secret@a.example"},
+        {"another host after a port and an at sign", ":authority", "a.example:443@b.example"},
+        {"a path", ":authority", "a.example/path"},
+        {"a list of hosts", ":authority", "a.example, b.example"},
+        {"a port that is not a number", ":authority", "a.example:http"},
+        {"an IPv6 address without square brackets", ":authority", "::1"},
+        {"user information", "host", "admin@a.example"},
+        {"a path", "host", "a.example/path"},
+        {"a list of hosts", "host", "a.example, b.example"},
+        {"a port above the highest port", "host", "a.example:65536"}
+    };
+  }
+
+  @Test(dataProvider = "validAuthorities")
+  public void authority_or_host_that_is_a_host_and_port_reaches_the_handler(String why, String name, String value, String expectedHost,
+                                                                             int expectedPort, String expectedBaseURL)
+      throws Exception {
+    // Use case: A request whose :authority or host field is a registered name, an IPv4 address or an IPv6 address in
+    // square brackets, with or without a port, is served, and the handler reads the host, the port and the base URL
+    // the client sent. An empty :authority is served like a request without one.
+    // Spec: RFC 9113 §8.3.1, RFC 3986 §3.2.2.
+    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
+    var actual = new AtomicReference<String>();
+    HTTPHandler handler = (req, res) -> {
+      actual.set(req.getHost() + " " + req.getPort() + " " + req.getBaseURL());
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, listener).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, hpackWithAuthority(name, value));
+      out.flush();
+      byte[] responseBlock = awaitFrame(sock.getInputStream(), 0x1 /* HEADERS */, 0x4 /* END_HEADERS */);
+      assertEquals(responseBlock[0], (byte) 0x88, "Expected the indexed [:status: 200] field first for " + why);
+      assertEquals(actual.get(), expectedHost + " " + expectedPort + " " + expectedBaseURL, why);
+    }
+  }
+
+  @DataProvider
+  public Object[][] validAuthorities() {
+    return new Object[][]{
+        // What the value is, the field, the value, then the host, port and base URL the handler reads
+        {"a name with a port", ":authority", "A.example:8080", "A.example", 8080, "http://a.example:8080"},
+        {"a name with a trailing dot and an underscore", ":authority", "sky_net.example.", "sky_net.example.", 80, "http://sky_net.example."},
+        {"an IPv4 address with a port", ":authority", "127.0.0.1:4242", "127.0.0.1", 4242, "http://127.0.0.1:4242"},
+        {"an IPv6 address", ":authority", "[2001:db8::1]", "[2001:db8::1]", 80, "http://[2001:db8::1]"},
+        {"an IPv6 address with a port", ":authority", "[::1]:4242", "[::1]", 4242, "http://[::1]:4242"},
+        {"an IPv6 address with a port", "host", "[::1]:4242", "[::1]", 4242, "http://[::1]:4242"},
+        {"an empty value", ":authority", "", "", 80, "http://"}
+    };
+  }
+
+  /**
+   * Builds a HPACK block for a GET / request whose only authority information is the supplied field.
+   */
+  private byte[] hpackWithAuthority(String name, String value) {
+    var fields = new ArrayList<HPACKDynamicTable.HeaderField>();
+    fields.add(new HPACKDynamicTable.HeaderField(":method", "GET"));
+    fields.add(new HPACKDynamicTable.HeaderField(":path", "/"));
+    fields.add(new HPACKDynamicTable.HeaderField(":scheme", "http"));
+    fields.add(new HPACKDynamicTable.HeaderField(name, value));
+    return hpackExact(fields);
+  }
+
   // ─── §8.1.2.6: content-length mismatch ──────────────────────────────────────────────────────────
 
   /**

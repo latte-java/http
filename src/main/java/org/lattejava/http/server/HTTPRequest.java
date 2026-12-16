@@ -1794,7 +1794,12 @@ public class HTTPRequest implements Buildable<HTTPRequest> {
         }
         break;
       case HTTPValues.Headers.HostLower:
-        int colon = value.indexOf(':');
+        // The port follows the last colon, unless that colon is inside an IPv6 address in square brackets.
+        int colon = value.lastIndexOf(':');
+        if (colon < value.lastIndexOf(']')) {
+          colon = -1;
+        }
+
         if (colon > 0) {
           this.host = value.substring(0, colon);
           String portString = value.substring(colon + 1);

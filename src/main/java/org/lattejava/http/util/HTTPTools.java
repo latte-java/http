@@ -26,6 +26,7 @@ import org.lattejava.http.io.PushbackInputStream;
 public final class HTTPTools {
   private static final System.Logger logger = System.getLogger(HTTPTools.class.getName());
 
+  private static final boolean[] HOST_CHARS = buildHostCharTable();
   private static final boolean[] TOKEN_CHARS = buildTokenCharTable();
 
   /**
@@ -134,6 +135,101 @@ public final class HTTPTools {
    */
   public static boolean isURICharacter(byte ch) {
     return ch >= '!' && ch <= '~';
+  }
+
+  /**
+   * Determines if the given value is a valid {@code Host} header or {@code :authority} value, which is
+   * {@code uri-host [ ":" port ]} (RFC 9110 §7.2) with the host grammar of RFC 3986 §3.2.2. The host is a registered
+   * name, which covers IPv4 addresses, or an IPv6 address in square brackets with an optional zone identifier. User
+   * information, a path, whitespace and anything but digits in the port make the value invalid.
+   * <p>
+   * This is stricter than the grammar in three places. The host can't be empty, because an {@code http} URI with an
+   * empty host is invalid (RFC 9110 §4.2.1). A comma is refused although a registered name allows it, because a comma
+   * is what joins two {@code Host} field lines that an intermediary has combined. The port can't be above 65535.
+   * <p>
+   * An IPv6 address is checked for its characters only, not for its structure. The value is scanned once and nothing
+   * is allocated.
+   *
+   * @param value The field value, without surrounding whitespace.
+   * @return True if the value is a host with an optional port.
+   */
+  public static boolean isValidHost(String value) {
+    int length = value.length();
+    int index = 0;
+    if (length > 0 && value.charAt(0) == '[') {
+      index = 1;
+      while (index < length && isIPv6Character(value.charAt(index))) {
+        index++;
+      }
+
+      if (index == 1) {
+        return false;
+      }
+
+      // A zone identifier, as in [fe80::1%eth0]. It is sent both with and without the percent sign encoded.
+      if (index < length && value.charAt(index) == '%') {
+        int zone = ++index;
+        while (index < length && (value.charAt(index) == '%' || isUnreservedCharacter(value.charAt(index)))) {
+          index++;
+        }
+
+        if (index == zone) {
+          return false;
+        }
+      }
+
+      if (index == length || value.charAt(index) != ']') {
+        return false;
+      }
+
+      index++;
+    } else {
+      while (index < length) {
+        char c = value.charAt(index);
+        if (c == ':') {
+          break;
+        } else if (c == '%') {
+          // pct-encoded = "%" HEXDIG HEXDIG
+          if (index + 2 >= length || !isHexadecimalCharacter(value.charAt(index + 1)) || !isHexadecimalCharacter(value.charAt(index + 2))) {
+            return false;
+          }
+
+          index += 3;
+        } else if (c < HOST_CHARS.length && HOST_CHARS[c]) {
+          index++;
+        } else {
+          return false;
+        }
+      }
+
+      if (index == 0) {
+        return false;
+      }
+    }
+
+    if (index == length) {
+      return true;
+    }
+
+    if (value.charAt(index) != ':') {
+      return false;
+    }
+
+    // port = *DIGIT, so nothing after the colon is valid.
+    int port = 0;
+    for (index++; index < length; index++) {
+      char c = value.charAt(index);
+      if (c < '0' || c > '9') {
+        return false;
+      }
+
+      port = port * 10 + (c - '0');
+      if (port > 65_535) {
+        return false;
+      }
+    }
+
+    return true;
   }
 
   // RFC 9110 §5.5 field-content = field-vchar [ 1*( SP / HTAB / field-vchar ) field-vchar ], where field-vchar = VCHAR / obs-text. Bare
@@ -757,6 +853,23 @@ public final class HTTPTools {
     outputStream.write(HTTPValues.ControlBytes.CRLF);
   }
 
+  /**
+   * Builds the table of characters a registered name can hold besides a percent-encoded octet:
+   * {@code unreserved / sub-delims} (RFC 3986 §3.2.2), without the comma.
+   */
+  private static boolean[] buildHostCharTable() {
+    boolean[] table = new boolean[128];
+    for (char c = 0; c < 128; c++) {
+      table[c] = isUnreservedCharacter(c);
+    }
+
+    for (char c : "!$&'()*+;=".toCharArray()) {
+      table[c] = true;
+    }
+
+    return table;
+  }
+
   private static boolean[] buildTokenCharTable() {
     boolean[] table = new boolean[128];
     for (int c = 0; c < 128; c++) {
@@ -773,6 +886,22 @@ public final class HTTPTools {
       }
     }
     return min;
+  }
+
+  private static boolean isHexadecimalCharacter(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+  }
+
+  private static boolean isIPv6Character(char c) {
+    return isHexadecimalCharacter(c) || c == ':' || c == '.';
+  }
+
+  /**
+   * @param c The character.
+   * @return True if the character is {@code unreserved = ALPHA / DIGIT / "-" / "." / "_" / "~"} (RFC 3986 §2.3).
+   */
+  private static boolean isUnreservedCharacter(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~';
   }
 
   private static IllegalArgumentException makeInvalidFieldCharException(char c, int index, String fieldName) {
