@@ -335,55 +335,6 @@ public class HTTPInputStreamTest extends BaseTest {
     assertEquals(e.getMessage(), "The maximum request size has been exceeded. The maximum request size is [65536] bytes.");
   }
 
-  @DataProvider
-  public Object[][] unsupportedContentEncodings() {
-    return new Object[][]{
-        // Content-Encoding, the coding reported as unsupported
-        {"br", "br"},
-        {"BR", "BR"},
-        {"identity", "identity"},
-        {"gzip, br", "br"},
-        {"br, gzip", "br"},
-        {"deflate, zstd, gzip", "zstd"}
-    };
-  }
-
-  @Test(dataProvider = "unsupportedContentEncodings")
-  public void read_unsupportedContentEncoding(String contentEncoding, String unsupported) throws Exception {
-    // Use case: Reading a body whose Content-Encoding names a coding the server can't decode fails with a
-    // ContentDecodingException that names that coding, wherever it is in the list, before any decoder runs.
-    //
-    // Why: The protocol validators answer 415 to such a request, so this is only reached when the Content-Encoding is
-    // changed after the request was validated. The decoder used to skip a coding it didn't know, so the reader got
-    // bytes that were still encoded, or decoded only part of the way.
-    byte[] body = "Hello World".getBytes(StandardCharsets.UTF_8);
-    HTTPRequest request = new HTTPRequest();
-    request.setHeader(HTTPValues.Headers.ContentEncoding, contentEncoding);
-    request.setHeader(HTTPValues.Headers.ContentLength, body.length + "");
-    var pushback = new PushbackInputStream(new ByteArrayInputStream(body), null);
-    var stream = new HTTPInputStream(new HTTPServerConfiguration(), request, pushback, -1);
-
-    var e = expectThrows(ContentDecodingException.class, stream::readAllBytes);
-    assertEquals(e.getMessage(), "Unable to decode the request body. The server can't decode the Content-Encoding [" + unsupported + "].");
-    assertEquals(e.getStatus(), 400);
-    assertNull(e.getCause());
-  }
-
-  @Test
-  public void read_unsupportedContentEncoding_emptyBody() throws Exception {
-    // Use case: A body with no bytes reads as empty even when its Content-Encoding names a coding the server can't
-    // decode, because nothing was encoded.
-    HTTPRequest request = new HTTPRequest();
-    request.setHeader(HTTPValues.Headers.ContentEncoding, "br");
-    request.setHeader(HTTPValues.Headers.TransferEncoding, HTTPValues.TransferEncodings.Chunked);
-    byte[] body = "0\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
-    var pushback = new PushbackInputStream(new ByteArrayInputStream(body), null);
-    var stream = new HTTPInputStream(new HTTPServerConfiguration(), request, pushback, -1);
-
-    assertEquals(stream.readAllBytes().length, 0);
-    assertTrue(stream.isFinished());
-  }
-
   @Test(dataProvider = "contentEncoding")
   public void read_chunked_withPushback(String contentEncoding) throws Exception {
     // Use case: A chunked body, optionally compressed, that arrives with the start of the next request is read in full

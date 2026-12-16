@@ -16,8 +16,7 @@ public final class HTTPRequestValidator {
   /**
    * Finds a content coding the server can't decode. The server decodes {@code gzip} and {@code deflate}, and a request
    * that names any other coding is answered with a {@code 415 Unsupported Media Type} without calling the handler,
-   * whether or not it has a body. The request body decoder makes the same check before it builds any decoder, for a
-   * Content-Encoding that changed after the request was validated.
+   * whether or not it has a body.
    *
    * @param request The request to check.
    * @return The first content coding of the request that the server can't decode, or {@code null} if it can decode
@@ -25,16 +24,11 @@ public final class HTTPRequestValidator {
    */
   public static String findUnsupportedContentEncoding(HTTPRequest request) {
     for (String encoding : request.getContentEncodings()) {
-      if (!isSupportedContentEncoding(encoding)) {
+      if (!encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Gzip) && !encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Deflate)) {
         return encoding;
       }
     }
 
     return null;
-  }
-
-  // The one list of the codings the server decodes. HTTPInputStream has a decoder for each of them.
-  private static boolean isSupportedContentEncoding(String encoding) {
-    return encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Gzip) || encoding.equalsIgnoreCase(HTTPValues.ContentEncodings.Deflate);
   }
 }
