@@ -73,6 +73,9 @@ public class HTTPInputStream extends InputStream {
 
   private InputStream framedDelegate;
 
+  // Set when initialize() fails. Every later read throws it again, because the decoders may not have been built.
+  private Exception initializeFailure;
+
   private boolean initialized;
 
   private boolean trailersCopied;
@@ -221,15 +224,27 @@ public class HTTPInputStream extends InputStream {
       return 0;
     }
 
-    // When a maximum content length has been specified, read at most one byte past the maximum so the streaming check
-    // below can trip with a single boundary read. maximumContentLength is a long so the +1 cannot overflow at the int
-    // boundary, but we still clamp against len via Math.min before casting back to int.
     int read;
     try {
-      if (!initialized) {
-        initialize();
+      // Thrown again inside this try so it's converted the same way it was the first time.
+      if (initializeFailure instanceof IOException e) {
+        throw e;
+      } else if (initializeFailure instanceof RuntimeException e) {
+        throw e;
       }
 
+      if (!initialized) {
+        try {
+          initialize();
+        } catch (IOException | RuntimeException e) {
+          initializeFailure = e;
+          throw e;
+        }
+      }
+
+      // When a maximum content length has been specified, read at most one byte past the maximum so the streaming check
+      // below can trip with a single boundary read. maximumContentLength is a long so the +1 cannot overflow at the int
+      // boundary, but we still clamp against len via Math.min before casting back to int.
       int maxReadLen = maximumContentLength == -1
           ? len
           : (int) Math.min(len, maximumContentLength - bytesRead + 1L);
@@ -331,7 +346,6 @@ public class HTTPInputStream extends InputStream {
       }
 
       // If we have a fixed length request that is reporting a contentLength larger than the configured maximum, fail early.
-      // - Do this last so if anyone downstream wants to read from the InputStream it would work.
       // - Note that it is possible that the body is compressed which would mean the contentLength represents the compressed value.
       //   But when we decompress the bytes the result will be larger than the reported contentLength, so we can safely throw this exception.
       if (contentLength != null && maximumContentLength != -1 && contentLength > maximumContentLength) {
