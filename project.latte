@@ -98,7 +98,7 @@ target(name: "build", description: "Compiles the Java source files and creates a
 }
 
 target(name: "test", description: "Runs the project's tests", dependsOn: ["build"]) {
-  var exclude = ["h2spec"]
+  var exclude = ["h2spec", "http11probe"]
   if (switches.has("excludePerformance")) {
     exclude << "performance"
   }
@@ -112,6 +112,11 @@ target(name: "test", description: "Runs the project's tests", dependsOn: ["build
 target(name: "int-h2spec", description: "Runs the h2spec conformance suite", dependsOn: ["build"]) {
   file.execute(cmd: "./tools/install-h2spec.sh")
   javaTestNG.test(groups: ["h2spec"])
+}
+
+target(name: "int-http11probe", description: "Runs the Http11Probe HTTP/1.1 conformance suite in Docker", dependsOn: ["build"]) {
+  file.execute(cmd: "./tools/install-http11probe.sh")
+  javaTestNG.test(groups: ["http11probe"])
 }
 
 target(name: "int", description: "Releases a local integration build of the project", dependsOn: ["test"]) {
