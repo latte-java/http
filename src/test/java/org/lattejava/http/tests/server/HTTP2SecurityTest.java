@@ -214,7 +214,7 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
   @Test
   public void window_update_per_data_frame_download_completes() throws Exception {
     // Use case: A client that returns window credit after every DATA frame it receives, as HAProxy and Go's client do,
-    // gets the whole of a large response body at full speed.
+    // receives the whole of a large response body.
     int size = 4 * 1024 * 1024;
     HTTPHandler handler = (req, res) -> {
       res.setStatus(200);
