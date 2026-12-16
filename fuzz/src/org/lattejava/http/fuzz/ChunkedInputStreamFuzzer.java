@@ -46,7 +46,10 @@ public class ChunkedInputStreamFuzzer {
     } catch (ChunkException e) {
       // An invalid chunk size. Caught on its own so that this compiles whichever exception it extends.
       return e.getClass().getName();
-    } catch (ParseException | HTTPProcessingException e) {
+    } catch (ParseException e) {
+      // Caught on its own so that this compiles whichever exception it extends.
+      return e.getClass().getName();
+    } catch (HTTPProcessingException e) {
       // An invalid or oversized chunked body. The connection answers with the exception's status (400 for a
       // ParseException) or closes.
       return e.getClass().getName();
