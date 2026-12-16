@@ -15,12 +15,15 @@
  */
 package org.lattejava.http.io;
 
+import module org.lattejava.http;
+
 /**
- * Exception that is thrown if a Chunked request or response is invalid.
+ * Thrown when the framing of a chunked request body is invalid: a chunk size that is missing, too long to parse, or
+ * larger than the configured maximum. The client sent it, so HTTP/1.1 answers with a {@code 400 Bad Request}.
  *
  * @author Brian Pontarelli
  */
-public class ChunkException extends RuntimeException {
+public class ChunkException extends BadRequestException {
   public ChunkException(String message) {
     super(message);
   }
