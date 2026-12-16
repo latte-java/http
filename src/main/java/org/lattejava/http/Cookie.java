@@ -195,8 +195,8 @@ public class Cookie implements Buildable<Cookie> {
           name = header.substring(start, i);
           value = null;
         } else {
-          // Values may be double-quoted
-          int end = chars[i - 1] == '"'
+          // Values may be double-quoted. A quote that opened the value is not also its closing quote.
+          int end = i > start && chars[i - 1] == '"'
               ? i - 1
               : i;
           value = header.substring(start, end);

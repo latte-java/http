@@ -204,6 +204,8 @@ public class HTTP2FrameReader {
         yield new SettingsFrame(flags, copyOf(buffer, length));
       }
       case FRAME_TYPE_PUSH_PROMISE -> {
+        // RFC 9113 §8.4: a client must not send PUSH_PROMISE, so a short one is a PROTOCOL_ERROR too.
+        if (length < 4) throw new ProtocolException("PUSH_PROMISE payload must be >= 4; got [" + length + "]");
         int promised = ((buffer[0] & 0x7F) << 24) | ((buffer[1] & 0xFF) << 16) | ((buffer[2] & 0xFF) << 8) | (buffer[3] & 0xFF);
         yield new PushPromiseFrame(streamId, flags, promised, copyOfRange(buffer, 4, length));
       }

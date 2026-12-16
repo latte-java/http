@@ -198,6 +198,34 @@ public class MultipartStreamTest {
         "Invalid multipart body. A part is missing a name parameter in the [Content-Disposition] header.");
   }
 
+  @DataProvider
+  public Object[][] partCharsetsThatCannotBeDecoded() {
+    return new Object[][]{
+        // Unknown charset.
+        {"bogus"},
+        // Illegal charset name.
+        {"bad/name"},
+    };
+  }
+
+  @Test(dataProvider = "partCharsetsThatCannotBeDecoded")
+  public void partWithCharsetThatCannotBeDecoded(String charset) {
+    // Use case: A part whose Content-Type names a charset that is unknown or not a legal name is rejected as a bad
+    // request, as the same mistake on the request's own Content-Type is.
+    String body = """
+        ------WebKitFormBoundaryTWfMVJErBoLURJIe\r
+        Content-Disposition: form-data; name="foo"\r
+        Content-Type: text/plain; charset={charset}\r
+        \r
+        bar\r
+        ------WebKitFormBoundaryTWfMVJErBoLURJIe--""".replace("{charset}", charset);
+
+    var e = expectThrows(BadRequestException.class,
+        () -> process(body, new MultipartConfiguration(), new HashMap<>(), new ArrayList<>()));
+    assertEquals(e.getMessage(), "A multipart part's Content-Type header has an unknown or illegal charset [" + charset + "]");
+    assertEquals(e.getStatus(), 400);
+  }
+
   @Test
   public void noBoundary() {
     // Use case: A non-empty body that never contains the boundary is rejected as a parse error.

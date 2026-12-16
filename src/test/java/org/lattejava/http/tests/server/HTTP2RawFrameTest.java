@@ -2136,21 +2136,31 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     }
   }
 
+  @DataProvider
+  public Object[][] pushPromisePayloads() {
+    return new Object[][]{
+        // A promised stream ID and an empty header block.
+        {new byte[]{0, 0, 0, 2}},
+        // Too short to hold a promised stream ID.
+        {new byte[]{0, 0, 0}},
+        {new byte[0]},
+    };
+  }
+
   /**
    * RFC 9113 §8.4 — clients MUST NOT send PUSH_PROMISE frames. The server must respond with
    * {@code GOAWAY(PROTOCOL_ERROR)} (error code {@code 0x1}).
    */
-  @Test
-  public void push_promise_inbound_triggers_protocol_error() throws Exception {
+  @Test(dataProvider = "pushPromisePayloads")
+  public void push_promise_inbound_triggers_protocol_error(byte[] payload) throws Exception {
+    // Use case: A PUSH_PROMISE from a client fails the connection with GOAWAY(PROTOCOL_ERROR), whether it is well formed
+    // or too short to hold its promised stream ID.
     var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
     HTTPHandler handler = (req, res) -> res.setStatus(200);
     try (var server = makeServer("http", handler, listener).start()) {
       try (var sock = openH2CConnection(server.getActualPort())) {
         var out = sock.getOutputStream();
-        // PUSH_PROMISE: type=0x5, stream-id=1, promised-stream-id=2 (4-byte prefix) + empty header block.
-        // Total payload = 4 bytes (promised stream-id only, no header block).
-        writeFrameHeader(out, 4, 0x5, 0x4 /* END_HEADERS */, 1);
-        out.write(new byte[]{0, 0, 0, 2});  // promised stream id = 2
+        writeFrame(out, 0x5 /* PUSH_PROMISE */, 0x4 /* END_HEADERS */, 1, payload);
         out.flush();
 
         sock.setSoTimeout(5000);
