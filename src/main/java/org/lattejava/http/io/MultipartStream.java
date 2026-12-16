@@ -271,7 +271,15 @@ public class MultipartStream {
     HTTPTools.HeaderValue contentType = headers.get(HTTPValues.Headers.ContentTypeLower);
     String contentTypeString = contentType != null ? contentType.value() : "application/octet-stream";
     String encodingString = contentType != null ? contentType.parameters().get(HTTPValues.ContentTypes.CharsetParameter) : null;
-    Charset encoding = encodingString != null ? Charset.forName(encodingString) : StandardCharsets.UTF_8;
+    Charset encoding = StandardCharsets.UTF_8;
+    if (encodingString != null) {
+      try {
+        encoding = Charset.forName(encodingString);
+      } catch (IllegalArgumentException e) {
+        // Covers both IllegalCharsetNameException and UnsupportedCharsetException.
+        throw new BadRequestException("A multipart part's Content-Type header has an unknown or illegal charset [" + encodingString + "]");
+      }
+    }
 
     PartProcessor processor;
     if (isFile) {

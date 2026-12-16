@@ -120,6 +120,37 @@ public class MultipartTest extends BaseTest {
     assertEquals(response.statusCode(), 400);
   }
 
+  @Test(dataProvider = "httpVersions")
+  public void post_part_with_unknown_charset(HttpClient.Version version) throws Exception {
+    // Use case: A part whose Content-Type names an unknown charset is a bad request, on both HTTP/1.1 and HTTP/2, and
+    // the handler's own response is never sent.
+    String body = """
+        ------WebKitFormBoundaryTWfMVJErBoLURJIe\r
+        Content-Disposition: form-data; name="foo"\r
+        Content-Type: text/plain; charset=bogus\r
+        \r
+        bar\r
+        ------WebKitFormBoundaryTWfMVJErBoLURJIe--""";
+
+    HTTPHandler handler = (req, res) -> {
+      req.getFormData();
+      res.setStatus(200);
+    };
+
+    try (HTTPServer ignore = makeServer("https", handler).start();
+         var client = HttpClient.newBuilder().sslContext(SecurityTools.clientContext(rootCertificate)).version(version).build()) {
+      var response = client.send(
+          HttpRequest.newBuilder()
+                     .uri(makeURI("https", ""))
+                     .header(HTTPValues.Headers.ContentType, "multipart/form-data; boundary=----WebKitFormBoundaryTWfMVJErBoLURJIe")
+                     .POST(HttpRequest.BodyPublishers.ofString(body)).build(),
+          HttpResponse.BodyHandlers.discarding()
+      );
+      assertEquals(response.version(), version);
+      assertEquals(response.statusCode(), 400);
+    }
+  }
+
   @Test(dataProvider = "schemes")
   public void post_server_configuration_fileCount_atMaximum(String scheme) throws Exception {
     // Use case: A request with exactly the maximum number of files is accepted and the handler sees every file.

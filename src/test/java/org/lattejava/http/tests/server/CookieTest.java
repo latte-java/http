@@ -481,6 +481,21 @@ public class CookieTest extends BaseTest {
   }
 
   @Test
+  public void fromResponseHeaderOpeningQuoteOnly() {
+    // Use case: A value that is only an opening quote before the first attribute separator parses as an empty value
+    // instead of failing.
+    Cookie cookie = Cookie.fromResponseHeader("foo=\";");
+    assertEquals(cookie.name, "foo");
+    assertEquals(cookie.value, "");
+
+    // The attributes that follow are still read.
+    cookie = Cookie.fromResponseHeader("foo=\"; Path=/");
+    assertEquals(cookie.name, "foo");
+    assertEquals(cookie.value, "");
+    assertEquals(cookie.path, "/");
+  }
+
+  @Test
   public void fromResponseHeaderSameSiteCaseInsensitive() {
     // Use case: SameSite values are matched case-insensitively and an unknown value leaves SameSite unset.
     assertEquals(Cookie.fromResponseHeader("foo=bar; SameSite=lax").sameSite, Cookie.SameSite.Lax);
