@@ -1,0 +1,12 @@
+
+POST /upload HTTP/1.1
+Host: example.com
+Transfer-Encoding: chunked
+Content-Type: multipart/form-data; boundary="----x"
+Content-Encoding: x-gzip
+TE: trailers
+Expect: 100-continue
+Empty:
+
+0
+

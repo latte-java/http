@@ -1,0 +1,7 @@
+5;a=b ; c="d\"e";f
+hello
+0;last
+X-Checksum: abc
+Content-Length: 5
+
+GET / HTTP/1.1
