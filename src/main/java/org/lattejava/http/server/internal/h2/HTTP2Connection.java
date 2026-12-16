@@ -240,6 +240,11 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
           registry, writer);
 
       try {
+        // True from a HEADERS frame without END_STREAM until the roster shows no request side open. Only such a frame
+        // opens a request side, so while this is false the client owes no request bytes and the roster isn't scanned to
+        // find that out before every frame.
+        boolean requestBodies = false;
+
         frames:
         while (true) {
           if (writer.isClosed()) {
@@ -268,8 +273,11 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
           // clear) the next blocking read begins a fresh read phase, so its first byte lands in a fresh epoch. Repeated
           // resets across idle iterations are harmless (the counters are already empty); resetting while a request side
           // is open would wipe an in-flight phase, so we do not.
-          HTTP2StreamRegistry.RequestState requestState = registry.requestState();
+          HTTP2StreamRegistry.RequestState requestState = requestBodies
+              ? registry.requestState()
+              : HTTP2StreamRegistry.RequestState.NONE;
           if (requestState == HTTP2StreamRegistry.RequestState.NONE) {
+            requestBodies = false;
             throughput.resetRead();
           }
 
@@ -319,6 +327,11 @@ public class HTTP2Connection extends BaseHTTPConnection implements Runnable {
           // acceptable); resetting while the gate was already open would wipe an in-flight phase, so we only reset on
           // the rising edge.
           boolean writeGateWasOpen = registry.anyResponsePending();
+
+          // Set before the frame is handled, so the roster is scanned again once the stream this frame opens is in it.
+          if (frame instanceof HTTP2Frame.HeadersFrame && (frame.flags() & HTTP2Frame.FLAG_END_STREAM) == 0) {
+            requestBodies = true;
+          }
 
           HTTP2FrameHandler handler = frame.streamId() == 0 ? connectionFrameHandler : registry.lookup(frame.streamId());
           HTTP2Result result = handler.handleFrame(frame);
