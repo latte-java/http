@@ -7,7 +7,6 @@ package org.lattejava.http.fuzz;
 import module java.base;
 
 import org.lattejava.http.HTTPProcessingException;
-import org.lattejava.http.ParseException;
 import org.lattejava.http.io.PushbackInputStream;
 import org.lattejava.http.server.HTTPContext;
 import org.lattejava.http.server.HTTPRequest;
@@ -45,9 +44,6 @@ public class HTTP1PreambleFuzzer {
     try {
       HTTPTools.parseRequestPreamble(input, 128 * 1024, request, new byte[16 * 1024], () -> {
       });
-    } catch (ParseException e) {
-      // Caught on its own so that this compiles whichever exception it extends.
-      return e.getClass().getName();
     } catch (HTTPProcessingException e) {
       // An invalid request line or header, answered with the exception's status (400 for a ParseException).
       return e.getClass().getName();

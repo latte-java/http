@@ -7,8 +7,6 @@ package org.lattejava.http.fuzz;
 import module java.base;
 
 import org.lattejava.http.HTTPProcessingException;
-import org.lattejava.http.ParseException;
-import org.lattejava.http.io.ChunkException;
 import org.lattejava.http.io.ChunkedInputStream;
 import org.lattejava.http.io.PushbackInputStream;
 
@@ -43,12 +41,6 @@ public class ChunkedInputStreamFuzzer {
       }
 
       return HexFormat.of().formatHex(body.toByteArray()) + " " + chunked.getTrailers() + " " + HexFormat.of().formatHex(delegate.readAllBytes());
-    } catch (ChunkException e) {
-      // An invalid chunk size. Caught on its own so that this compiles whichever exception it extends.
-      return e.getClass().getName();
-    } catch (ParseException e) {
-      // Caught on its own so that this compiles whichever exception it extends.
-      return e.getClass().getName();
     } catch (HTTPProcessingException e) {
       // An invalid or oversized chunked body. The connection answers with the exception's status (400 for a
       // ParseException) or closes.

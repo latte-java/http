@@ -8,7 +8,6 @@ import module java.base;
 
 import org.lattejava.http.FileInfo;
 import org.lattejava.http.HTTPProcessingException;
-import org.lattejava.http.ParseException;
 import org.lattejava.http.io.MultipartConfiguration;
 import org.lattejava.http.io.MultipartFileUploadPolicy;
 import org.lattejava.http.io.MultipartStreamProcessor;
@@ -56,9 +55,6 @@ public class MultipartStreamFuzzer {
     List<FileInfo> files = new ArrayList<>();
     try {
       processor.process(new ShortReadInputStream(body, 1 + data.length % 257), parameters, files, boundary);
-    } catch (ParseException e) {
-      // Caught on its own so that this compiles whichever exception it extends.
-      return e.getClass().getName();
     } catch (HTTPProcessingException e) {
       // An invalid or oversized multipart body, answered with the exception's status (400 for a ParseException).
     } catch (IOException e) {
