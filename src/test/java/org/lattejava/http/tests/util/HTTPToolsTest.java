@@ -22,7 +22,6 @@ import module org.testng;
 import com.inversoft.json.*;
 import org.lattejava.http.ParseException;
 import org.lattejava.http.io.PushbackInputStream;
-import org.lattejava.http.tests.io.*;
 import org.lattejava.http.tests.server.*;
 
 import static org.testng.Assert.*;
@@ -385,95 +384,17 @@ public class HTTPToolsTest extends BaseTest {
     assertEquals(nextRequestRead, nextRequestBytes.length);
   }
 
-  @Test
-  public void parsePreamble_emptyLines_readObserver() throws Exception {
-    // Use case: Reads that deliver only empty lines before the request line do not call the read observer. It is called
-    // once, when the first byte of the request line arrives, and the request and the bytes after it are handled as usual.
-    var calls = new AtomicInteger();
-    var callsBeforeEachRead = new ArrayList<Integer>();
-    var reads = new ArrayDeque<>(List.of(
-        "\r\n",
-        "\r",
-        "\n",
-        "P",
-        "OST / HTTP/1.1\r\nHost: localhost:42\r\nContent-Length: 5\r\n\r\nhelloGET"));
-
-    // Each read returns the next scripted chunk and records how often the observer has been called so far.
-    InputStream scripted = new InputStream() {
-      @Override
-      public int read() {
-        throw new UnsupportedOperationException();
-      }
-
-      @Override
-      public int read(byte[] b, int off, int len) {
-        callsBeforeEachRead.add(calls.get());
-        String next = reads.poll();
-        if (next == null) {
-          return -1;
-        }
-
-        byte[] bytes = next.getBytes(StandardCharsets.US_ASCII);
-        System.arraycopy(bytes, 0, b, off, bytes.length);
-        return bytes.length;
-      }
-    };
-
-    PushbackInputStream pushbackInputStream = new PushbackInputStream(scripted, null);
-    HTTPRequest httpRequest = new HTTPRequest();
-    HTTPTools.parseRequestPreamble(pushbackInputStream, 128 * 1024, httpRequest, new byte[1024], calls::incrementAndGet);
-
-    // The observer was not called by the reads of the empty lines, and was called by the first read of the request line.
-    assertEquals(callsBeforeEachRead, List.of(0, 0, 0, 0, 1));
-    assertEquals(calls.get(), 1);
-
-    // The request was parsed, and the body and the start of the next request were pushed back.
-    assertEquals(httpRequest.getMethod(), HTTPMethod.POST);
-    assertEquals(httpRequest.getPath(), "/");
-    assertEquals(httpRequest.getProtocol(), "HTTP/1.1");
-    assertEquals(httpRequest.getHeader("Host"), "localhost:42");
-    assertEquals(httpRequest.getContentLength(), 5L);
-    assertEquals(new String(pushbackInputStream.readAllBytes(), StandardCharsets.US_ASCII), "helloGET");
-  }
-
-  @Test
-  public void parsePreamble_emptyLines_limitSpansReads() throws Exception {
-    // Use case: Empty lines are counted across reads. With every byte arriving in its own read, the most empty lines
-    // allowed are skipped and the request is parsed, and one more is rejected.
-    String request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
-
-    // The most empty lines allowed, one byte per read.
-    byte[] allowed = ("\r\n".repeat(10) + request).getBytes(StandardCharsets.US_ASCII);
-    var allowedStream = new PushbackInputStream(new MultipartStreamTest.TricklingInputStream(allowed), null);
-    HTTPRequest httpRequest = new HTTPRequest();
-    HTTPTools.parseRequestPreamble(allowedStream, 128 * 1024, httpRequest, new byte[1024], () -> {
-    });
-    assertEquals(httpRequest.getMethod(), HTTPMethod.GET);
-    assertEquals(httpRequest.getPath(), "/");
-    assertEquals(httpRequest.getHeader("Host"), "localhost");
-
-    // One more than allowed, one byte per read.
-    byte[] tooMany = ("\r\n".repeat(11) + request).getBytes(StandardCharsets.US_ASCII);
-    var tooManyStream = new PushbackInputStream(new MultipartStreamTest.TricklingInputStream(tooMany), null);
-    var e = expectThrows(ParseException.class, () -> HTTPTools.parseRequestPreamble(tooManyStream, 128 * 1024,
-        new HTTPRequest(), new byte[1024], () -> {
-        }));
-    assertEquals(e.getMessage(), "Too many empty lines before the request line. Maximum [10]");
-    assertEquals(e.getState(), "RequestMethodStart");
-  }
-
   @Test(dataProvider = "rejectedBeforeRequestLine")
   public void parsePreamble_rejectedBeforeRequestLine(String why, String input, String message, String state) {
-    // Use case: Bytes before the request line that are not an allowed empty line are rejected with a parse exception
-    // that names the unexpected byte and the parser state that refused it, and the read observer is never called.
-    var calls = new AtomicInteger();
+    // Use case: Bytes before the request line that are not an empty line are rejected with a parse exception that names
+    // the unexpected byte and the parser state that refused it.
     var inputStream = new PushbackInputStream(new ByteArrayInputStream(input.getBytes(StandardCharsets.US_ASCII)), null);
 
     var e = expectThrows(ParseException.class, () -> HTTPTools.parseRequestPreamble(inputStream, 128 * 1024,
-        new HTTPRequest(), new byte[1024], calls::incrementAndGet));
+        new HTTPRequest(), new byte[1024], () -> {
+        }));
     assertEquals(e.getMessage(), message, why);
     assertEquals(e.getState(), state, why);
-    assertEquals(calls.get(), 0, why);
   }
 
   @DataProvider
@@ -481,8 +402,6 @@ public class HTTPToolsTest extends BaseTest {
     String request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
     return new Object[][]{
         // What precedes the request line, the input, the exception message, the parser state
-        {"more empty lines than allowed", "\r\n".repeat(11) + request,
-            "Too many empty lines before the request line. Maximum [10]", "RequestMethodStart"},
         {"a carriage return without a line feed", "\r" + request,
             "Unexpected character. Dec [71] Hex [47] Symbol [G] Parse state [RequestEmptyLineCR]", "RequestEmptyLineCR"},
         {"two carriage returns", "\r\r\n" + request,

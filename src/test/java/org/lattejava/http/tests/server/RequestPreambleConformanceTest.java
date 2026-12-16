@@ -83,7 +83,7 @@ public class RequestPreambleConformanceTest extends BaseSocketTest {
         + "5\r\nhello\r\n0\r\n\r\n";
     String bodyless = "POST /first HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n";
     String second = "GET /second HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n";
-    String maximum = "\r\n".repeat(10);
+    String several = "\r\n".repeat(3);
     return new Object[][]{
         // How the bytes reach the server, the writes in order, the body of the first request
         {"everything in one write", List.of(contentLength + "\r\n" + second), "hello"},
@@ -93,14 +93,14 @@ public class RequestPreambleConformanceTest extends BaseSocketTest {
         {"the empty line is split across two writes", List.of(contentLength + "\r", "\n" + second), "hello"},
         {"the empty line follows a chunked body", List.of(chunked + "\r\n" + second), "hello"},
         {"the empty line follows a request without a body", List.of(bodyless + "\r\n" + second), ""},
-        {"each request follows the most empty lines allowed", List.of(maximum + contentLength + maximum + second), "hello"}
+        {"each request follows several empty lines", List.of(several + contentLength + several + second), "hello"}
     };
   }
 
   @Test(dataProvider = "emptyLineAfterRequest")
   public void empty_line_after_request_skipped(String delivery, List<String> writes, String firstBody) throws Exception {
     // Use case: Empty lines a client sends after a request are ignored, so the next request on the same connection is
-    // served instead of being rejected. The limit on empty lines applies to each request separately.
+    // served instead of being rejected.
     // Spec: RFC 9112 §2.2.
     var instrumenter = new ThreadSafeCountingInstrumenter();
     var observed = new CopyOnWriteArrayList<String>();
@@ -239,20 +239,17 @@ public class RequestPreambleConformanceTest extends BaseSocketTest {
   @DataProvider
   public Object[][] emptyLineThenSilence() {
     return new Object[][]{
-        // What happens, whether a request is served first, what the client sends before going quiet, closes counted
-        {"an empty line on an idle connection", true, "\r\n", 0},
-        {"half an empty line on an idle connection", true, "\r", 0},
-        {"an empty line and the start of a request line on an idle connection", true, "\r\nG", 1},
-        {"an empty line on a new connection", false, "\r\n", 1}
+        // What happens, whether a request is served first, what the client sends before going quiet
+        {"an empty line on an idle connection", true, "\r\n"},
+        {"half an empty line on an idle connection", true, "\r"},
+        {"an empty line on a new connection", false, "\r\n"}
     };
   }
 
   @Test(dataProvider = "emptyLineThenSilence", groups = "timeouts")
-  public void empty_line_then_silence_closes_by_timeout(String what, boolean serveFirst, String sent, int closedConnections)
-      throws Exception {
-    // Use case: Empty lines do not start a request. An idle connection that only receives them still ends as an
-    // ordinary keep-alive expiry, while the first byte of a request line, or a connection that has not served a
-    // request yet, makes the same silence a read timeout that is counted as an abnormal close.
+  public void empty_line_then_silence_closes_by_timeout(String what, boolean serveFirst, String sent) throws Exception {
+    // Use case: An empty line starts the read of a request like any other byte, so a client that sends one and goes
+    // quiet is closed by the read timeout without a response and counted as an abnormal close.
     var instrumenter = new ThreadSafeCountingInstrumenter();
     HTTPHandler handler = (req, res) -> res.setStatus(200);
 
@@ -283,7 +280,7 @@ public class RequestPreambleConformanceTest extends BaseSocketTest {
       assertTrue(elapsed >= 400 && elapsed < 5_000, "The server closed the connection after [" + elapsed + "] ms");
       assertEquals(instrumenter.getAcceptedRequests(), serveFirst ? 1 : 0, what);
       assertEquals(instrumenter.getBadRequests(), 0, what);
-      assertEquals(instrumenter.getClosedConnections(), closedConnections, what);
+      assertEquals(instrumenter.getClosedConnections(), 1, what);
     }
   }
 
@@ -292,9 +289,7 @@ public class RequestPreambleConformanceTest extends BaseSocketTest {
     String request = "GET / HTTP/1.1\r\nHost: cyberdyne-systems.com\r\n\r\n";
     return new Object[][]{
         // What is sent before the request line, the writes in order, whether the request is served
-        {"the most empty lines allowed", List.of("\r\n".repeat(10) + request), true},
-        {"one empty line more than allowed", List.of("\r\n".repeat(11) + request), false},
-        {"the empty line over the limit arrives in a later write", List.of("\r\n".repeat(10), "\r\n" + request), false},
+        {"several empty lines", List.of("\r\n".repeat(3) + request), true},
         {"an empty line on its own", List.of("\r\n", request), true},
         {"an empty line split across two writes", List.of("\r", "\n", request), true},
         {"a line feed without a carriage return", List.of("\n" + request), false},
@@ -310,9 +305,8 @@ public class RequestPreambleConformanceTest extends BaseSocketTest {
 
   @Test(dataProvider = "emptyLinesBeforeFirstRequest")
   public void empty_lines_before_first_request(String what, List<String> writes, boolean served) throws Exception {
-    // Use case: Up to a fixed number of empty lines before the request line are skipped however they are split across
-    // reads. One line more, a line ending that is not a carriage return and line feed pair, or whitespace before the
-    // method is rejected with 400 before the handler runs.
+    // Use case: Empty lines before the request line are skipped however they are split across reads. A line ending
+    // that is not a carriage return and line feed pair, or whitespace before the method, is rejected with 400.
     // Spec: RFC 9112 §2.2.
     var instrumenter = new ThreadSafeCountingInstrumenter();
     var handled = new AtomicInteger();

@@ -26,11 +26,6 @@ import org.lattejava.http.io.PushbackInputStream;
 public final class HTTPTools {
   private static final System.Logger logger = System.getLogger(HTTPTools.class.getName());
 
-  // RFC 9112 §2.2 asks a server to ignore at least one empty line before the request line. They are limited because a
-  // connection that is skipping them is not yet reading a request, so the minimum read throughput doesn't apply and
-  // only this limit bounds how long a client can take to send them.
-  private static final int MaxEmptyLinesBeforeRequestLine = 10;
-
   private static final boolean[] TOKEN_CHARS = buildTokenCharTable();
 
   /**
@@ -501,16 +496,12 @@ public final class HTTPTools {
    * <p>
    * The HTTP request is made up of the request line, headers and an optional body. The request preamble comprises the
    * Request line and the Headers. All that remains after the preamble is the optional body.
-   * <p>
-   * A limited number of empty lines (CRLF) before the request line are skipped (RFC 9112 §2.2). Their bytes count
-   * toward the maximum header size.
    *
    * @param inputStream          The input stream to read the preamble from.
    * @param maxRequestHeaderSize The maximum number of bytes to read for the header. If exceed throw an exception.
    * @param request              The HTTP request to populate.
    * @param requestBuffer        A buffer used for reading to help reduce memory thrashing.
-   * @param readObserver         An observer that is called once, when the first byte of the request line has been
-   *                             read. Empty lines before the request line do not call it.
+   * @param readObserver         An observer that is called once one byte has been read.
    * @throws IOException If the read fails.
    */
   public static void parseRequestPreamble(PushbackInputStream inputStream, int maxRequestHeaderSize, HTTPRequest request,
@@ -543,7 +534,6 @@ public final class HTTPTools {
     int read = 0;
     int index = 0;
     int preambleLength = 0;
-    int emptyLines = 0;
 
     while (fieldParser == null || !fieldParser.isComplete()) {
       long start = System.currentTimeMillis();
@@ -557,6 +547,11 @@ public final class HTTPTools {
 
       logger.log(Level.TRACE, "Read [{0}] from client for preamble.", read);
 
+      // Tell the callback that we've read at least one byte
+      if (preambleLength == 0) {
+        readObserver.run();
+      }
+
       index = 0;
 
       // Phase 1: the request line. Drive RequestPreambleState until the request-line CRLF has been consumed
@@ -567,16 +562,6 @@ public final class HTTPTools {
           RequestPreambleState nextState = state.next(ch);
           if (nextState != state) {
             switch (state) {
-              case RequestMethodStart -> {
-                if (nextState == RequestPreambleState.RequestMethod) {
-                  // The request starts at the first byte of the request line, not at an empty line before it.
-                  readObserver.run();
-                } else if (++emptyLines > MaxEmptyLinesBeforeRequestLine) {
-                  // An empty line before the request line is skipped, up to the limit. The CR of one more is rejected.
-                  throw new ParseException("Too many empty lines before the request line. Maximum [" +
-                      MaxEmptyLinesBeforeRequestLine + "]", state.name());
-                }
-              }
               case RequestMethod ->
                   request.setMethod(HTTPMethod.of(new String(valueBuffer, 0, valueLen, StandardCharsets.UTF_8)));
               case RequestPath -> request.setPath(new String(valueBuffer, 0, valueLen, StandardCharsets.UTF_8));
