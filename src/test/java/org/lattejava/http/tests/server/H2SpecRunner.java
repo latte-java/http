@@ -18,10 +18,11 @@ public class H2SpecRunner {
   public static void main(String[] args) throws Exception {
     int port = args.length > 0 ? Integer.parseInt(args[0]) : 0;
 
+    // h2spec skips the negative-window case of section 6.9.2 unless the response body is at least 5 bytes.
     HTTPHandler handler = (req, res) -> {
       res.setStatus(200);
       try (var os = res.getOutputStream()) {
-        os.write("ok".getBytes());
+        os.write("h2spec".getBytes());
       }
     };
 

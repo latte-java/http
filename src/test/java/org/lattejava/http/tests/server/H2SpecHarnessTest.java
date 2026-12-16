@@ -9,11 +9,12 @@ import module org.lattejava.http;
 import module org.testng;
 
 import java.nio.file.Files;
+import java.security.cert.Certificate;
 
 import static org.testng.Assert.*;
 
 /**
- * Boots a minimal h2c server on a random port and runs h2spec against it. Marked with the "h2spec" group so it can be
+ * Boots a minimal server on a random port and runs h2spec against it, once over h2c prior knowledge and once over TLS. Marked with the "h2spec" group so it can be
  * excluded from the normal {@code latte test} run; included by the {@code int-h2spec} target.
  *
  * @author Daniel DeGroff
@@ -26,7 +27,7 @@ public class H2SpecHarnessTest extends BaseTest {
   //     intentional update to both this set AND 2026-05-05-HTTP2.md's bug ledger.
   //   - Adversarial regressions on tests we currently pass also fail loudly.
   // Each entry is the section name as it appears in h2spec's JUnit report. Pattern is "<section> / <description>".
-  // Specific descriptions can be found in build/h2spec-report.xml after a real run.
+  // Specific descriptions can be found in build/h2spec-report-<scheme>.xml after a real run.
   private static final Set<String> KNOWN_FAILING_SECTIONS = Set.of();
 
   private static final String FAILING_REPORT = """
@@ -48,32 +49,57 @@ public class H2SpecHarnessTest extends BaseTest {
       </testsuites>
       """;
 
-  @Test(groups = "h2spec")
-  public void run_h2spec() throws Exception {
+  @DataProvider
+  public Object[][] transports() {
+    return new Object[][]{
+        {"http"},
+        {"https"}
+    };
+  }
+
+  @Test(groups = "h2spec", dataProvider = "transports")
+  public void run_h2spec(String scheme) throws Exception {
+    // Use case: The server passes every h2spec case, none skipped, over cleartext prior knowledge and over TLS with
+    // ALPN.
     if (!Files.isExecutable(H2SPEC_BIN)) {
       throw new SkipException("h2spec not installed at [" + H2SPEC_BIN + "] — run tools/install-h2spec.sh");
     }
 
+    // h2spec skips the negative-window case of section 6.9.2 unless the response body is at least 5 bytes.
     HTTPHandler handler = (req, res) -> {
       res.setStatus(200);
       try (var os = res.getOutputStream()) {
-        os.write("ok".getBytes());
+        os.write("h2spec".getBytes());
       }
     };
 
-    var listener = new HTTPListenerConfiguration(InetAddress.getLoopbackAddress(), 0).withSniffProtocolVersion(true);
-    try (var server = makeServer("http", handler, listener).start()) {
+    boolean tls = scheme.equals("https");
+    if (tls && certificate == null) {
+      // The suite-level certificate setup doesn't run when only this test's group is selected.
+      setupCertificates();
+    }
+    InetAddress loopback = InetAddress.getLoopbackAddress();
+    var listener = tls
+        ? new HTTPListenerConfiguration(loopback, 0, new Certificate[]{certificate, intermediateCertificate}, keyPair.getPrivate())
+        : new HTTPListenerConfiguration(loopback, 0).withSniffProtocolVersion(true);
+    try (var server = makeServer(scheme, handler, listener).start()) {
       int port = server.getActualPort();
-      Path reportPath = Path.of("build/h2spec-report.xml");
-      List<String> command = List.of(
+      Path reportPath = Path.of("build/h2spec-report-" + scheme + ".xml");
+      List<String> command = new ArrayList<>(List.of(
           H2SPEC_BIN.toString(),
           "-h", "127.0.0.1",
           "-p", String.valueOf(port),
           "--strict",
           "--junit-report", reportPath.toString()
-      );
-      String output = runAndVerify(command, reportPath, Path.of("build/h2spec-output.txt"), KNOWN_FAILING_SECTIONS);
+      ));
+      if (tls) {
+        // The certificate is self-signed, so h2spec is told not to verify it.
+        command.addAll(List.of("-t", "-k"));
+      }
+
+      String output = runAndVerify(command, reportPath, Path.of("build/h2spec-output-" + scheme + ".txt"), KNOWN_FAILING_SECTIONS);
       System.out.println(output);
+      assertTrue(output.contains(", 0 skipped,"), "h2spec skipped test cases. Output:\n" + output);
     }
   }
 
