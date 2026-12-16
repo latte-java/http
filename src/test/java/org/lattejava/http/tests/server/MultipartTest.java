@@ -256,6 +256,44 @@ public class MultipartTest extends BaseTest {
   }
 
   @Test(dataProvider = "httpVersions")
+  public void post_file_name_with_percent_sign(HttpClient.Version version) throws Exception {
+    // Use case: An uploaded file whose name holds a percent sign reaches the handler under the name the client sent,
+    // on both HTTP/1.1 and HTTP/2. Browsers send a percent sign in a file name as it is.
+    String body = """
+        ------WebKitFormBoundaryTWfMVJErBoLURJIe\r
+        Content-Disposition: form-data; name="first"; filename="100% done.pdf"\r
+        \r
+        first\r
+        ------WebKitFormBoundaryTWfMVJErBoLURJIe\r
+        Content-Disposition: form-data; name="second"; filename="C++ notes %41.txt"\r
+        \r
+        second\r
+        ------WebKitFormBoundaryTWfMVJErBoLURJIe--""";
+
+    var fileNames = new AtomicReference<List<String>>();
+    HTTPHandler handler = (req, res) -> {
+      fileNames.set(req.getFiles().stream().map(FileInfo::fileName).toList());
+      res.setStatus(200);
+    };
+
+    try (HTTPServer ignore = makeServer("https", handler)
+        .withMultipartConfiguration(new MultipartConfiguration().withFileUploadPolicy(MultipartFileUploadPolicy.Allow))
+        .start();
+         var client = HttpClient.newBuilder().sslContext(SecurityTools.clientContext(rootCertificate)).version(version).build()) {
+      var response = client.send(
+          HttpRequest.newBuilder()
+                     .uri(makeURI("https", ""))
+                     .header(HTTPValues.Headers.ContentType, "multipart/form-data; boundary=----WebKitFormBoundaryTWfMVJErBoLURJIe")
+                     .POST(HttpRequest.BodyPublishers.ofString(body)).build(),
+          HttpResponse.BodyHandlers.discarding()
+      );
+      assertEquals(response.version(), version);
+      assertEquals(response.statusCode(), 200);
+      assertEquals(fileNames.get(), List.of("100% done.pdf", "C++ notes %41.txt"));
+    }
+  }
+
+  @Test(dataProvider = "httpVersions")
   public void post_temporary_files_deleted_after_request(HttpClient.Version version) throws Exception {
     // Use case: The temporary file for an uploaded multipart file is deleted once the request completes, on both
     // HTTP/1.1 and HTTP/2.

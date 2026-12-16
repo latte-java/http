@@ -10,6 +10,7 @@ import module org.testng;
 
 import org.lattejava.http.server.internal.h2.HPACKDynamicTable;
 import org.lattejava.http.server.internal.h2.HPACKEncoder;
+import org.lattejava.http.server.internal.h2.HTTP2Tools;
 
 import static org.testng.Assert.*;
 
@@ -37,6 +38,24 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
     fields.add(new HPACKDynamicTable.HeaderField(":authority", "localhost"));
     fields.addAll(extraHeaders);
     return encoder.encode(fields);
+  }
+
+  /**
+   * Drains inbound frames until a response HEADERS frame arrives and returns {streamId, first byte of its header
+   * block}. Fails on a GOAWAY or EOF first.
+   */
+  private int[] awaitResponseHeaders(InputStream in) throws Exception {
+    while (true) {
+      int[] header = readFrameHeader(in);
+      byte[] payload = in.readNBytes(header[3]);
+      assertEquals(payload.length, header[3], "EOF while reading a frame payload");
+      if (header[0] == 0x1) {
+        return new int[]{header[2], payload[0] & 0xFF};
+      }
+      if (header[0] == 0x7) {
+        fail("Expected a response but got GOAWAY with error code [" + goawayErrorCode(payload) + "]");
+      }
+    }
   }
 
   /**
@@ -107,6 +126,91 @@ public class HTTP2HeaderValidationTest extends BaseHTTP2RawTest {
       assertEquals(readUntilResponseHeaders(in), 3);
       assertEquals(handlerCalls.get(), 1);
     }
+  }
+
+  @DataProvider
+  public Object[][] contentTypesWithOddParameters() {
+    return new Object[][]{
+        // An empty parameter, which RFC 9110 section 5.6.6 allows.
+        {"text/plain;;charset=UTF-8"},
+        // An extended parameter that ends before its value.
+        {"text/plain; a*'"},
+        // A quote that is never closed.
+        {"text/plain; a=\""},
+    };
+  }
+
+  @Test(dataProvider = "contentTypesWithOddParameters")
+  public void content_type_with_odd_parameter_is_served(String contentType) throws Exception {
+    // Use case: A Content-Type with an empty or malformed parameter gets the handler's response on its stream.
+    HTTPHandler handler = (_, res) -> res.setStatus(200);
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+
+      byte[] block = hpackWith(List.of(new HPACKDynamicTable.HeaderField("content-type", contentType)));
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, block);
+      out.flush();
+      byte[] responseBlock = awaitFrame(sock.getInputStream(), 0x1 /* HEADERS */, 0x4 /* END_HEADERS */);
+      assertEquals(responseBlock[0], (byte) 0x88, "Expected the indexed [:status: 200] field first");
+    }
+  }
+
+  @Test
+  public void content_type_that_cannot_be_decoded_leaves_a_concurrent_stream_alone() throws Exception {
+    // Use case: While one request is being handled, a second stream whose Content-Type can't be decoded gets a 400 of
+    // its own. The connection stays open and the first request is still answered.
+    var firstStarted = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var handlerCalls = new AtomicInteger();
+    HTTPHandler handler = (_, res) -> {
+      handlerCalls.incrementAndGet();
+      firstStarted.countDown();
+      release.await();
+      res.setStatus(200);
+    };
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+      var in = sock.getInputStream();
+
+      // The first request reaches the handler and waits there.
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, hpackWith(List.of()));
+      out.flush();
+      assertTrue(firstStarted.await(5, TimeUnit.SECONDS));
+
+      // The second stream is answered with a 400 and no handler call.
+      byte[] block = hpackWith(List.of(new HPACKDynamicTable.HeaderField("content-type", "text/plain; charset=%zz")));
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 3, block);
+      out.flush();
+      int[] header = awaitResponseHeaders(in);
+      assertEquals(header[0], 3);
+      assertEquals(header[1], 0x8C, "Expected the indexed [:status: 400] field first");
+      assertEquals(handlerCalls.get(), 1);
+
+      // The first request is answered once its handler returns.
+      release.countDown();
+      header = awaitResponseHeaders(in);
+      assertEquals(header[0], 1);
+      assertEquals(header[1], 0x88, "Expected the indexed [:status: 200] field first");
+    }
+  }
+
+  @Test
+  public void header_failure_of_any_kind_is_returned_to_the_caller() {
+    // Use case: A failure other than a bad request while a header is applied is returned like one, not thrown, so that
+    // the thread reading the connection's frames survives it.
+    var failure = new IllegalStateException("Not a bad request");
+    var request = new HTTPRequest() {
+      @Override
+      public void addHeader(String name, String value) {
+        throw failure;
+      }
+    };
+
+    assertSame(HTTP2Tools.populateRequest(request, List.of(new HPACKDynamicTable.HeaderField("accept", "text/plain"))), failure);
   }
 
   @Test

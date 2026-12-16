@@ -440,6 +440,55 @@ public class HTTP11SocketTest extends BaseSocketTest {
         """);
   }
 
+  @DataProvider
+  public Object[][] contentTypesWithOddParameters() {
+    return new Object[][]{
+        // An empty parameter, which RFC 9110 section 5.6.6 allows.
+        {"text/plain;;charset=UTF-8"},
+        // An extended parameter that ends before its value.
+        {"text/plain; a*'"},
+        // A quote that is never closed.
+        {"text/plain; a=\""},
+    };
+  }
+
+  @Test(dataProvider = "contentTypesWithOddParameters")
+  public void content_type_with_odd_parameter(String contentType) throws Exception {
+    // Use case: A Content-Type with an empty or malformed parameter is served, and the connection stays open.
+    withRequest("""
+        POST / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Type: {contentType}\r
+        Content-Length: {contentLength}\r
+        \r
+        {body}""".replace("{contentType}", contentType)
+    ).expectResponse("""
+        HTTP/1.1 200 \r
+        connection: keep-alive\r
+        content-length: 0\r
+        \r
+        """);
+  }
+
+  @Test
+  public void content_type_with_percent_sign_in_charset() throws Exception {
+    // Use case: A percent sign in a Content-Type parameter is not an escape, so a charset that holds one is an unknown
+    // charset and gets the same 400.
+    withRequest("""
+        POST / HTTP/1.1\r
+        Host: cyberdyne-systems.com\r
+        Content-Type: text/plain; charset=%zz\r
+        Content-Length: {contentLength}\r
+        \r
+        {body}"""
+    ).expectResponse("""
+        HTTP/1.1 400 \r
+        connection: close\r
+        content-length: 0\r
+        \r
+        """);
+  }
+
   @Test
   public void content_type_with_unknown_charset() throws Exception {
     // Use case: A Content-Type with an unknown charset gets a 400 and the connection is closed.

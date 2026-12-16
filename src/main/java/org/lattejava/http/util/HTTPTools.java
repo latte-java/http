@@ -451,7 +451,8 @@ public final class HTTPTools {
       if (!inQuote && c == ';') {
         if (headerValue == null) {
           headerValue = new String(chars, start, i - start);
-        } else {
+        } else if (start != -1) {
+          // RFC 9110 section 5.6.6 allows an empty parameter between two semicolons, and there is nothing to parse.
           if (parameters == null) {
             parameters = new HashMap<>();
           }
@@ -788,6 +789,11 @@ public final class HTTPTools {
    * - Accept: text/html; q=0.9, application/xhtml+xml; q=0.8 - parses the `q` parameters
    * - Content-Type: text/html; charset=UTF-8 - parses `charset`
    * </pre>
+   * <p>
+   * Only the extended form of RFC 8187 ({@code name*=charset'language'value}) is percent-decoded. Every other value is
+   * taken as written, so a percent sign in a file name stays a percent sign. A malformed parameter never fails the
+   * header: an extended value that can't be decoded is ignored, as RFC 8187 section 3.2.1 allows, and a value with a
+   * quote that is never closed ends where the parameter does.
    *
    * @param chars      The character array from the header value.
    * @param start      The start index that starts the parameters.
@@ -806,7 +812,7 @@ public final class HTTPTools {
       } else if (name == null && chars[i] == '=') {
         name = HTTPTools.asciiLowerCase(new String(chars, start, i - start));
         start = i + 1;
-      } else if (name != null && encoded && charset == null && chars[i] == '\'') {
+      } else if (name != null && encoded && charset == null && chars[i] == '\'' && i >= start) {
         String charsetName = new String(chars, start, i - start);
         try {
           charset = Charset.forName(charsetName);
@@ -833,12 +839,18 @@ public final class HTTPTools {
       start++;
     }
 
-    if (chars[end - 1] == '"') {
+    if (end > start && chars[end - 1] == '"') {
       end--;
     }
 
-    String encodedValue = new String(chars, start, end - start);
-    String value = URLDecoder.decode(encodedValue, Objects.requireNonNullElse(charset, StandardCharsets.UTF_8));
+    String value = new String(chars, start, end - start);
+    if (encoded) {
+      try {
+        value = URLDecoder.decode(value, Objects.requireNonNullElse(charset, StandardCharsets.UTF_8));
+      } catch (IllegalArgumentException e) {
+        return;
+      }
+    }
 
     if (name == null) {
       name = value;

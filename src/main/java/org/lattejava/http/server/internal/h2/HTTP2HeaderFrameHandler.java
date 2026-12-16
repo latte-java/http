@@ -134,7 +134,7 @@ public class HTTP2HeaderFrameHandler {
     HTTPRequest request = new HTTPRequest(context, configuration.getContextPath(),
         listener.getCertificate() != null ? "https" : "http", listener.getPort(),
         socket.getInetAddress().getHostAddress());
-    HTTPProcessingException rejection = HTTP2Tools.populateRequest(request, fields);
+    RuntimeException rejection = HTTP2Tools.populateRequest(request, fields);
     stream.setRequest(request);
 
     // §8.1.2.6: track declared content-length for DATA frame validation.

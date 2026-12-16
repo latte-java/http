@@ -182,13 +182,16 @@ public final class HTTP2Tools {
    * Applies decoded header fields to a request. A header value the request can't decode (e.g. a {@code Content-Type}
    * with an unknown charset) does not stop the remaining fields from being applied, so the caller still has a complete
    * request to answer with an error response.
+   * <p>
+   * Every failure is returned, including one that isn't a {@link BadRequestException}. This runs on the thread that
+   * reads frames for the whole connection, and a failure thrown from here would end every stream on it.
    *
    * @param req    The request to populate.
    * @param fields The decoded header fields.
    * @return The first header decoding failure, or null if every field was applied cleanly.
    */
-  public static BadRequestException populateRequest(HTTPRequest req, List<HPACKDynamicTable.HeaderField> fields) {
-    BadRequestException rejection = null;
+  public static RuntimeException populateRequest(HTTPRequest req, List<HPACKDynamicTable.HeaderField> fields) {
+    RuntimeException rejection = null;
     req.setProtocol("HTTP/2.0");
     for (var field : fields) {
       String name = field.name();
@@ -202,7 +205,7 @@ public final class HTTP2Tools {
           case ":authority" -> req.addHeader("Host", value);
           default -> req.addHeader(name, value);
         }
-      } catch (BadRequestException e) {
+      } catch (RuntimeException e) {
         if (rejection == null) {
           rejection = e;
         }
