@@ -73,8 +73,7 @@ public class HTTPInputStream extends InputStream {
 
   private InputStream framedDelegate;
 
-  // The failure that stopped initialize() part way through. The decoders it was building may be missing, so a later
-  // read would return the body as it arrived. Every later read throws this again instead.
+  // Set when initialize() fails. Every later read throws it again, because the decoders may not have been built.
   private Exception initializeFailure;
 
   private boolean initialized;
@@ -347,7 +346,6 @@ public class HTTPInputStream extends InputStream {
       }
 
       // If we have a fixed length request that is reporting a contentLength larger than the configured maximum, fail early.
-      // - Do this last so if anyone downstream wants to read from the InputStream it would work.
       // - Note that it is possible that the body is compressed which would mean the contentLength represents the compressed value.
       //   But when we decompress the bytes the result will be larger than the reported contentLength, so we can safely throw this exception.
       if (contentLength != null && maximumContentLength != -1 && contentLength > maximumContentLength) {
