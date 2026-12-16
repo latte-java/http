@@ -273,7 +273,7 @@ public interface Configurable<T extends Configurable<T>> {
   /**
    * Sets the maximum number of bytes the server will allow worker threads to drain after calling the request handler.
    * If the request handler does not read all the bytes, and this limit is exceeded the connection will be closed.
-   * Defaults to 128 Kilobytes bytes.
+   * Defaults to 256 Kilobytes.
    *
    * @param maxBytesToDrain The maximum number of bytes to drain from the InputStream if the request handler did not
    *                        read all the available bytes.
