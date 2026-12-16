@@ -57,6 +57,61 @@ public class HTTP2SecurityTest extends BaseHTTP2RawTest {
     }
   }
 
+  @Test(dataProvider = "continuationFrameLimits")
+  public void empty_continuation_flood_triggers_goaway_at_boundary(Integer maxRequestHeaderSize, int limit)
+      throws Exception {
+    // Use case: A request whose header block is spread over as many CONTINUATION frames as the request header size
+    // allows is served. One empty frame more closes the connection with GOAWAY(ENHANCE_YOUR_CALM), and that request
+    // never reaches the handler.
+    var handlerCalls = new AtomicInteger();
+    HTTPHandler handler = (_, res) -> {
+      handlerCalls.incrementAndGet();
+      res.setStatus(200);
+    };
+    var server = makeServer("http", handler, sniffListener());
+    if (maxRequestHeaderSize != null) {
+      server.configuration().withMaxRequestHeaderSize(maxRequestHeaderSize);
+    }
+
+    try (var ignored = server.start()) {
+      // A block that ends on the last frame the limit allows is served.
+      try (var sock = openH2CConnection(server.getActualPort())) {
+        sock.setSoTimeout(5000);
+        var out = sock.getOutputStream();
+        writeFrame(out, 0x1 /* HEADERS */, 0x1 /* END_STREAM */, 1, MINIMAL_HPACK_GET);
+        for (int i = 1; i <= limit; i++) {
+          writeFrameHeader(out, 0, 0x9 /* CONTINUATION */, i == limit ? 0x4 /* END_HEADERS */ : 0, 1);
+        }
+        out.flush();
+        assertEquals(readUntilResponseHeaders(sock.getInputStream()), 1);
+        assertEquals(handlerCalls.get(), 1);
+      }
+
+      // A block that is still open one frame past the limit ends the connection.
+      try (var sock = openH2CConnection(server.getActualPort())) {
+        sock.setSoTimeout(5000);
+        var out = sock.getOutputStream();
+        writeFrame(out, 0x1 /* HEADERS */, 0x1 /* END_STREAM */, 1, MINIMAL_HPACK_GET);
+        for (int i = 1; i <= limit + 1; i++) {
+          writeFrameHeader(out, 0, 0x9 /* CONTINUATION */, 0, 1);
+        }
+        out.flush();
+        assertEquals(readGoaway(sock.getInputStream())[1], HTTP2ErrorCode.ENHANCE_YOUR_CALM.value);
+        assertEquals(handlerCalls.get(), 1);
+      }
+    }
+  }
+
+  @DataProvider
+  public Object[][] continuationFrameLimits() {
+    return new Object[][]{
+        // The request header size, or null for the server's default, and the CONTINUATION frames it allows
+        {null, 16},
+        {2048, 8},
+        {512 * 1024, 40}
+    };
+  }
+
   /**
    * RFC 7541 §2.1 — HPACK index 0 is invalid. RFC 9113 §4.3 — HPACK malformations are connection errors with code
    * COMPRESSION_ERROR. Locks in the specific error-code mapping; the Task 3 "any GOAWAY" safety net stays in place as a

@@ -20,6 +20,8 @@ public class HTTP2FrameReader {
 
   private final InputStream in;
 
+  private final int maxContinuationFrames;
+
   private final int maxHeaderListSize;
 
   private volatile long frameStartInstant;
@@ -28,6 +30,9 @@ public class HTTP2FrameReader {
     this.in = in;
     this.buffer = buffer;
     this.maxHeaderListSize = maxHeaderListSize;
+    // A header block of the largest size allowed, sent in frames of the smallest SETTINGS_MAX_FRAME_SIZE (RFC 9113
+    // §6.5.2), fits in the first term. The rest allows for a sender that splits a block before its frames are full.
+    this.maxContinuationFrames = maxHeaderListSize / 16_384 + 8;
   }
 
   private static byte[] copyOf(byte[] src, int len) {
@@ -81,12 +86,19 @@ public class HTTP2FrameReader {
     @SuppressWarnings("resource")
     FastByteArrayOutputStream accumulator = new FastByteArrayOutputStream(headers.data().length * 2, headers.data().length);
     accumulator.write(headers.data());
+    int continuationFrames = 0;
     while (true) {
       HTTP2Frame next = readRawFrame();
       if (!(next instanceof ContinuationFrame(int streamId, int flags, byte[] headerBlockFragment)) ||
           streamId != headers.streamId()) {
         throw new ProtocolException("Frame [" + next.getClass().getSimpleName() + "] on stream [" + next.streamId() +
             "] interleaved in the header block of stream [" + headers.streamId() + "]");
+      }
+
+      // An empty CONTINUATION frame adds nothing to the size checked below, so the frames of a block are counted too
+      // (RFC 9113 §10.5).
+      if (++continuationFrames > maxContinuationFrames) {
+        throw new HeaderListSizeException("Header block exceeds [" + maxContinuationFrames + "] CONTINUATION frames");
       }
 
       accumulator.write(headerBlockFragment);
@@ -239,8 +251,9 @@ public class HTTP2FrameReader {
 
   /**
    * Thrown when a cumulative header block exceeds the advertised SETTINGS_MAX_HEADER_LIST_SIZE while being assembled
-   * (CVE-2024-27316 guard), or by {@link HPACKDecoder} when the decoded header list exceeds it. The connection handler
-   * must respond with GOAWAY(ENHANCE_YOUR_CALM).
+   * (CVE-2024-27316 guard) or is spread over more CONTINUATION frames than a block of that size needs, or by
+   * {@link HPACKDecoder} when the decoded header list exceeds it. The connection handler must respond with
+   * GOAWAY(ENHANCE_YOUR_CALM).
    */
   public static class HeaderListSizeException extends IOException {
     public HeaderListSizeException(String message) {
