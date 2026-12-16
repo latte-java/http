@@ -1027,6 +1027,38 @@ public class HTTP2RawFrameTest extends BaseHTTP2RawTest {
     }
   }
 
+  @DataProvider
+  public Object[][] huffmanValuesWithHighBytes() {
+    // The RFC 7541 Appendix B encodings of a short string that ends in byte 0xF9 and of one that ends in byte 0xFF.
+    return new Object[][]{
+        {new byte[]{0x3F, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, 0x7F}},
+        {new byte[]{0x3F, (byte) 0xFF, (byte) 0xFF, (byte) 0xDD}},
+    };
+  }
+
+  @Test(dataProvider = "huffmanValuesWithHighBytes")
+  public void header_value_huffman_coded_with_high_byte_is_served(byte[] huffman) throws Exception {
+    // Use case: A request with a Huffman-coded header value that holds one of the two longest-coded byte values is
+    // answered by the handler. It is a valid encoding, not a compression error.
+    HTTPHandler handler = (_, res) -> res.setStatus(200);
+    try (var server = makeServer("http", handler, sniffListener()).start();
+         var sock = openH2CConnection(server.getActualPort())) {
+      sock.setSoTimeout(5000);
+      var out = sock.getOutputStream();
+
+      // The request, plus one literal field without indexing whose value is the Huffman string.
+      var block = new ByteArrayOutputStream();
+      block.writeBytes(MINIMAL_HPACK_GET);
+      block.writeBytes(new byte[]{0x00, 0x01, 'x', (byte) (0x80 | huffman.length)});
+      block.writeBytes(huffman);
+      writeFrame(out, 0x1 /* HEADERS */, 0x4 | 0x1 /* END_HEADERS | END_STREAM */, 1, block.toByteArray());
+      out.flush();
+
+      byte[] responseBlock = awaitFrame(sock.getInputStream(), 0x1 /* HEADERS */, 0x4 /* END_HEADERS */);
+      assertEquals(responseBlock[0], (byte) 0x88, "Expected the indexed [:status: 200] field first");
+    }
+  }
+
   /**
    * CVE-2024-27316 guard — cumulative HEADERS+CONTINUATION fragments beyond maxHeaderListSize (derived from
    * maxRequestHeaderSize) must produce GOAWAY(ENHANCE_YOUR_CALM=0xb) without buffering the rest of the block.
