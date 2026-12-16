@@ -152,6 +152,48 @@ public class ChunkedTest extends BaseTest {
     }
   }
 
+  @DataProvider
+  public Object[][] invalidChunkSizes() {
+    return new Object[][]{
+        // What is wrong with the chunk size, the body, whether the handler reads the body
+        {"longer than the parser accepts", "FFFFFFFFFFFFFFFF0\r\nhello\r\n0\r\n\r\n", true},
+        {"longer than the parser accepts, body not read", "FFFFFFFFFFFFFFFF0\r\nhello\r\n0\r\n\r\n", false},
+        {"missing", "\r\nhello\r\n0\r\n\r\n", true},
+        {"larger than the configured maximum", "400\r\n" + "x".repeat(1024) + "\r\n0\r\n\r\n", true}
+    };
+  }
+
+  @Test(dataProvider = "invalidChunkSizes")
+  public void chunkedRequest_invalidChunkSize(String what, String body, boolean readBody) throws Exception {
+    // Use case: An invalid chunk size in a request body is the client's error: a handler that reads the body is
+    // answered with a bad request and one that doesn't keeps its response. Either way the connection closes, the
+    // request is counted as a bad request and no unexpected failure is reported.
+    HTTPHandler handler = (req, res) -> {
+      if (readBody) {
+        req.getInputStream().readAllBytes();
+      }
+      res.setStatus(200);
+    };
+
+    var instrumenter = new ThreadSafeCountingInstrumenter();
+    var reported = new CopyOnWriteArrayList<Throwable>();
+    var server = makeServer("http", handler, instrumenter).withSendDateHeader(false)
+                                                           .withHTTP1(h1 -> h1.withMaxRequestChunkSize(512))
+                                                           .withUnexpectedExceptionHandler(context -> reported.add(context.getThrowable()));
+    String request = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n" + body;
+    try (var ignore = server.start(); var socket = makeClientSocket("http")) {
+      socket.setSoTimeout(10_000);
+
+      // The server closes the connection, so the response is everything it sent.
+      String status = readBody ? "400" : "200";
+      String connection = readBody ? "close" : "keep-alive";
+      assertEquals(sendAndReadUntilClose(socket, request), "HTTP/1.1 " + status + " \r\nconnection: " + connection + "\r\ncontent-length: 0\r\n\r\n", what);
+    }
+
+    assertEquals(instrumenter.getBadRequests(), 1, what);
+    assertEquals(reported, List.of(), what);
+  }
+
   @Test(dataProvider = "schemes")
   public void chunkedResponse(String scheme) throws Exception {
     HTTPHandler handler = (_, res) -> {
