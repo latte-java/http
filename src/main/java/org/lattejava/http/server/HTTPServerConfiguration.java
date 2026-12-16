@@ -190,7 +190,7 @@ public class HTTPServerConfiguration implements Configurable<HTTPServerConfigura
    * length only needs to be large enough to buffer the incoming requests as fast as we can accept them and hand them to
    * a worker.
    *
-   * @return The maximum number of pending socket connections per HTTP listener. Defaults to 250.
+   * @return The maximum number of pending socket connections per HTTP listener. Defaults to 4096.
    */
   public int getMaxPendingSocketConnections() {
     return maxPendingSocketConnections;

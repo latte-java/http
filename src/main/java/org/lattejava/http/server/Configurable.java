@@ -192,7 +192,7 @@ public interface Configurable<T extends Configurable<T>> {
    * length only needs to be large enough to buffer the incoming requests as fast as we can accept them and hand them to
    * a worker.
    * <p>
-   * Defaults to 200.
+   * Defaults to 4096.
    *
    * @return This.
    */
