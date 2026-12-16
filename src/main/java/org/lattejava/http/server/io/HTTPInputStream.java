@@ -17,6 +17,7 @@ package org.lattejava.http.server.io;
 
 import java.io.*;
 import java.lang.System.Logger.Level;
+import java.net.SocketException;
 import java.util.*;
 import java.util.zip.*;
 
@@ -132,8 +133,8 @@ public class HTTPInputStream extends InputStream {
 
   /**
    * @return {@code true} once a read has failed because the request body ended before all of it arrived: the client
-   *     closed the connection part way through a fixed length body, or the HTTP/2 stream was reset. Safe to call from
-   *     another thread.
+   *     closed the connection part way through a fixed length body, the connection was reset or closed while the body
+   *     was being read, or the HTTP/2 stream was reset. Safe to call from another thread.
    */
   public boolean isTruncated() {
     return truncated;
@@ -176,9 +177,9 @@ public class HTTPInputStream extends InputStream {
       int skipped;
       try {
         skipped = framedDelegate.read(skipBuffer);
-      } catch (EOFException e) {
-        // The body stopped before all of it arrived. The connection reads this to close without a response and not
-        // report a server error.
+      } catch (EOFException | SocketException e) {
+        // The body stopped before all of it arrived, or the connection was reset or closed. The connection reads this
+        // to close without a response and not report a server error.
         truncated = true;
         throw e;
       }
@@ -244,6 +245,10 @@ public class HTTPInputStream extends InputStream {
       }
 
       // Otherwise the body itself stopped before all of it arrived.
+      truncated = true;
+      throw e;
+    } catch (SocketException e) {
+      // The connection was reset or closed part way through the body.
       truncated = true;
       throw e;
     }

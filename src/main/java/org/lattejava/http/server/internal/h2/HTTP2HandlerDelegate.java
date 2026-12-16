@@ -127,7 +127,7 @@ public class HTTP2HandlerDelegate implements Runnable {
       // arrive wrapped, as HTTPRequest.getBodyBytes() wraps it. Anything else is the handler's own failure and is
       // reported, so that a client that left doesn't hide it.
       boolean ended = stream.sendWindow().isClosed() || writer.isClosed();
-      if (e instanceof IOException || (ended && causedByIO(e))) {
+      if (e instanceof IOException || (ended && ExceptionTools.causedBy(e, IOException.class))) {
         logger.log(Level.DEBUG, MessageFormat.format("h2 handler IO exception on stream [{0}]", stream.streamId()), e);
         sendError(HTTPValues.Status.InternalServerError);
       } else {
@@ -138,24 +138,6 @@ public class HTTP2HandlerDelegate implements Runnable {
       request.getMultiPartStreamProcessor().deleteTemporaryFiles();
       handlerThreads.remove(self);
     }
-  }
-
-  /**
-   * @param e The failure that ended the handler.
-   * @return True if the failure is an IO failure or wraps one.
-   */
-  private boolean causedByIO(Throwable e) {
-    // The depth limit guards against a cause chain that loops.
-    Throwable cause = e;
-    for (int depth = 0; cause != null && depth < 16; depth++) {
-      if (cause instanceof IOException) {
-        return true;
-      }
-
-      cause = cause.getCause();
-    }
-
-    return false;
   }
 
   /**

@@ -189,12 +189,23 @@ public class HTTP2HandlerExceptionTest extends BaseHTTP2RawTest {
     }
   }
 
-  @Test
-  public void ioException_respondsWithoutExceptionHandler() throws Exception {
-    // Use case: A handler that throws an IO exception is answered with a server error. IO exceptions are expected, so
-    // the unexpected exception handler isn't called and can't change the status, as on HTTP/1.1.
+  @DataProvider
+  public Object[][] ioFailures() {
+    // The IO failure the handler lets propagate: a plain one, and the types a failed read or write on a socket throws.
+    return new Object[][]{
+        {new IOException("Bad read")},
+        {new SocketException("Connection reset")},
+        {new ConnectException("Connection refused")},
+        {new SocketTimeoutException("Read timed out")}
+    };
+  }
+
+  @Test(dataProvider = "ioFailures")
+  public void ioException_respondsWithoutExceptionHandler(IOException thrown) throws Exception {
+    // Use case: A handler that throws an IO exception of any type is answered with a server error. IO exceptions are
+    // expected, so the unexpected exception handler isn't called and can't change the status, as on HTTP/1.1.
     HTTPHandler handler = (_, _) -> {
-      throw new IOException("Bad read");
+      throw thrown;
     };
 
     var called = new AtomicBoolean();
