@@ -192,9 +192,7 @@ public class HTTP2HeaderFrameHandler {
       instrumenter.acceptedRequest();
     }
 
-    // A Content-Encoding the server can't decode is not a malformed message either. The request is answered with a 415
-    // by its handler thread without calling the handler, whether or not a body follows. The check is shared with
-    // HTTP/1.1, where a header value that can't be decoded is also reported first.
+    // A Content-Encoding the server can't decode gets a 415 from the handler thread. A header decoding failure wins.
     if (rejection == null) {
       String unsupportedContentEncoding = HTTPRequestValidator.findUnsupportedContentEncoding(request);
       if (unsupportedContentEncoding != null) {
@@ -281,10 +279,7 @@ public class HTTP2HeaderFrameHandler {
     return HTTP2Result.OK;
   }
 
-  /**
-   * Carries the 415 for a request whose Content-Encoding names a coding the server can't decode. The stream's handler
-   * thread turns it into the error response, so it never reaches the handler or any other code outside the server.
-   */
+  /** The 415 for a request whose Content-Encoding names a coding the server can't decode. */
   private static class UnsupportedContentEncodingException extends HTTPProcessingException {
     private UnsupportedContentEncodingException(String contentEncoding) {
       super(HTTPValues.Status.UnsupportedMediaType, "Unsupported Media Type", "The Content-Encoding [" + contentEncoding + "] is not supported.");

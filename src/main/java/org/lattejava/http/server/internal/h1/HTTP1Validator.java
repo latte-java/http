@@ -128,7 +128,6 @@ public final class HTTP1Validator {
 
     // Validate Content-Encoding, we currently support deflate and gzip.
     // - If we see anything else we should fail, we will be unable to handle the request.
-    // - The check is shared with HTTP/2 so that both protocols accept the same content codings.
     String unsupportedContentEncoding = HTTPRequestValidator.findUnsupportedContentEncoding(request);
     if (unsupportedContentEncoding != null) {
       logger.log(Level.DEBUG, "Invalid request. The Content-Encoding header contains an un-supported value. [{0}]", unsupportedContentEncoding);

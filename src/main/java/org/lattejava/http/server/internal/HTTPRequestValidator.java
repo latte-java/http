@@ -14,9 +14,7 @@ public final class HTTPRequestValidator {
   }
 
   /**
-   * Finds a content coding the server can't decode. The server decodes {@code gzip} and {@code deflate}, and a request
-   * that names any other coding is answered with a {@code 415 Unsupported Media Type} without calling the handler,
-   * whether or not it has a body.
+   * Finds a content coding the server can't decode. The server decodes {@code gzip} and {@code deflate}.
    *
    * @param request The request to check.
    * @return The first content coding of the request that the server can't decode, or {@code null} if it can decode
