@@ -177,13 +177,9 @@ public class HTTPInputStream extends InputStream {
       int skipped;
       try {
         skipped = framedDelegate.read(skipBuffer);
-      } catch (EOFException e) {
-        // The body stopped before all of it arrived. The connection reads this to close without a response and not
-        // report a server error.
-        truncated = true;
-        throw e;
-      } catch (SocketException e) {
-        // The connection was reset or closed with part of the body still to come, which is recorded the same way.
+      } catch (EOFException | SocketException e) {
+        // The body stopped before all of it arrived, or the connection was reset or closed. The connection reads this
+        // to close without a response and not report a server error.
         truncated = true;
         throw e;
       }
@@ -252,7 +248,7 @@ public class HTTPInputStream extends InputStream {
       truncated = true;
       throw e;
     } catch (SocketException e) {
-      // The connection was reset or closed with part of the body still to come. The rest of it will never arrive.
+      // The connection was reset or closed part way through the body.
       truncated = true;
       throw e;
     }

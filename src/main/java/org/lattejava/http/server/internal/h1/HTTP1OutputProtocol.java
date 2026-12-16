@@ -25,8 +25,7 @@ public class HTTP1OutputProtocol implements HTTPOutputProtocol {
   private final HTTPResponse response;
   private final ServerToSocketOutputStream serverToSocket;
   private ChunkedOutputStream chunkedSink;
-  // Read by the connection after the handler fails, to tell a client that has left from a failure of the handler's own.
-  private volatile boolean writeFailed;
+  private boolean writeFailed;
   private boolean wroteToClient;
 
   public HTTP1OutputProtocol(HTTPRequest request, HTTPResponse response, OutputStream socketOut, HTTPBuffers buffers,
@@ -167,8 +166,7 @@ public class HTTP1OutputProtocol implements HTTPOutputProtocol {
   }
 
   /**
-   * @return {@code true} once a write of the response to the socket has failed, which means the connection was reset or
-   *     closed. Safe to call from another thread.
+   * @return {@code true} once a write of the response to the socket has failed.
    */
   public boolean writeFailed() {
     return writeFailed;

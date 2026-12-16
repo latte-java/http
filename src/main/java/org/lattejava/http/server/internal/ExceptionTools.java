@@ -5,8 +5,7 @@
 package org.lattejava.http.server.internal;
 
 /**
- * Tools for the failures that end a request, shared by the HTTP/1.1 and HTTP/2 connections so that both look through
- * wrapping exceptions the same way.
+ * Tools for inspecting exceptions.
  */
 public final class ExceptionTools {
   private ExceptionTools() {

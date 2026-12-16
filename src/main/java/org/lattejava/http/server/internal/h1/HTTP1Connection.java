@@ -215,9 +215,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
           configuration.getHandler().handle(request, response);
           logger.log(Level.TRACE, "[{0}] Handler completed successfully", Thread.currentThread().threadId());
         } catch (SocketException | SocketTimeoutException e) {
-          // The handler's own IO throws these as well, for example a backend that refuses the connection or doesn't
-          // answer in time, so from the handler they are an IO failure like any other. The catches for them below are
-          // for this connection's own socket outside the handler.
+          // From the handler these are IO failures like any other. The outer catches are for this connection's socket.
           closeSocketOnIOException(protocol, response, e);
           return;
         } finally {
@@ -319,9 +317,7 @@ public class HTTP1Connection extends BaseHTTPConnection {
     } catch (IOException e) {
       closeSocketOnIOException(protocol, response, e);
     } catch (Throwable e) {
-      // HTTPRequest.getBodyBytes() and getFormData() wrap the failed read in a BodyException, and a handler that reads
-      // or writes inside a lambda has to wrap the failure in an unchecked exception, so a client that has left also
-      // arrives here.
+      // A failed read or write on the connection also arrives here, wrapped by getBodyBytes() or by the handler.
       if (clientGone(protocol, e)) {
         closeSocketOnClientGone(e);
         return;
@@ -388,15 +384,10 @@ public class HTTP1Connection extends BaseHTTPConnection {
   }
 
   /**
-   * Tells a failed read or write on this connection, which is what a client that has left causes, apart from a failure
-   * of the handler's own. The body stream or the output protocol has to have recorded the failure, because the
-   * handler's own I/O throws the same exceptions while the client is still waiting for an answer. The failure may
-   * arrive wrapped, and it must be an IO failure or wrap one, because a handler can fail for its own reasons after the
-   * client has left, and that failure is still reported.
-   *
    * @param protocol The output protocol of the current request, or null if the connection failed before it had one.
    * @param e        The failure that ended the request.
-   * @return True if the failure is a read or write that failed because the connection was reset or closed.
+   * @return True if the failure is or wraps an IO failure and the body stream or the output protocol recorded a failed
+   *     read or write on this connection. The handler's own IO throws the same types, so the type alone doesn't say.
    */
   private boolean clientGone(HTTP1OutputProtocol protocol, Throwable e) {
     return truncatedRequestBody(e) ||
@@ -404,9 +395,8 @@ public class HTTP1Connection extends BaseHTTPConnection {
   }
 
   /**
-   * A read or write on the connection failed while the request was being handled: the client closed or reset the
-   * connection, or the server closed it. There is no one to answer and it isn't a server error, so close without
-   * writing a response.
+   * A read or write on the connection failed while the request was being handled. There is no one to answer, so close
+   * without writing a response.
    */
   private void closeSocketOnClientGone(Throwable e) {
     logger.log(Level.DEBUG, MessageFormat.format("[{0}] Closing socket. A read or write on the connection failed while the request was being handled.", Thread.currentThread().threadId()), e);
@@ -443,7 +433,6 @@ public class HTTP1Connection extends BaseHTTPConnection {
   }
 
   private void closeSocketOnIOException(HTTP1OutputProtocol protocol, HTTPResponse response, IOException e) {
-    // A handler may rethrow the failed read or write wrapped in an IO exception of its own, so it also arrives here.
     if (clientGone(protocol, e)) {
       closeSocketOnClientGone(e);
     } else {
@@ -555,14 +544,9 @@ public class HTTP1Connection extends BaseHTTPConnection {
   }
 
   /**
-   * Tells a request body that stopped arriving apart from a server error: the client closed the connection before
-   * sending all of it, or the connection was reset or closed while it was being read. The body stream has to say it was
-   * truncated, because the handler's own I/O can throw an {@link EOFException} or a {@link SocketException} that is a
-   * server error. The failure must also be one of those or wrap one, because a handler can fail for its own reasons on
-   * a request whose body happened to be truncated, and that failure is still reported.
-   *
    * @param e The failure that ended the request.
-   * @return True if the failure is the read of a request body that did not arrive in full.
+   * @return True if the body stream says the body stopped arriving and the failure is or wraps the
+   *     {@link EOFException} or {@link SocketException} that causes.
    */
   private boolean truncatedRequestBody(Throwable e) {
     HTTPInputStream body = bodyInputStream;
