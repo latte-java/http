@@ -29,13 +29,13 @@ SCRIPT_DIR="$(cd -P "$(dirname "${SOURCE}")" >/dev/null && pwd)"
 
 RESULTS_DIR="${SCRIPT_DIR}/results"
 README="${SCRIPT_DIR}/../README.md"
-BENCHMARKS_DOC="${SCRIPT_DIR}/../docs/BENCHMARKS.md"
+BENCHMARKS_DOC="${SCRIPT_DIR}/BENCHMARKS.md"
 
-# Find the latest results file
-LATEST="$(ls -t "${RESULTS_DIR}"/*.json 2>/dev/null | head -1)"
+# The results file to publish: the argument, or the last run's results/latest.json.
+LATEST="${1:-${RESULTS_DIR}/latest.json}"
 
-if [[ -z "${LATEST}" ]]; then
-  echo "ERROR: No results files found in ${RESULTS_DIR}/"
+if [[ ! -f "${LATEST}" ]]; then
+  echo "ERROR: ${LATEST} not found. Run ./run-benchmarks.sh first or pass a results file."
   exit 1
 fi
 
@@ -49,6 +49,13 @@ JAVA_VERSION="$(jq -r '.system.javaVersion' "${LATEST}")"
 MACHINE_MODEL="$(jq -r '.system.machineModel // "unknown"' "${LATEST}")"
 OS_VERSION="$(jq -r '.system.osVersion // ""' "${LATEST}")"
 DATE_FORMATTED="$(echo "${TIMESTAMP}" | cut -d'T' -f1)"
+# Commit and cooldown, for the run-condition lines in BENCHMARKS.md. Results files from before these fields leave them out.
+RUN_NOTES="$(jq -r '
+  (if .git then "_Commit: \(.git.commit)\(if .git.dirty then " (uncommitted changes)" else "" end)._" else empty end),
+  (if .cooldown then "_Cooldown: each server started at or below \(.cooldown.limitC) °C ("
+    + ([.cooldown.servers[] | "\(.server) \(.startC // "?") °C" + (if .waitedS >= 15 then " after \(.waitedS) s" else "" end)]
+       | join(", ")) + ")._" else empty end)
+' "${LATEST}")"
 
 MACHINE_LINE=""
 if [[ "${MACHINE_MODEL}" != "unknown" && -n "${MACHINE_MODEL}" ]]; then
@@ -251,6 +258,9 @@ if [[ "${HAS_H1_DATA}" == "true" ]]; then
     if [[ -n "${LATTE_VERSION:-}" ]]; then
       echo "_Latte http: ${LATTE_VERSION}._"
     fi
+    if [[ -n "${RUN_NOTES}" ]]; then
+      echo "${RUN_NOTES}"
+    fi
     echo ""
     echo "To reproduce:"
     echo '```bash'
@@ -260,12 +270,12 @@ if [[ "${HAS_H1_DATA}" == "true" ]]; then
     else
       echo "./run-benchmarks.sh --scenarios ${H1_SCENARIO}"
     fi
-    echo "./update-readme.sh"
+    echo "./update-benchmarks.sh"
     echo '```'
   } > "${H1_FILE}"
 
   inject_section "<!-- H1-BENCHMARK-START -->" "<!-- H1-BENCHMARK-END -->" "${H1_FILE}" "${BENCHMARKS_DOC}"
-  echo "docs/BENCHMARKS.md HTTP/1.1 section updated."
+  echo "benchmarks/BENCHMARKS.md HTTP/1.1 section updated."
 else
   echo "No HTTP/1.1 wrk results found — skipping H1 section update."
 fi
@@ -341,23 +351,26 @@ if [[ "${ANY_H2}" == "true" ]]; then
     if [[ -n "${LATTE_VERSION:-}" ]]; then
       echo "_Latte http: ${LATTE_VERSION}._"
     fi
+    if [[ -n "${RUN_NOTES}" ]]; then
+      echo "${RUN_NOTES}"
+    fi
     echo ""
     echo "To reproduce (requires \`brew install nghttp2\`):"
     echo '```bash'
     echo "cd benchmarks"
     echo "./run-benchmarks.sh --scenarios h2-hello,h2-high-stream-concurrency,h2-high-connection-concurrency,h2-compute,h2-io,h2-stream,h2-large-response,h2-tls-hello,h2-tls-high-stream-concurrency"
-    echo "./update-readme.sh"
+    echo "./update-benchmarks.sh"
     echo '```'
   } > "${H2_FILE}"
 
   inject_section "<!-- H2-BENCHMARK-START -->" "<!-- H2-BENCHMARK-END -->" "${H2_FILE}" "${BENCHMARKS_DOC}"
-  echo "docs/BENCHMARKS.md HTTP/2 section updated."
+  echo "benchmarks/BENCHMARKS.md HTTP/2 section updated."
 else
   echo "No HTTP/2 h2load results found — skipping H2 section update (placeholder table preserved)."
 fi
 
 # ---------------------------------------------------------------------------
-# Build PERF-SUMMARY for top-level README.md (brief: h2-io headline + link)
+# Build the README:PERFORMANCE summary for top-level README.md (brief: h2-io headline + link)
 # ---------------------------------------------------------------------------
 
 SUMMARY_FILE="$(mktemp)"
@@ -406,7 +419,7 @@ if jq -e '.results[] | select(.scenario == "h2-io" and .tool == "h2load")' "${LA
       echo ""
     fi
 
-    echo "**See [docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for every scenario across all six servers — including HTTP/1, CPU-bound, multiplexed stream concurrency, browser-shape connection concurrency, large-response throughput, and per-scenario rationale on what each scenario was designed to expose."
+    echo "**See [benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md)** for every scenario across all six servers — including HTTP/1, CPU-bound, multiplexed stream concurrency, browser-shape connection concurrency, large-response throughput, and per-scenario rationale on what each scenario was designed to expose."
     echo ""
     printf "_Benchmark performed %s on %s, %sGB RAM%s._%s\n" \
       "${DATE_FORMATTED}" "${SYSTEM_DESC}" "${RAM_GB}" "${MACHINE_LINE}" "${OS_LINE}"
@@ -416,10 +429,10 @@ if jq -e '.results[] | select(.scenario == "h2-io" and .tool == "h2load")' "${LA
     fi
   } > "${SUMMARY_FILE}"
 
-  inject_section "<!-- PERF-SUMMARY-START -->" "<!-- PERF-SUMMARY-END -->" "${SUMMARY_FILE}" "${README}"
+  inject_section "<!-- README:PERFORMANCE:START -->" "<!-- README:PERFORMANCE:END -->" "${SUMMARY_FILE}" "${README}"
   echo "README.md performance summary updated."
 else
-  echo "No h2-io result found — skipping README PERF-SUMMARY update."
+  echo "No h2-io result found — skipping the README performance summary."
 fi
 
 echo "Done."

@@ -1,10 +1,10 @@
 # Latte HTTP — Benchmarks
 
-Auto-generated benchmark results. To regenerate, run `./benchmarks/run-benchmarks.sh` followed by `./benchmarks/update-readme.sh`. Methodology, scenario design, and per-vendor handler-implementation notes live in [`benchmarks/README.md`](../benchmarks/README.md).
+Auto-generated benchmark results. To regenerate, run `./run-benchmarks.sh --update` in `benchmarks/`, or `./update-benchmarks.sh` to publish an earlier run. Methodology, scenario design, and per-vendor handler-implementation notes live in [`README.md`](README.md).
 
 ## Methodology in one paragraph
 
-Each scenario runs against six servers — Latte (`self`), Jetty, Tomcat, Netty, Undertow (NIO/XNIO), and the JDK's built-in HttpServer (HTTP/1.1 scenarios only, as a zero-dependency baseline) — with identical wire-level load (same `wrk` or `h2load` invocation, same request shape). Numbers below are a single 30-second trial per scenario. The fair-rerun protocol runs each vendor in isolation with a machine cool-down between vendors, to remove accumulated-thermal bias from sustained multi-vendor matrices. The `benchmarks/README.md` document describes what each scenario is designed to expose and which vendor handler-implementation asymmetries are deliberate.
+Each scenario runs against six servers — Latte (`self`), Jetty, Tomcat, Netty, Undertow (NIO/XNIO), and the JDK's built-in HttpServer (HTTP/1.1 scenarios only, as a zero-dependency baseline) — with identical wire-level load (same `wrk` or `h2load` invocation, same request shape). Numbers below are a single 30-second trial per scenario. Published runs use `--cooldown`, which waits before each server until the CPU is back near its starting temperature, to remove accumulated-thermal bias from sustained multi-vendor matrices. The `benchmarks/README.md` document describes what each scenario is designed to expose and which vendor handler-implementation asymmetries are deliberate.
 
 ## How to read these tables
 
@@ -51,7 +51,7 @@ To reproduce:
 ```bash
 cd benchmarks
 ./run-benchmarks.sh --scenarios hello,high-concurrency
-./update-readme.sh
+./update-benchmarks.sh
 ```
 <!-- H1-BENCHMARK-END -->
 
@@ -181,7 +181,7 @@ To reproduce (requires `brew install nghttp2`):
 ```bash
 cd benchmarks
 ./run-benchmarks.sh --scenarios h2-hello,h2-high-stream-concurrency,h2-high-connection-concurrency,h2-compute,h2-io,h2-stream,h2-large-response,h2-tls-hello,h2-tls-high-stream-concurrency
-./update-readme.sh
+./update-benchmarks.sh
 ```
 <!-- H2-BENCHMARK-END -->
 
@@ -189,4 +189,4 @@ cd benchmarks
 
 ## Architectural context
 
-See [`docs/design/2026-05-05-HTTP2.md`](design/2026-05-05-HTTP2.md) for the dated performance-findings sections, including JFR-profile-driven CPU hotspot analysis and the current Plan F item proposing writer-thread batching for h2 DATA emission.
+See [`docs/design/2026-05-05-HTTP2.md`](../docs/design/2026-05-05-HTTP2.md) for the dated performance-findings sections, including JFR-profile-driven CPU hotspot analysis and the current Plan F item proposing writer-thread batching for h2 DATA emission.
