@@ -469,7 +469,8 @@ public class HTTP2GoawayTest extends BaseHTTP2RawTest {
         try (var probe = new Socket(InetAddress.getLoopbackAddress(), port)) {
           assertTrue(System.currentTimeMillis() < deadline, "The listener kept accepting after close()");
           Thread.sleep(10);
-        } catch (ConnectException expected) {
+        } catch (SocketException expected) {
+          // A refused connect, or a reset when the listener closes while the probe waits in its backlog.
           break;
         }
       }
