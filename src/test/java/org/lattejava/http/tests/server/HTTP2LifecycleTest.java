@@ -68,6 +68,38 @@ public class HTTP2LifecycleTest extends BaseHTTP2RawTest {
   }
 
   @Test
+  public void closedConnectionsReleaseTheirBuffers() throws Exception {
+    // Use case: An HTTP/2 connection that has closed no longer holds its buffers, so a run of short connections doesn't
+    // add up in memory until the reaper's next pass.
+    int bufferSize = 8 * 1024 * 1024;
+    int connections = 8;
+    try (var server = h2cServer(cfg -> cfg.withRequestBufferSize(bufferSize).withResponseBufferSize(bufferSize))) {
+      // Each round finishes well inside the reaper's interval, so a pass that happens to land in one round can't hide
+      // the buffers in the others.
+      for (int round = 0; round < 3; round++) {
+        long before = retainedHeap();
+
+        // Open connections one after another; each client stops sending and the server closes on the end of input.
+        for (int i = 0; i < connections; i++) {
+          try (var socket = openH2CConnection(server.getActualPort())) {
+            socket.setSoTimeout(5_000);
+            socket.shutdownOutput();
+            assertEquals(readUntilGoaway(socket.getInputStream()), -1);
+          }
+        }
+
+        // Allow the last connection's thread a moment to end, then expect at most about one connection's buffers.
+        long growth = Long.MAX_VALUE;
+        for (int wait = 0; wait < 4 && growth >= 3L * bufferSize; wait++) {
+          sleep(50);
+          growth = retainedHeap() - before;
+        }
+        assertTrue(growth < 3L * bufferSize, "Round [" + round + "] retained [" + growth / (1024 * 1024) + "] MB after [" + connections + "] closed connections.");
+      }
+    }
+  }
+
+  @Test
   public void connectionDroppedAtRequestStartEndsEveryHandler() throws Exception {
     // Use case: A client that starts a request with a body and drops the connection leaves no handler waiting on that
     // body. The handler starts as the connection ends, so the drop is repeated to cover the orders they can happen in.

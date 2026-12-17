@@ -100,6 +100,10 @@ public class ConnectionDispatcher implements HTTPConnection {
         socket.close();
       } catch (IOException ignore) {
       }
+    } finally {
+      // The reaper keeps this dispatcher until its next pass, up to two seconds after the connection ends. Dropping the
+      // delegate lets its buffers be collected now; otherwise a burst of short connections can fill the heap.
+      delegate = null;
     }
   }
 
