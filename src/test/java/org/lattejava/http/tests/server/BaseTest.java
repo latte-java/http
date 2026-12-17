@@ -566,6 +566,16 @@ public abstract class BaseTest {
     }
   }
 
+  /**
+   * @return The bytes of heap still reachable, measured after a full collection so garbage waiting to be collected
+   *     doesn't count.
+   */
+  protected long retainedHeap() {
+    System.gc();
+    Runtime runtime = Runtime.getRuntime();
+    return runtime.totalMemory() - runtime.freeMemory();
+  }
+
   protected void sleep(long millis) {
     try {
       Thread.sleep(millis);

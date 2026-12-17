@@ -69,6 +69,41 @@ public class HTTP1LifecycleTest extends BaseTest {
     }
   }
 
+  @Test
+  public void closedConnectionsReleaseTheirBuffers() throws Exception {
+    // Use case: A connection that has closed no longer holds its request and response buffers, so a run of short
+    // connections doesn't add up in memory until the reaper's next pass.
+    int bufferSize = 8 * 1024 * 1024;
+    int connections = 8;
+    try (var server = lifecycleServer(null).withRequestBufferSize(bufferSize)
+                                           .withResponseBufferSize(bufferSize)
+                                           .start()) {
+      // Each round finishes well inside the reaper's interval, so a pass that happens to land in one round can't hide
+      // the buffers in the others.
+      for (int round = 0; round < 3; round++) {
+        long before = retainedHeap();
+
+        // Open connections one after another, each carrying one request the server answers and then closes.
+        for (int i = 0; i < connections; i++) {
+          try (var socket = new Socket("127.0.0.1", server.getActualPort())) {
+            socket.setSoTimeout(5_000);
+            socket.getOutputStream().write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes());
+            String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+            assertTrue(response.startsWith("HTTP/1.1 200 "), response);
+          }
+        }
+
+        // Allow the last connection's thread a moment to end, then expect at most about one connection's buffers.
+        long growth = Long.MAX_VALUE;
+        for (int wait = 0; wait < 4 && growth >= 3L * bufferSize; wait++) {
+          sleep(50);
+          growth = retainedHeap() - before;
+        }
+        assertTrue(growth < 3L * bufferSize, "Round [" + round + "] retained [" + growth / (1024 * 1024) + "] MB after [" + connections + "] closed connections.");
+      }
+    }
+  }
+
   @Test(groups = "timeouts")
   public void keepAliveFollowUpAfterRequestBodyIsNotEvicted() throws Exception {
     // Use case: After a request with a body, a connection that idles longer than the processing timeout still serves a
