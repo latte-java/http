@@ -90,4 +90,4 @@ The project uses `module-info.java`. All public packages are exported — no int
 
 ## License headers
 
-Two license regimes coexist: files derived from [java-http](https://github.com/FusionAuth/java-http) keep the Apache-2.0 header and original `@author`; brand-new files use the MIT header `Copyright (c) 2026, The Latte Project`. Do not rewrite an Apache-2.0 header to MIT on an inherited file — check `git log` if you're unsure which regime applies.
+Two license regimes coexist: files derived from [java-http](https://github.com/FusionAuth/java-http) keep the Apache-2.0 header and original `@author`; brand-new files use the MIT SPDX header from `.claude/rules/java-copyright.md`. Do not rewrite an Apache-2.0 header to MIT on an inherited file — check `git log` if you're unsure which regime applies.
