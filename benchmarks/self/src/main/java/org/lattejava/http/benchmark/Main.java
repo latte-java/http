@@ -40,19 +40,25 @@ public class Main {
     String certPem = Files.readString(Path.of("../../../certs/server.crt"));
     String keyPem = Files.readString(Path.of("../../../certs/server.key"));
 
-    try (HTTPServer ignore = new HTTPServer().withHandler(new LoadHandler())
-                                             .withCompressByDefault(false)
-                                             .withInitialReadTimeout(Duration.ofSeconds(10))
-                                             .withMinimumReadThroughput(4 * 1024)
-                                             .withMinimumWriteThroughput(4 * 1024)
-                                             .withMaxRequestsPerConnection(100_000_000)
-                                             .withInstrumenter(instrumenter)
-                                             .withListener(new HTTPListenerConfiguration(8080).withSniffProtocolVersion(true))
-                                             .withListener(new HTTPListenerConfiguration(8443, certPem, keyPem))
-                                             .start()) {
+    var server = new HTTPServer().withHandler(new LoadHandler())
+                                 .withCompressByDefault(false)
+                                 .withInitialReadTimeout(Duration.ofSeconds(10))
+                                 .withMinimumReadThroughput(4 * 1024)
+                                 .withMinimumWriteThroughput(4 * 1024)
+                                 .withMaxRequestsPerConnection(100_000_000)
+                                 .withInstrumenter(instrumenter)
+                                 .withListener(new HTTPListenerConfiguration(8080).withSniffProtocolVersion(true))
+                                 .withListener(new HTTPListenerConfiguration(8443, certPem, keyPem));
 
-      // End the server after 2 hours, or you an CTRL+C as well.
-      var runtime = Instant.now().plus(Duration.ofHours(2));
+    // keepalive-check.sh shortens the keep-alive timeout so it can try the close race more often.
+    var keepAliveTimeout = System.getProperty("org.lattejava.http.benchmark.keepAliveTimeout");
+    if (keepAliveTimeout != null) {
+      server.withKeepAliveTimeoutDuration(Duration.parse(keepAliveTimeout));
+    }
+
+    try (HTTPServer ignore = server.start()) {
+      // End the server after 2 hours unless told otherwise (soak.sh runs longer), or you can CTRL+C as well.
+      var runtime = Instant.now().plus(Duration.parse(System.getProperty("org.lattejava.http.benchmark.runtime", "PT2H")));
 
       var lastSnapshot = new Snapshot(instrumenter);
 

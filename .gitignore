@@ -10,3 +10,4 @@ benchmarks/perf-results/*
 benchmarks/tomcat/web/WEB-INF/lib
 .claude/worktrees
 .worktrees
+benchmarks/stress-results
