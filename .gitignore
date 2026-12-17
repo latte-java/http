@@ -3,7 +3,8 @@
 out
 build
 benchmarks/lib
-benchmarks/results/
+benchmarks/results/*
+!benchmarks/results/latest.json
 benchmarks/perf-results/*
 !benchmarks/perf-results/.gitkeep
 benchmarks/tomcat/web/WEB-INF/lib

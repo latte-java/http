@@ -42,6 +42,10 @@ LABEL=""
 OUTPUT_DIR="${SCRIPT_DIR}/results"
 DURATION="30s"
 TRIALS=1
+QUICK=0
+NO_BUILD=0
+DO_UPDATE=0
+COOLDOWN=0
 
 usage() {
   echo "Usage: $0 [OPTIONS]"
@@ -55,6 +59,12 @@ usage() {
   echo "  --output <dir>       Output directory (default: benchmarks/results/)"
   echo "  --duration <time>    Duration per scenario (default: 30s)"
   echo "  --trials <n>         Number of trials per scenario (default: 1)"
+  echo "  --quick              5s per scenario (smoke runs; same as --duration 5s)"
+  echo "  --no-build           Skip the server builds (reuse each server's build/dist)"
+  echo "  --cooldown           Before each server, wait until the CPU is back within 2°C of its temperature"
+  echo "                       before the first build, so run order gives no server an edge."
+  echo "                       macOS on Apple Silicon only; anywhere else it fails before the build."
+  echo "  --update             Run update-benchmarks.sh on the results when the run completes"
   echo "  -h, --help           Show this help"
   exit 0
 }
@@ -68,6 +78,10 @@ while [[ $# -gt 0 ]]; do
     --output)    OUTPUT_DIR="$2"; shift 2 ;;
     --duration)  DURATION="$2"; shift 2 ;;
     --trials)    TRIALS="$2"; shift 2 ;;
+    --quick)     QUICK=1; shift ;;
+    --no-build)  NO_BUILD=1; shift ;;
+    --cooldown)  COOLDOWN=1; shift ;;
+    --update)    DO_UPDATE=1; shift ;;
     -h|--help)   usage ;;
     *)           echo "Unknown option: $1"; usage ;;
   esac
@@ -118,7 +132,64 @@ duration_to_seconds() {
   esac
 }
 
+if [[ "${QUICK}" -eq 1 ]]; then
+  DURATION="5s"
+fi
 DURATION_SECS="$(duration_to_seconds "${DURATION}")"
+
+# Prints the hottest CPU die temperature in °C, or nothing when it can't be read. macOS on Apple Silicon only: it runs
+# thermal/cpu-temp.swift, compiled into thermal/build/ when the source is newer than the binary.
+cpu_temp() {
+  local src="${SCRIPT_DIR}/thermal/cpu-temp.swift" tool="${SCRIPT_DIR}/thermal/build/cpu-temp"
+  if [[ ! "${tool}" -nt "${src}" ]]; then
+    mkdir -p "$(dirname "${tool}")"
+    swiftc -O -o "${tool}" "${src}" >/dev/null 2>&1 || return 0
+  fi
+  "${tool}" 2>/dev/null || true
+}
+
+# Waits until the CPU is back at or below COOLDOWN_LIMIT_C, for at most COOLDOWN_MAX_S, and records the temperature
+# the server starts at in COOLDOWN_JSON.
+cooldown() {
+  local server="$1" start="${SECONDS}" temp
+  temp="$(cpu_temp)"
+  while awk -v t="${temp}" -v limit="${COOLDOWN_LIMIT_C}" 'BEGIN { exit !(t > limit) }'; do
+    if (( SECONDS - start >= COOLDOWN_MAX_S )); then
+      echo "    cooldown: still ${temp}°C after $(( SECONDS - start ))s, starting anyway" >&2
+      break
+    fi
+    sleep 15
+    temp="$(cpu_temp)"
+  done
+  echo "    cooldown: ${temp}°C after $(( SECONDS - start ))s"
+  COOLDOWN_JSON="$(jq -c --arg s "${server}" --arg t "${temp}" --argjson w "$(( SECONDS - start ))" \
+    '. + [{server: $s, startC: ($t | if . == "" then null else tonumber end), waitedS: $w}]' <<< "${COOLDOWN_JSON}")"
+}
+
+# Servers run one after another, and a fanless laptop slows down as it heats, so without a pause each server would
+# start on a machine the ones before it had heated. With --cooldown, before each server starts the run waits until the
+# hottest CPU die sensor is back within COOLDOWN_TOLERANCE_C of its reading here.
+COOLDOWN_TOLERANCE_C=2
+COOLDOWN_MAX_S=1800
+COOLDOWN_LIMIT_C=""
+COOLDOWN_JSON="[]"
+if [[ "${COOLDOWN}" -eq 1 ]]; then
+  if [[ "$(uname -s)" != "Darwin" ]]; then
+    echo "ERROR: --cooldown is only available on macOS on Apple Silicon. It waits on CPU die temperatures, which this"
+    echo "script can't read on $(uname -s). Run without --cooldown."
+    exit 1
+  fi
+  # The first call can compile the reader, so let that heat pass before the reference reading.
+  cpu_temp >/dev/null
+  sleep 15
+  START_TEMP="$(cpu_temp)"
+  if [[ -z "${START_TEMP}" ]]; then
+    echo "ERROR: --cooldown couldn't read the CPU temperature. It needs macOS on Apple Silicon, and swiftc from the"
+    echo "Xcode Command Line Tools to build thermal/cpu-temp.swift. Run without --cooldown."
+    exit 1
+  fi
+  COOLDOWN_LIMIT_C="$(awk -v t="${START_TEMP}" -v d="${COOLDOWN_TOLERANCE_C}" 'BEGIN { printf "%.1f", t + d }')"
+fi
 
 # --- Elapsed timer helpers ---
 # Starts a background process that prints elapsed time on the current line.
@@ -188,6 +259,11 @@ else
   fi
 fi
 JAVA_VERSION="$(java -version 2>&1 | head -1 || echo unknown)"
+GIT_COMMIT="$(git -C "${SCRIPT_DIR}/.." rev-parse --short HEAD 2>/dev/null || echo unknown)"
+GIT_DIRTY=false
+if [[ -n "$(git -C "${SCRIPT_DIR}/.." status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
+  GIT_DIRTY=true
+fi
 WRK_VERSION="$(set +o pipefail; wrk -v 2>&1 | head -1)"
 H2LOAD_VERSION=""
 if [[ "${HAS_H2LOAD}" == "1" ]]; then
@@ -206,6 +282,10 @@ else
   echo "h2load:   not installed (h2-* scenarios will be skipped; brew install nghttp2)"
 fi
 echo "Duration: ${DURATION} (${DURATION_SECS}s)"
+echo "Commit:   ${GIT_COMMIT}$([[ "${GIT_DIRTY}" == true ]] && echo " (uncommitted changes)")"
+if [[ "${COOLDOWN}" -eq 1 ]]; then
+  echo "Cooldown: CPU at ${START_TEMP}°C, so each server starts at or below ${COOLDOWN_LIMIT_C}°C"
+fi
 echo ""
 
 # --- Scenario configuration ---
@@ -512,12 +592,21 @@ for server in ${SERVERS}; do
     continue
   fi
 
-  echo "--- Building ${server} ---"
-  build_target="$(server_build_target "${server}")"
-  (cd "${server_dir}" && latte ${build_target}) || {
-    echo "ERROR: Failed to build ${server}, skipping."
+  if [[ "${NO_BUILD}" -eq 0 ]]; then
+    echo "--- Building ${server} ---"
+    build_target="$(server_build_target "${server}")"
+    (cd "${server_dir}" && latte ${build_target}) || {
+      echo "ERROR: Failed to build ${server}, skipping."
+      continue
+    }
+  elif [[ ! -d "${server_dir}/build/dist" ]]; then
+    echo "ERROR: --no-build needs an earlier build of ${server} in ${server_dir}/build/dist, skipping."
     continue
-  }
+  fi
+
+  if [[ "${COOLDOWN}" -eq 1 ]]; then
+    cooldown "${server}"
+  fi
 
   echo "--- Starting ${server} ---"
   stop_server
@@ -585,6 +674,10 @@ FULL_RESULT="$(jq -n \
   --arg description "Local benchmark" \
   --arg wrkVersion "${WRK_VERSION}" \
   --arg h2loadVersion "${H2LOAD_VERSION}" \
+  --arg gitCommit "${GIT_COMMIT}" \
+  --argjson gitDirty "${GIT_DIRTY}" \
+  --arg cooldownLimit "${COOLDOWN_LIMIT_C}" \
+  --argjson cooldownServers "${COOLDOWN_JSON}" \
   --argjson results "${RESULTS_JSON}" \
   '{
     version: $version,
@@ -604,12 +697,16 @@ FULL_RESULT="$(jq -n \
       wrkVersion: $wrkVersion,
       h2loadVersion: $h2loadVersion
     },
+    git: { commit: $gitCommit, dirty: $gitDirty },
+    cooldown: (if $cooldownLimit == "" then null
+               else { limitC: ($cooldownLimit | tonumber), servers: $cooldownServers } end),
     results: $results
   }'
 )"
 
 echo "${FULL_RESULT}" > "${RESULT_FILE}"
-echo "=== Results written to ${RESULT_FILE} ==="
+cp "${RESULT_FILE}" "${OUTPUT_DIR}/latest.json"
+echo "=== Results written to ${RESULT_FILE} (copied to ${OUTPUT_DIR}/latest.json) ==="
 echo ""
 
 # --- Print summary table ---
@@ -623,6 +720,11 @@ echo "${RESULTS_JSON}" | jq -r '.[] | [.server, .scenario, (.metrics.rps | tostr
   while IFS=$'\t' read -r srv scn rps avg p99 errs; do
     printf "%-15s %-18s %12.0f %12.0f %12d %8d\n" "${srv}" "${scn}" "${rps}" "${avg}" "${p99}" "${errs}"
   done
+
+if [[ "${DO_UPDATE}" -eq 1 ]]; then
+  echo ""
+  "${SCRIPT_DIR}/update-benchmarks.sh" "${RESULT_FILE}"
+fi
 
 SUITE_ELAPSED=$(( SECONDS - SUITE_START ))
 SUITE_MINS=$(( SUITE_ELAPSED / 60 ))

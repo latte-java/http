@@ -2,6 +2,8 @@
 
 Automated benchmarking framework for comparing java-http against other Java HTTP server implementations.
 
+The latest results are in [`BENCHMARKS.md`](BENCHMARKS.md).
+
 ## Prerequisites
 
 - **Java 25+** with `JAVA_HOME` set (e.g., `export JAVA_HOME=/opt/homebrew/opt/openjdk@25`). The `self` server depends on the root `org.lattejava:http` build, which targets Java 25 bytecode.
@@ -19,8 +21,15 @@ javaenv shell 25
 # Run all servers, all scenarios, default 30s duration
 ./run-benchmarks.sh
 
+# Full run for publishing: cool down before each server (macOS on Apple Silicon only), then regenerate
+# BENCHMARKS.md and the root README summary
+./run-benchmarks.sh --cooldown --update
+
 # Quick smoke test
-./run-benchmarks.sh --servers self --scenarios hello --duration 5s
+./run-benchmarks.sh --servers self --scenarios hello --quick
+
+# Compare two runs; exits 1 if any server/scenario lost 5 % or more requests/sec
+./compare-results.sh results/<before>.json results/<after>.json
 ```
 
 ## Servers Under Test
@@ -51,6 +60,13 @@ Options:
   --label <name>       Label for the results file
   --output <dir>       Output directory (default: benchmarks/results/)
   --duration <time>    Duration per scenario (default: 30s)
+  --trials <n>         Number of trials per scenario (default: 1)
+  --quick              5s per scenario (smoke runs; same as --duration 5s)
+  --no-build           Skip the server builds (reuse each server's build/dist)
+  --cooldown           Before each server, wait until the CPU is back within 2°C of its temperature
+                       before the first build, so run order gives no server an edge.
+                       macOS on Apple Silicon only; anywhere else it fails before the build.
+  --update             Run update-benchmarks.sh on the results when the run completes
   -h, --help           Show this help
 ```
 
@@ -142,29 +158,38 @@ Per-vendor h2c support:
 
 ## Results
 
-Results are written as JSON to `benchmarks/results/` with an ISO timestamp format:
-```
-results/YYYY-MM-DDTHH-MM-SSZ.json
-results/YYYY-MM-DDTHH-MM-SSZ-<label>.json
-```
+Each run writes `results/YYYY-MM-DDTHH-MM-SSZ[-<label>].json` and copies it to `results/latest.json`. Only
+`latest.json` is committed, so the published report can be regenerated from it. Each file records the system,
+tool versions, git commit and, with `--cooldown`, the temperature each server started at.
 
 ### Comparing Results
 
-Use the compare script to compare two result files:
 ```bash
-./compare-results.sh results/2026-02-17T20-30-00Z-baseline.json results/2026-02-17T21-00-00Z-after-change.json
+./compare-results.sh results/2026-02-17T20-30-00Z-before.json results/2026-02-17T21-00-00Z-after.json [--threshold N]
 ```
 
-This shows normalized ratios to identify performance regressions or improvements.
+This prints a Markdown table per server and scenario with requests/sec and P99 latency, averaged over trials,
+and the change in each. Rows whose requests/sec moved by 5 % or more (`--threshold` changes that) are flagged
+▲ better or ▼ worse, and the script exits 1 if any got worse.
 
-### Updating the README
+### Publishing
 
-To update the main project README with the latest benchmark results:
 ```bash
-./update-readme.sh
+./update-benchmarks.sh [results-file]   # default: results/latest.json
 ```
 
-This reads the most recent JSON from `results/` and replaces the `## Performance` section in the project root `README.md`.
+This rewrites the generated sections of [`BENCHMARKS.md`](BENCHMARKS.md) (between the `H1-BENCHMARK` and
+`H2-BENCHMARK` markers) and the summary in the root `README.md` (between the `README:PERFORMANCE` markers). Commit
+`results/latest.json` with them.
+
+### Cooldown
+
+Servers run one after another, and a laptop slows down as it heats, so without a pause the run order favors the
+servers that go first. With `--cooldown`, after each server's build the script waits until the hottest CPU die
+sensor is back within 2°C of its reading before the first build, for up to 30 minutes, so every server starts its
+load from the same temperature. It reads the sensors with `thermal/cpu-temp.swift`, compiled on first use with
+`swiftc` from the Xcode Command Line Tools; no root is needed. On Linux, or on a Mac where the sensors can't be
+read, `--cooldown` fails before the build and says why.
 
 ## Performance testing & profiling (`self`)
 
@@ -263,3 +288,15 @@ cd benchmarks/tomcat && latte clean tomcat
 # Start a server manually
 cd benchmarks/<server>/build/dist && ./start.sh
 ```
+
+## Files in this directory
+
+- `run-benchmarks.sh` runs the suite: build each server, start it, run every scenario, then write a results file.
+- `update-benchmarks.sh` regenerates `BENCHMARKS.md` and the root README summary from a results file.
+- `compare-results.sh` diffs two results files.
+- `BENCHMARKS.md` is the published report.
+- `perf-test.sh` and `compare-perf.sh` profile `self` alone with JFR (see above).
+- `scenarios/` holds the wrk Lua scripts; `h2load-scenarios/` the h2load ones.
+- `<server>/` holds each server's Latte project and handler.
+- `thermal/cpu-temp.swift` reads the CPU die temperature for `--cooldown`.
+- `results/` holds results files; only `latest.json` is committed.
