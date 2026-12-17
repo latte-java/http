@@ -274,6 +274,53 @@ jfr print --events jdk.ObjectAllocationSample --stack-depth 3 \
     perf-results/<timestamp>/trial-1.jfr | head -40
 ```
 
+## Stress checks (`self`)
+
+Two optional checks look for problems a 30-second throughput run can't show. Neither runs as part of
+`run-benchmarks.sh` or the build. Both build `self` first unless given `--no-build`, write to
+`stress-results/<timestamp>-<check>[-label]/`, and exit 1 when a check fails.
+
+### Soak
+
+```bash
+./soak.sh                              # 1 hour
+./soak.sh --duration 12h --interval 5m
+./soak.sh --duration 2m --interval 10s # smoke run
+```
+
+`soak.sh` runs three loads at once for `--duration`: HTTP/1.1 keep-alive with the `mixed` scenario, HTTP/1.1
+connections that each carry one request and close (`--churn-rate` a second, 200 by default), and HTTP/2 with h2load.
+The server gets a capped heap (`--heap`, 512m by default) so a leak runs out of memory in hours, not days, and a JFR
+recording.
+
+Every `--interval` it records the retained heap after a full GC, RSS, open files, platform threads and the server's
+own counts in `samples.csv`. It fails when:
+
+- A load tool reports errors or non-2xx responses. For the churn load only connect errors and timeouts count, since
+  wrk counts every server close as a read error.
+- Retained heap or platform threads grow more than `--max-growth` percent (25 by default) from the second quarter of
+  the run to the last. This needs at least 8 samples.
+- After the load stops and the keep-alive timeout passes, a connection is still open, or more than 10 files are open
+  beyond the count before the load started.
+
+`--churn-rate 0` opens connections as fast as the client can. That finds memory that scales with connection churn, but
+on macOS the client runs out of local ports within a minute and reports connect errors that aren't the server's fault.
+
+### Keep-alive close race
+
+```bash
+./keepalive-check.sh                                # Caddy, 5 minutes
+./keepalive-check.sh --proxy all --duration 15m     # Caddy, nginx and Envoy, 15 minutes each
+```
+
+A reverse proxy keeps its idle connections to the server open for longer than the server's keep-alive timeout (20
+seconds by default), so the server closes them. A request the proxy sends on a connection the server is closing
+fails, and the client gets a 502 or 503 from the proxy. The check runs the proxy in Docker with a longer idle timeout
+(`--proxy-idle`, 60s) than the server's (`--server-idle`, 2000 ms), then sends one request at a time, each about
+`--server-idle` after the last, plus or minus `--jitter-ms`. Requests alternate between GET and POST, because proxies
+retry a failed GET on their own and don't retry a POST. Every request that doesn't get a 200 is listed, and
+`<proxy>.csv` has each request's gap and status.
+
 ## Building Individual Servers
 
 Each server can be built independently using Latte:
@@ -296,7 +343,9 @@ cd benchmarks/<server>/build/dist && ./start.sh
 - `compare-results.sh` diffs two results files.
 - `BENCHMARKS.md` is the published report.
 - `perf-test.sh` and `compare-perf.sh` profile `self` alone with JFR (see above).
+- `soak.sh` and `keepalive-check.sh` are the optional stress checks; `keep-alive/` holds the proxy configs the second
+  one uses.
 - `scenarios/` holds the wrk Lua scripts; `h2load-scenarios/` the h2load ones.
 - `<server>/` holds each server's Latte project and handler.
 - `thermal/cpu-temp.swift` reads the CPU die temperature for `--cooldown`.
-- `results/` holds results files; only `latest.json` is committed.
+- `results/` holds results files; only `latest.json` is committed. `stress-results/` isn't committed.

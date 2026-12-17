@@ -1,0 +1,13 @@
+# A template: keepalive-check.sh copies it into the results directory and fills in PROXY_IDLE.
+{
+	admin off
+	auto_https off
+}
+
+:9080 {
+	reverse_proxy host.docker.internal:8080 {
+		transport http {
+			keepalive PROXY_IDLE
+		}
+	}
+}
