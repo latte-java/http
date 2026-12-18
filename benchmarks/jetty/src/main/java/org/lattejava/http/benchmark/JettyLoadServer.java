@@ -38,6 +38,7 @@ import org.eclipse.jetty.server.SecureRequestCustomizer;
 import org.eclipse.jetty.server.Server;
 import org.eclipse.jetty.server.ServerConnector;
 import org.eclipse.jetty.server.SslConnectionFactory;
+import org.eclipse.jetty.util.Blocker;
 import org.eclipse.jetty.util.Callback;
 import org.eclipse.jetty.util.ssl.SslContextFactory;
 
@@ -98,18 +99,17 @@ public class JettyLoadServer {
       String path = Request.getPathInContext(request);
       try {
         switch (path) {
-          case "/" -> handleNoOp(request, response);
-          case "/no-read" -> handleNoRead(request, response);
-          case "/hello" -> handleHello(request, response);
-          case "/file" -> handleFile(request, response);
-          case "/load" -> handleLoad(request, response);
-          case "/compute" -> handleCompute(request, response);
-          case "/io" -> handleIO(request, response);
-          case "/large-response" -> handleLargeResponse(request, response);
-          case "/stream" -> handleStream(request, response);
-          default -> handleFailure(request, response, path);
+          case "/" -> handleNoOp(request, response, callback);
+          case "/no-read" -> handleNoRead(request, response, callback);
+          case "/hello" -> handleHello(request, response, callback);
+          case "/file" -> handleFile(request, response, callback);
+          case "/load" -> handleLoad(request, response, callback);
+          case "/compute" -> handleCompute(request, response, callback);
+          case "/io" -> handleIO(request, response, callback);
+          case "/large-response" -> handleLargeResponse(request, response, callback);
+          case "/stream" -> handleStream(request, response, callback);
+          default -> handleFailure(request, response, path, callback);
         }
-        callback.succeeded();
       } catch (Exception e) {
         response.setStatus(500);
         callback.succeeded();
@@ -117,7 +117,7 @@ public class JettyLoadServer {
       return true;
     }
 
-    private void handleCompute(Request request, Response response) throws Exception {
+    private void handleCompute(Request request, Response response, Callback callback) throws Exception {
       int rounds = 5000;
       String roundsParam = queryParam(request, "rounds");
       if (roundsParam != null) {
@@ -131,18 +131,18 @@ public class JettyLoadServer {
       byte[] body = HexFormat.of().formatHex(hash).getBytes(StandardCharsets.UTF_8);
       response.setStatus(200);
       response.getHeaders().put("Content-Type", "text/plain");
-      response.write(true, ByteBuffer.wrap(body), Callback.NOOP);
+      response.write(true, ByteBuffer.wrap(body), callback);
     }
 
-    private void handleFailure(Request request, Response response, String path) throws Exception {
+    private void handleFailure(Request request, Response response, String path, Callback callback) throws Exception {
       readRequestBody(request);
       byte[] body = ("Invalid path [" + path + "]. Supported paths include [/, /no-read, /hello, /file, /load, /compute, /io, /stream].").getBytes(StandardCharsets.UTF_8);
       response.setStatus(400);
       response.getHeaders().put("Content-Type", "text/plain");
-      response.write(true, ByteBuffer.wrap(body), Callback.NOOP);
+      response.write(true, ByteBuffer.wrap(body), callback);
     }
 
-    private void handleFile(Request request, Response response) throws Exception {
+    private void handleFile(Request request, Response response, Callback callback) throws Exception {
       readRequestBody(request);
 
       int size = 1024 * 1024;
@@ -174,18 +174,18 @@ public class JettyLoadServer {
 
       response.setStatus(200);
       response.getHeaders().put("Content-Type", "application/octet-stream");
-      response.write(true, ByteBuffer.wrap(blob), Callback.NOOP);
+      response.write(true, ByteBuffer.wrap(blob), callback);
     }
 
-    private void handleHello(Request request, Response response) throws Exception {
+    private void handleHello(Request request, Response response, Callback callback) throws Exception {
       readRequestBody(request);
       byte[] body = "Hello world".getBytes(StandardCharsets.UTF_8);
       response.setStatus(200);
       response.getHeaders().put("Content-Type", "text/plain");
-      response.write(true, ByteBuffer.wrap(body), Callback.NOOP);
+      response.write(true, ByteBuffer.wrap(body), callback);
     }
 
-    private void handleIO(Request request, Response response) throws Exception {
+    private void handleIO(Request request, Response response, Callback callback) throws Exception {
       int ms = 10;
       String msParam = queryParam(request, "ms");
       if (msParam != null) {
@@ -195,10 +195,10 @@ public class JettyLoadServer {
       byte[] body = "ok".getBytes(StandardCharsets.UTF_8);
       response.setStatus(200);
       response.getHeaders().put("Content-Type", "text/plain");
-      response.write(true, ByteBuffer.wrap(body), Callback.NOOP);
+      response.write(true, ByteBuffer.wrap(body), callback);
     }
 
-    private void handleLargeResponse(Request request, Response response) throws Exception {
+    private void handleLargeResponse(Request request, Response response, Callback callback) throws Exception {
       // Single-shot write; contrast with /stream which writes per-chunk with explicit completion-per-chunk.
       int size = 131072;
       String sizeParam = queryParam(request, "size");
@@ -221,29 +221,31 @@ public class JettyLoadServer {
 
       response.setStatus(200);
       response.getHeaders().put("Content-Type", "application/octet-stream");
-      response.write(true, ByteBuffer.wrap(blob), Callback.NOOP);
+      response.write(true, ByteBuffer.wrap(blob), callback);
     }
 
-    private void handleLoad(Request request, Response response) throws Exception {
+    private void handleLoad(Request request, Response response, Callback callback) throws Exception {
       // Note that this should be mostly the same between all load tests.
       // - See benchmarks/self
       byte[] body = readRequestBody(request);
       byte[] result = Base64.getEncoder().encode(body);
       response.setStatus(200);
       response.getHeaders().put("Content-Type", "text/plain");
-      response.write(true, ByteBuffer.wrap(result), Callback.NOOP);
+      response.write(true, ByteBuffer.wrap(result), callback);
     }
 
-    private void handleNoOp(Request request, Response response) throws Exception {
+    private void handleNoOp(Request request, Response response, Callback callback) throws Exception {
       readRequestBody(request);
       response.setStatus(200);
+      callback.succeeded();
     }
 
-    private void handleNoRead(Request request, Response response) {
+    private void handleNoRead(Request request, Response response, Callback callback) {
       response.setStatus(200);
+      callback.succeeded();
     }
 
-    private void handleStream(Request request, Response response) throws Exception {
+    private void handleStream(Request request, Response response, Callback callback) throws Exception {
       int size = 131072;
       String sizeParam = queryParam(request, "size");
       if (sizeParam != null) {
@@ -270,9 +272,17 @@ public class JettyLoadServer {
       int offset = 0;
       while (offset < blob.length) {
         int len = Math.min(chunkSize, blob.length - offset);
-        boolean last = offset + len == blob.length;
-        response.write(last, ByteBuffer.wrap(blob, offset, len), Callback.NOOP);
+        ByteBuffer chunk = ByteBuffer.wrap(blob, offset, len);
         offset += len;
+        if (offset == blob.length) {
+          response.write(true, chunk, callback);
+        } else {
+          // Jetty allows one pending write at a time, so wait for each chunk before writing the next.
+          try (Blocker.Callback blocker = Blocker.callback()) {
+            response.write(false, chunk, blocker);
+            blocker.block();
+          }
+        }
       }
     }
 
