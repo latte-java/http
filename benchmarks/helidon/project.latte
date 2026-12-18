@@ -2,7 +2,8 @@
  * Copyright (c) 2026 Latte Java
  * SPDX-License-Identifier: MIT
  */
-helidonVersion = "4.1.7"
+// Helidon 27 is compiled for Java 27; stay on 4.x while the suite runs on Java 25.
+helidonVersion = "4.5.8"
 
 project(group: "org.lattejava", name: "helidon", version: "0.1.0", licenses: ["Apache-2.0"]) {
   workflow {
@@ -10,19 +11,8 @@ project(group: "org.lattejava", name: "helidon", version: "0.1.0", licenses: ["A
 
     semanticVersions {
       // Helidon's parent BOM pulls many non-semver versions transitively. Mappings added as discovered.
-      mapping(id: "com.oracle.database.jdbc:ojdbc-bom:23.6.0.24.10", version: "23.6.0")
-      mapping(id: "io.netty:netty-bom:4.1.118.Final", version: "4.1.118")
-      mapping(id: "io.netty:netty-buffer:4.1.118.Final", version: "4.1.118")
-      mapping(id: "io.netty:netty-codec:4.1.118.Final", version: "4.1.118")
-      mapping(id: "io.netty:netty-codec-http:4.1.118.Final", version: "4.1.118")
-      mapping(id: "io.netty:netty-codec-http2:4.1.118.Final", version: "4.1.118")
-      mapping(id: "io.netty:netty-common:4.1.118.Final", version: "4.1.118")
-      mapping(id: "io.netty:netty-handler:4.1.118.Final", version: "4.1.118")
-      mapping(id: "io.netty:netty-parent:4.1.118.Final", version: "4.1.118")
-      mapping(id: "io.netty:netty-resolver:4.1.118.Final", version: "4.1.118")
-      mapping(id: "io.netty:netty-transport:4.1.118.Final", version: "4.1.118")
-      mapping(id: "io.netty:netty-transport-classes-epoll:4.1.118.Final", version: "4.1.118")
-      mapping(id: "io.netty:netty-transport-native-unix-common:4.1.118.Final", version: "4.1.118")
+      mapping(id: "com.oracle.database.jdbc:ojdbc-bom:23.26.1.0.0", version: "23.26.1")
+      mapping(id: "io.netty:netty-bom:4.1.142.Final", version: "4.1.142")
     }
   }
 

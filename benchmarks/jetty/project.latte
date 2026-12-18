@@ -13,18 +13,16 @@
  * either express or implied. See the License for the specific
  * language governing permissions and limitations under the License.
  */
-jettyVersion = "12.0.16"
-slf4jVersion = "2.0.16"
+jettyVersion = "12.1.16"
+slf4jVersion = "2.0.20"
 
 project(group: "org.lattejava", name: "jetty", version: "0.1.0", licenses: ["Apache-2.0"]) {
   workflow {
     standard()
 
     semanticVersions {
-      mapping(id: "io.netty:netty-bom:4.1.115.Final", version: "4.1.115")
-      mapping(id: "org.hibernate.search:hibernate-search-bom:7.1.2.Final", version: "7.1.2")
-      mapping(id: "org.infinispan:infinispan-bom:15.0.11.Final", version: "15.0.11")
-      mapping(id: "org.infinispan:infinispan-build-configuration-parent:15.0.11.Final", version: "15.0.11")
+      mapping(id: "io.netty:netty-bom:4.2.20.Final", version: "4.2.20")
+      mapping(id: "org.hibernate.search:hibernate-search-bom:8.4.1.Final", version: "8.4.1")
     }
   }
 
