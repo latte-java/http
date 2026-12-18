@@ -13,7 +13,7 @@
  * either express or implied. See the License for the specific
  * language governing permissions and limitations under the License.
  */
-nettyVersion = "4.1.118.Final"
+nettyVersion = "4.2.22.Final"
 
 project(group: "org.lattejava", name: "netty", version: "0.1.0", licenses: ["Apache-2.0"]) {
   workflow {
@@ -21,24 +21,20 @@ project(group: "org.lattejava", name: "netty", version: "0.1.0", licenses: ["Apa
 
     semanticVersions {
       // Netty uses .Final suffix on all modules
-      mapping(id: "io.netty:netty-bom:${nettyVersion}", version: "4.1.118")
-      mapping(id: "io.netty:netty-buffer:${nettyVersion}", version: "4.1.118")
-      mapping(id: "io.netty:netty-codec:${nettyVersion}", version: "4.1.118")
-      mapping(id: "io.netty:netty-codec-http:${nettyVersion}", version: "4.1.118")
-      mapping(id: "io.netty:netty-codec-http2:${nettyVersion}", version: "4.1.118")
-      mapping(id: "io.netty:netty-common:${nettyVersion}", version: "4.1.118")
-      mapping(id: "io.netty:netty-handler:${nettyVersion}", version: "4.1.118")
-      mapping(id: "io.netty:netty-parent:${nettyVersion}", version: "4.1.118")
-      mapping(id: "io.netty:netty-resolver:${nettyVersion}", version: "4.1.118")
-      mapping(id: "io.netty:netty-transport:${nettyVersion}", version: "4.1.118")
-      mapping(id: "io.netty:netty-transport-classes-epoll:${nettyVersion}", version: "4.1.118")
-      mapping(id: "io.netty:netty-transport-native-unix-common:${nettyVersion}", version: "4.1.118")
-
-      // Transitive dependencies with non-semantic versions
-      mapping(id: "org.javassist:javassist:3.28.0-GA", version: "3.28.0")
-
-      // Version ranges in transitive POMs
-      rangeMapping(id: "junit:junit:[4.13.1,)", version: "4.13.1")
+      mapping(id: "io.netty:netty-bom:${nettyVersion}", version: "4.2.22")
+      mapping(id: "io.netty:netty-buffer:${nettyVersion}", version: "4.2.22")
+      mapping(id: "io.netty:netty-codec:${nettyVersion}", version: "4.2.22")
+      mapping(id: "io.netty:netty-codec-http:${nettyVersion}", version: "4.2.22")
+      mapping(id: "io.netty:netty-codec-http2:${nettyVersion}", version: "4.2.22")
+      mapping(id: "io.netty:netty-common:${nettyVersion}", version: "4.2.22")
+      mapping(id: "io.netty:netty-handler:${nettyVersion}", version: "4.2.22")
+      mapping(id: "io.netty:netty-parent:${nettyVersion}", version: "4.2.22")
+      mapping(id: "io.netty:netty-resolver:${nettyVersion}", version: "4.2.22")
+      mapping(id: "io.netty:netty-transport:${nettyVersion}", version: "4.2.22")
+      mapping(id: "io.netty:netty-transport-classes-epoll:${nettyVersion}", version: "4.2.22")
+      mapping(id: "io.netty:netty-transport-native-unix-common:${nettyVersion}", version: "4.2.22")
+      mapping(id: "io.netty:netty-codec-base:${nettyVersion}", version: "4.2.22")
+      mapping(id: "io.netty:netty-codec-compression:${nettyVersion}", version: "4.2.22")
     }
   }
 

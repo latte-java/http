@@ -2,8 +2,17 @@
  * Copyright (c) 2026 Latte Java
  * SPDX-License-Identifier: MIT
  */
-undertowVersion = "2.3.18.Final"
-undertowSemver = "2.3.18"
+undertowVersion = "2.4.4.Final"
+undertowSemver = "2.4.4"
+
+// The smallrye-common 2.4 POMs (pulled in by wildfly-common 2.x) list Graal, JUnit and the jboss-logging annotation
+// processor without the scopes their parent assigns, so Latte resolves them as runtime dependencies. Exclude them.
+def excludeBuildTools = {
+  exclusion(id: "org.graalvm.nativeimage:svm")
+  exclusion(id: "org.graalvm.sdk:graal-sdk")
+  exclusion(id: "org.jboss.logging:jboss-logging-processor")
+  exclusion(id: "org.junit.jupiter:junit-jupiter")
+}
 
 project(group: "org.lattejava", name: "undertow", version: "0.1.0", licenses: ["Apache-2.0"]) {
   workflow {
@@ -12,31 +21,36 @@ project(group: "org.lattejava", name: "undertow", version: "0.1.0", licenses: ["
     semanticVersions {
       mapping(id: "io.undertow:undertow-core:${undertowVersion}", version: "${undertowSemver}")
       mapping(id: "io.undertow:undertow-parent:${undertowVersion}", version: "${undertowSemver}")
-      mapping(id: "org.jboss.logging:jboss-logging:3.4.3.Final", version: "3.4.3")
-      mapping(id: "org.jboss.threads:jboss-threads:3.5.0.Final", version: "3.5.0")
+      mapping(id: "org.jboss.logging:jboss-logging-annotations:2.2.1.Final", version: "2.2.1")
+      mapping(id: "org.jboss.logging:jboss-logging-annotations:3.0.3.Final", version: "3.0.3")
+      mapping(id: "org.jboss.logging:jboss-logging-processor:2.2.1.Final", version: "2.2.1")
+      mapping(id: "org.jboss.logging:jboss-logging-tools-parent:2.2.1.Final", version: "2.2.1")
+      mapping(id: "org.jboss.logging:jboss-logging-tools-parent:3.0.3.Final", version: "3.0.3")
+      mapping(id: "org.jboss.logging:jboss-logging:3.3.1.Final", version: "3.3.1")
+      mapping(id: "org.jboss.logging:jboss-logging:3.5.3.Final", version: "3.5.3")
+      mapping(id: "org.jboss.logging:jboss-logging:3.6.1.Final", version: "3.6.1")
+      mapping(id: "org.jboss.logging:jboss-logging:3.6.2.Final", version: "3.6.2")
+      mapping(id: "org.jboss.logging:logging-parent:1.0.1.Final", version: "1.0.1")
+      mapping(id: "org.jboss.logging:logging-parent:1.0.3.Final", version: "1.0.3")
+      mapping(id: "org.jboss.threads:jboss-threads:2.3.6.Final", version: "2.3.6")
+      mapping(id: "org.jboss.xnio:xnio-all:3.8.16.Final", version: "3.8.16")
       mapping(id: "org.jboss.xnio:xnio-api:3.8.16.Final", version: "3.8.16")
       mapping(id: "org.jboss.xnio:xnio-nio:3.8.16.Final", version: "3.8.16")
-      mapping(id: "org.jboss.xnio:xnio-all:3.8.16.Final", version: "3.8.16")
-      mapping(id: "org.wildfly.common:wildfly-common:1.6.0.Final", version: "1.6.0")
-      mapping(id: "org.wildfly.common:wildfly-common:1.5.4.Final", version: "1.5.4")
       mapping(id: "org.wildfly.client:wildfly-client-config:1.0.1.Final", version: "1.0.1")
-      mapping(id: "org.jboss.threads:jboss-threads:2.3.6.Final", version: "2.3.6")
-      mapping(id: "org.jboss.logging:jboss-logging:3.3.1.Final", version: "3.3.1")
       mapping(id: "org.wildfly.common:wildfly-common:1.2.0.Final", version: "1.2.0")
       mapping(id: "org.wildfly.common:wildfly-common:1.3.0.Final", version: "1.3.0")
-      mapping(id: "org.jboss.logging:jboss-logging:3.4.1.Final", version: "3.4.1")
-      mapping(id: "org.wildfly.common:wildfly-common:1.5.0.Final", version: "1.5.0")
+      mapping(id: "org.wildfly.common:wildfly-common:1.5.4.Final", version: "1.5.4")
     }
   }
 
   dependencies {
     group(name: "compile") {
-      dependency(id: "io.undertow:undertow-core:${undertowVersion}", skipCompatibilityCheck: true)
-      // Pin the newer versions of conflicted transitives. xnio wants older variants but Undertow has been
-      // tested on the newer line; the API is stable across these patch versions.
-      dependency(id: "org.jboss.logging:jboss-logging:3.4.3.Final", skipCompatibilityCheck: true)
-      dependency(id: "org.jboss.threads:jboss-threads:3.5.0.Final", skipCompatibilityCheck: true)
-      dependency(id: "org.wildfly.common:wildfly-common:1.6.0.Final", skipCompatibilityCheck: true)
+      dependency(id: "io.undertow:undertow-core:${undertowVersion}", skipCompatibilityCheck: true, excludeBuildTools)
+      // Pin the transitive versions Undertow's parent POM declares, so conflicting older transitives resolve to these.
+      dependency(id: "org.jboss.logging:jboss-logging:3.6.2.Final", skipCompatibilityCheck: true)
+      dependency(id: "org.jboss.logging:jboss-logging-annotations:3.0.3.Final", skipCompatibilityCheck: true)
+      dependency(id: "org.jboss.threads:jboss-threads:3.9.2", skipCompatibilityCheck: true, excludeBuildTools)
+      dependency(id: "org.wildfly.common:wildfly-common:2.0.1", skipCompatibilityCheck: true, excludeBuildTools)
     }
   }
 }
