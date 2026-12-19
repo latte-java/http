@@ -707,6 +707,9 @@ public abstract class BaseTest {
 
         if (fileHandler != null) {
           julLogger.removeHandler(fileHandler);
+          // On JDK 25, a server thread may still be formatting a record when we close the previous test's file.
+          // If it then writes to the closed file, JUL drops that record and prints "java.util.logging.ErrorManager: 1"
+          // with a NullPointerException in StreamHandler.publish to stderr. This write failure doesn't fail the test.
           fileHandler.close();
         }
 
