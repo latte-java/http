@@ -2,7 +2,7 @@
 
 ### Latest versions
 
-* Latest stable version: `0.4.0`
+* Latest stable version: `0.4.2`
 
 The goal of this project is to build a full-featured HTTP server and client in plain Java without the use of any libraries. The server supports HTTP/1.1 and HTTP/2 (h2 over TLS via ALPN, and h2c with prior knowledge). The client and server will use Project Loom virtual threads and blocking I/O so that the Java VM will handle all the context switching between virtual threads as they block on I/O.
 
@@ -26,12 +26,20 @@ This library is a fork of FusionAuth's java-http library. Brian Pontarelli and D
 If you are using Latte, you can add this to your build file:
 
 ```groovy
-dependency(id: "org.lattejava:http:0.4.0")
+dependency(id: "org.lattejava:http:0.4.2")
+```
+
+For Maven projects, add this dependency to `pom.xml`:
+
+```xml
+<dependency>
+  <groupId>org.lattejava</groupId>
+  <artifactId>http</artifactId>
+  <version>0.4.2</version>
+</dependency>
 ```
 
 This library requires Java 25 or newer.
-
-**NOTE:** We might support Maven in the future, but the plan for now is to support the Latte CLI tool.
 
 ## Examples Usages:
 

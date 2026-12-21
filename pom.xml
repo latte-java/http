@@ -2,7 +2,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>org.lattejava</groupId>
   <artifactId>http</artifactId>
-  <version>0.4.1</version>
+  <version>0.4.2</version>
   <name>http</name>
   <description>Latte's high performance, dependency-less HTTP server</description>
   <url>https://lattejava.org/http/</url>
