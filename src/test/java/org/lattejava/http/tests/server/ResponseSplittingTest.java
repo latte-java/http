@@ -25,6 +25,11 @@ import static org.testng.Assert.*;
  * @author Brian Pontarelli
  */
 public class ResponseSplittingTest extends BaseHTTP2RawTest {
+  @DataProvider(name = "asciiCharacters")
+  public static Object[][] asciiCharacters() {
+    return IntStream.range(0, 128).mapToObj(code -> new Object[]{code}).toArray(Object[][]::new);
+  }
+
   @DataProvider(name = "badHeaderNames")
   public static Object[][] badHeaderNames() {
     return new Object[][]{
@@ -39,14 +44,19 @@ public class ResponseSplittingTest extends BaseHTTP2RawTest {
 
   @DataProvider(name = "splitValues")
   public static Object[][] splitValues() {
+    // Latte uses parameter values in log filenames, so keep control characters escaped until the test runs.
     return new Object[][]{
-        {"foo\r\nSet-Cookie: evil=1"},
-        {"foo\rbar"},
-        {"foo\nbar"},
-        {"foo\0bar"},
-        {"\r"},
-        {"\n"},
-        {"\0"},
+        {"foo\\r\\nSet-Cookie: evil=1"},
+        {"foo\\rbar"},
+        {"foo\\nbar"},
+        {"foo\\0bar"},
+        {"foo\\013bar"},
+        {"foo\\fbar"},
+        {"foo\\037bar"},
+        {"foo\\177bar"},
+        {"\\r"},
+        {"\\n"},
+        {"\\0"},
     };
   }
 
@@ -60,10 +70,11 @@ public class ResponseSplittingTest extends BaseHTTP2RawTest {
     assertH2ServerErrorWithoutHandlerFields(handler);
   }
 
-  @Test
-  public void h2RejectsBadHeaderValue() throws Exception {
+  @Test(dataProvider = "splitValues")
+  public void h2RejectsBadHeaderValue(String value) throws Exception {
+    // Use case: Invalid response fields produce a clean error response without any handler headers.
     HTTPHandler handler = (_, res) -> {
-      res.setHeader("X-Bad", "value\r\nInjected: yes");
+      res.setHeader("X-Bad", value.translateEscapes());
       res.setStatus(200);
     };
 
@@ -105,8 +116,9 @@ public class ResponseSplittingTest extends BaseHTTP2RawTest {
 
   @Test(dataProvider = "splitValues", expectedExceptions = IllegalArgumentException.class)
   public void preambleRejectsAddedHeader(String value) throws Exception {
+    // Use case: A response with an invalid added field fails before serialization.
     var response = new HTTPResponse();
-    response.addHeader("X-Custom", value);
+    response.addHeader("X-Custom", value.translateEscapes());
     HTTPTools.writeResponsePreamble(response, new ByteArrayOutputStream());
   }
 
@@ -208,31 +220,36 @@ public class ResponseSplittingTest extends BaseHTTP2RawTest {
 
   @Test(dataProvider = "splitValues", expectedExceptions = IllegalArgumentException.class)
   public void preambleRejectsRedirect(String uri) throws Exception {
+    // Use case: Redirect targets containing forbidden controls cannot be written to Location.
     var response = new HTTPResponse();
-    response.sendRedirect("/home" + uri, 302);
+    response.sendRedirect("/home" + uri.translateEscapes(), 302);
     HTTPTools.writeResponsePreamble(response, new ByteArrayOutputStream());
   }
 
   @Test(dataProvider = "splitValues", expectedExceptions = IllegalArgumentException.class)
   public void preambleRejectsSetHeader(String value) throws Exception {
+    // Use case: Replacing a header with an invalid value prevents the response from being written.
     var response = new HTTPResponse();
-    response.setHeader("Location", value);
+    response.setHeader("Location", value.translateEscapes());
     HTTPTools.writeResponsePreamble(response, new ByteArrayOutputStream());
   }
 
-  @Test
-  public void preambleWritesNoBytesOnFailure() throws Exception {
+  @Test(dataProvider = "asciiCharacters")
+  public void preambleValidatesFieldCharacters(int code) throws Exception {
+    // Use case: Printable ASCII and internal tabs survive serialization. Other controls fail before any bytes are sent.
     var response = new HTTPResponse();
     response.setStatus(200);
-    response.setHeader("X-Bad", "value\r\nInjected: yes");
+    String value = "a" + (char) code + "b";
+    response.setHeader("X-Field", value);
 
     var out = new ByteArrayOutputStream();
-    try {
+    if (Character.isISOControl(code) && code != '\t') {
+      var e = expectThrows(IllegalArgumentException.class, () -> HTTPTools.writeResponsePreamble(response, out));
+      assertEquals(e.getMessage(), "Invalid character [0x%02X] at index [1] in value of response header [x-field].".formatted(code));
+      assertEquals(out.size(), 0);
+    } else {
       HTTPTools.writeResponsePreamble(response, out);
-      fail("Expected IllegalArgumentException.");
-    } catch (IllegalArgumentException expected) {
-      // Validation runs up-front, so no bytes should have been written.
-      assertEquals(out.size(), 0, "Preamble should not emit any bytes when validation fails. Got: " + out);
+      assertTrue(out.toString(StandardCharsets.US_ASCII).contains("\r\nx-field: " + value + "\r\n"));
     }
   }
 
@@ -277,6 +294,8 @@ public class ResponseSplittingTest extends BaseHTTP2RawTest {
 
   @Test
   public void validatorBenignInputsDoNotThrow() {
+    // Use case: Horizontal tabs and non-ASCII text remain valid alongside printable ASCII.
+    HTTPTools.validateResponseFieldValue("a\t\u0080café", "response header value");
     HTTPTools.validateResponseFieldValue("Normal value with spaces and tabs\tand visible chars!~", "response header value");
     HTTPTools.validateResponseFieldValue(null, "response header value");
     HTTPTools.validateResponseFieldValue("", "response header value");
@@ -288,6 +307,14 @@ public class ResponseSplittingTest extends BaseHTTP2RawTest {
     HTTPTools.validateResponseCookieAttribute("some-value_with.dashes", "cookie value");
     HTTPTools.validateResponseCookieAttribute(null, "cookie value");
     HTTPTools.validateResponseCookieAttribute("", "cookie value");
+  }
+
+  @Test
+  public void validatorCookieAttributeRejectsControls() {
+    // Use case: A cookie attribute reports the first forbidden character even after valid non-ASCII text.
+    var e = expectThrows(IllegalArgumentException.class,
+        () -> HTTPTools.validateResponseCookieAttribute("café\037;", "cookie value"));
+    assertEquals(e.getMessage(), "Invalid character [0x1F] at index [4] in cookie value.");
   }
 
   @Test
