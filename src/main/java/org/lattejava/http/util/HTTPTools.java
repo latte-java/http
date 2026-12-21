@@ -757,8 +757,7 @@ public final class HTTPTools {
    * fail-fast, identical handler-visible behavior across protocols.
    *
    * @param response The response to validate.
-   * @throws IllegalArgumentException If any field contains a character that would enable header injection (CR, LF,
-   *                                  NUL, and additionally {@code ;} in cookie attributes).
+   * @throws IllegalArgumentException If a field name or value is invalid.
    */
   public static void validateResponse(HTTPResponse response) {
     validateResponseFieldValue(response.getStatusMessage(), "status message");
@@ -766,69 +765,39 @@ public final class HTTPTools {
       String name = entry.getKey();
       validateResponseHeaderName(name);
       for (String value : entry.getValue()) {
-        validateResponseFieldValue(value, "value of response header [" + name + "]");
+        validateResponseFieldValue(value, "value of response header", name, false);
       }
     }
 
     for (var cookie : response.getCookies()) {
       validateResponseHeaderName(cookie.name);
-      validateResponseCookieAttribute(cookie.value, "value of cookie [" + cookie.name + "]");
-      validateResponseCookieAttribute(cookie.domain, "domain of cookie [" + cookie.name + "]");
-      validateResponseCookieAttribute(cookie.path, "path of cookie [" + cookie.name + "]");
+      validateResponseFieldValue(cookie.value, "value of cookie", cookie.name, true);
+      validateResponseFieldValue(cookie.domain, "domain of cookie", cookie.name, true);
+      validateResponseFieldValue(cookie.path, "path of cookie", cookie.name, true);
     }
   }
 
   /**
-   * Validates that a cookie value, domain, or path contains no CR, LF, NUL, or {@code ;}. The first three split the
-   * HTTP response; a semicolon would inject an additional cookie attribute (e.g., {@code Secure},
-   * {@code Domain=attacker.example}).
+   * Applies response field validation to cookie values, domains, and paths. Semicolons are also forbidden
+   * because they introduce additional cookie attributes.
    *
    * @param value     The value to validate.
    * @param fieldName A human-readable description of the field, used in the exception message.
-   * @throws IllegalArgumentException If the value contains CR, LF, NUL, or {@code ;}.
+   * @throws IllegalArgumentException If the value contains a forbidden control character or {@code ;}.
    */
   public static void validateResponseCookieAttribute(String value, String fieldName) {
-    if (value == null) {
-      return;
-    }
-
-    // String.indexOf(char) is a HotSpot intrinsic (vectorized on compact strings), materially faster than a per-char charAt loop on the
-    // common path where no bad chars are present.
-    int cr = value.indexOf('\r');
-    int lf = value.indexOf('\n');
-    int nul = value.indexOf('\0');
-    int sc = value.indexOf(';');
-    if (cr < 0 && lf < 0 && nul < 0 && sc < 0) {
-      return;
-    }
-
-    int badIdx = firstNonNegativeMin(cr, lf, nul, sc);
-    throw makeInvalidFieldCharException(value.charAt(badIdx), badIdx, fieldName);
+    validateResponseFieldValue(value, fieldName, null, true);
   }
 
   /**
-   * Validates that a string intended for a response field value (header value, status message, redirect URI) contains
-   * no CR, LF, or NUL. Any of these would split the HTTP response and allow an attacker to forge headers or additional
-   * responses.
+   * Rejects ASCII control characters other than horizontal tab in response field values (RFC 9110 §5.5).
    *
    * @param value     The value to validate.
    * @param fieldName A human-readable description of the field, used in the exception message.
-   * @throws IllegalArgumentException If the value contains CR, LF, or NUL.
+   * @throws IllegalArgumentException If the value contains a forbidden control character.
    */
   public static void validateResponseFieldValue(String value, String fieldName) {
-    if (value == null) {
-      return;
-    }
-
-    int cr = value.indexOf('\r');
-    int lf = value.indexOf('\n');
-    int nul = value.indexOf('\0');
-    if (cr < 0 && lf < 0 && nul < 0) {
-      return;
-    }
-
-    int badIdx = firstNonNegativeMin(cr, lf, nul);
-    throw makeInvalidFieldCharException(value.charAt(badIdx), badIdx, fieldName);
+    validateResponseFieldValue(value, fieldName, null, false);
   }
 
   /**
@@ -917,16 +886,6 @@ public final class HTTPTools {
       table[c] = isTokenCharacter((byte) c);
     }
     return table;
-  }
-
-  private static int firstNonNegativeMin(int... values) {
-    int min = Integer.MAX_VALUE;
-    for (int v : values) {
-      if (v >= 0 && v < min) {
-        min = v;
-      }
-    }
-    return min;
   }
 
   private static boolean isHexadecimalCharacter(char c) {
@@ -1080,6 +1039,25 @@ public final class HTTPTools {
     }
 
     return first == '1' ? 1.0 : thousandths / 1000.0;
+  }
+
+  private static void validateResponseFieldValue(String value, String fieldName, String name, boolean cookieAttribute) {
+    if (value == null) {
+      return;
+    }
+
+    // This runs for every field. Keep printable ASCII on the fast path and build the diagnostic only on failure
+    // so valid responses don't allocate a description for every header and cookie attribute.
+    for (int i = 0; i < value.length(); i++) {
+      char c = value.charAt(i);
+      if (c < 0x20 || c >= 0x7F || (cookieAttribute && c == ';')) {
+        if (c == '\t' || c > 0x7F) {
+          continue;
+        }
+
+        throw makeInvalidFieldCharException(c, i, name == null ? fieldName : fieldName + " [" + name + "]");
+      }
+    }
   }
 
   /**

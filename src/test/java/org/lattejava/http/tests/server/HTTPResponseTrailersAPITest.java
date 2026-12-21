@@ -69,13 +69,14 @@ public class HTTPResponseTrailersAPITest extends BaseTest {
 
   @Test
   public void invalid_trailer_throws() {
-    // Use case: A trailer name that isn't a token, or a value that is null or contains CR, LF, or NUL, is rejected
+    // Use case: A trailer name that isn't a token, or a value that is null or contains a forbidden control character, is rejected
     // before anything is written, so it can't split the response or fail after the body is sent.
     String[][] cases = {
         {"X-Value", null, "The value of response trailer [X-Value] must not be null"},
         {"X-Value", "a\r\nInjected: yes", "Invalid character [0x0D] at index [1] in value of response trailer [X-Value]."},
         {"X-Value", "a\nInjected: yes", "Invalid character [0x0A] at index [1] in value of response trailer [X-Value]."},
         {"X-Value", "a\0b", "Invalid character [0x00] at index [1] in value of response trailer [X-Value]."},
+        {"X-Value", "a\177b", "Invalid character [0x7F] at index [1] in value of response trailer [X-Value]."},
         {"X-Bad\r\nInjected", "a", "Invalid character [0x0D] at index [5] in response header name."},
         {"X Bad", "a", "Invalid character [0x20] at index [1] in response header name."},
         {"X-Bad:", "a", "Invalid character [0x3A] at index [5] in response header name."},
