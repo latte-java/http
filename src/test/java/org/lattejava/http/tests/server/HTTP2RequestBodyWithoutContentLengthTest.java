@@ -94,6 +94,26 @@ public class HTTP2RequestBodyWithoutContentLengthTest extends BaseHTTP2RawTest {
   }
 
   @Test
+  public void encoded_body_limit_applies_after_decompression() throws Exception {
+    // Use case: Without content-length, a decoded body at the limit is delivered and one byte more is rejected.
+    int limit = 1024;
+    var limits = Map.of("*", (long) limit);
+    String[] headers = {"content-encoding", HTTPValues.ContentEncodings.Gzip};
+
+    var accepted = post(gzip(new byte[limit]), req -> req.getInputStream().readAllBytes().length, limits, headers);
+    assertEquals(accepted.outcome, limit);
+    assertEquals(accepted.status, "200");
+
+    // The encoded body fits, so only the decoded byte count can trigger the rejection.
+    byte[] compressed = gzip(new byte[limit + 1]);
+    assertTrue(compressed.length < limit);
+    var rejected = post(compressed, req -> req.getInputStream().readAllBytes().length, limits, headers);
+    assertTrue(rejected.outcome instanceof ContentTooLargeException, String.valueOf(rejected.outcome));
+    assertEquals(((ContentTooLargeException) rejected.outcome).maximumRequestSize, (long) limit);
+    assertEquals(rejected.status, "413");
+  }
+
+  @Test
   public void form_body_is_parsed() throws Exception {
     // Use case: A form body sent without a content-length header is parsed into form data.
     var exchange = post("name=value&other=thing".getBytes(StandardCharsets.UTF_8), req -> req.getFormData().get("name"), null,
