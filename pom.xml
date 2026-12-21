@@ -14,7 +14,11 @@
   <developers>
     <developer>
       <name>Brian Pontarelli</name>
-      <email>brian@pontarelli.com</email>
+      <organization>The Latte Project</organization>
+      <organizationUrl>https://lattejava.org</organizationUrl>
+    </developer>
+    <developer>
+      <name>Daniel DeGroff</name>
       <organization>The Latte Project</organization>
       <organizationUrl>https://lattejava.org</organizationUrl>
     </developer>
