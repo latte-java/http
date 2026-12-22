@@ -18,58 +18,47 @@ terraform {
   }
 }
 
+# --- Settings ---
+
+locals {
+  # Ubuntu 24.04 for arm64, from Canonical.
+  ami_name = "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-arm64-server-*"
+
+  # us-east-2 is the only region this AWS organization allows, and c6g.metal is the cheapest Arm bare metal type it
+  # offers. The instance type must be arm64 to match the AMI.
+  instance_type = "c6g.metal"
+  region        = "us-east-2"
+
+  # Hours after boot at which the instance shuts itself down and terminates, whether or not the run finished. Caps the
+  # cost of an instance nobody tore down.
+  max_lifetime_hours = 8
+
+  name = "latte-http-benchmarks"
+
+  # Holds the JDK, the build caches, and the seven server builds.
+  root_volume_gb = 50
+
+  # An instance type is not offered in every zone of a region, so the subnet goes in the first one that has it.
+  zone = sort(data.aws_ec2_instance_type_offerings.zones.locations)[0]
+}
+
 # --- Inputs ---
-
-variable "ami_name" {
-  description = "Name pattern of the Canonical AMI to boot. Ubuntu is used because its arm64 build runs on the first-generation Graviton CPU in the A1 family."
-  type        = string
-  default     = "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-arm64-server-*"
-}
-
-variable "availability_zone" {
-  description = "Availability zone to launch in. Empty picks the first zone in the region that offers the instance type."
-  type        = string
-  default     = ""
-}
-
-variable "instance_type" {
-  description = "Instance type to benchmark on. Must be arm64 to match the default AMI."
-  type        = string
-  default     = "a1.metal"
-}
-
-variable "max_lifetime_hours" {
-  description = "Hours after boot at which the instance shuts itself down and terminates, whether or not the run finished. Caps the cost of an instance nobody tore down."
-  type        = number
-  default     = 8
-}
+# The two values bench.sh makes at `up` and passes in.
 
 variable "public_key" {
-  description = "SSH public key allowed to log in as the ubuntu user. bench.sh generates one and passes it."
+  description = "SSH public key allowed to log in as the ubuntu user."
   type        = string
-}
-
-variable "region" {
-  description = "AWS region to launch in."
-  type        = string
-  default     = "us-east-1"
-}
-
-variable "root_volume_gb" {
-  description = "Size of the root volume. Holds the JDK, the build caches, and the seven server builds."
-  type        = number
-  default     = 50
 }
 
 variable "ssh_cidr" {
-  description = "CIDR block allowed to reach port 22. bench.sh passes the caller's public address as a /32."
+  description = "CIDR block allowed to reach port 22: the caller's public address as a /32."
   type        = string
 }
 
 # --- Provider ---
 
 provider "aws" {
-  region = var.region
+  region = local.region
 
   default_tags {
     tags = {
@@ -86,7 +75,7 @@ data "aws_ami" "ubuntu" {
 
   filter {
     name   = "name"
-    values = [var.ami_name]
+    values = [local.ami_name]
   }
 
   filter {
@@ -100,19 +89,13 @@ data "aws_ami" "ubuntu" {
   }
 }
 
-# An instance type is not offered in every zone of a region, so the subnet goes in one that has it.
 data "aws_ec2_instance_type_offerings" "zones" {
   location_type = "availability-zone"
 
   filter {
     name   = "instance-type"
-    values = [var.instance_type]
+    values = [local.instance_type]
   }
-}
-
-locals {
-  name = "latte-http-benchmarks"
-  zone = var.availability_zone != "" ? var.availability_zone : sort(data.aws_ec2_instance_type_offerings.zones.locations)[0]
 }
 
 # --- Network ---
@@ -202,7 +185,7 @@ resource "aws_key_pair" "benchmark" {
 resource "aws_instance" "benchmark" {
   ami                         = data.aws_ami.ubuntu.id
   associate_public_ip_address = true
-  instance_type               = var.instance_type
+  instance_type               = local.instance_type
   key_name                    = aws_key_pair.benchmark.key_name
   subnet_id                   = aws_subnet.benchmark.id
   vpc_security_group_ids      = [aws_security_group.benchmark.id]
@@ -211,7 +194,7 @@ resource "aws_instance" "benchmark" {
   instance_initiated_shutdown_behavior = "terminate"
 
   user_data = templatefile("${path.module}/user-data.sh", {
-    max_lifetime_minutes = var.max_lifetime_hours * 60
+    max_lifetime_minutes = local.max_lifetime_hours * 60
   })
   user_data_replace_on_change = true
 
@@ -221,7 +204,7 @@ resource "aws_instance" "benchmark" {
 
   root_block_device {
     delete_on_termination = true
-    volume_size           = var.root_volume_gb
+    volume_size           = local.root_volume_gb
     volume_type           = "gp3"
   }
 
@@ -256,7 +239,7 @@ output "instance_type" {
 }
 
 output "max_lifetime_hours" {
-  value = var.max_lifetime_hours
+  value = local.max_lifetime_hours
 }
 
 output "public_ip" {

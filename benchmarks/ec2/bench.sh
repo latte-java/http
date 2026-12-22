@@ -34,13 +34,13 @@
 #
 # The run is detached from the SSH session, so it keeps going if this machine sleeps or loses its connection.
 #
-# Cost guard: the instance shuts itself down and terminates max_lifetime_hours after boot (default 8) even if `down`
-# is never run. The rest of what `up` created is free, and stays until `down`.
+# Cost guard: the instance shuts itself down and terminates 8 hours after boot (max_lifetime_hours in main.tf) even if
+# `down` is never run. The rest of what `up` created is free, and stays until `down`.
 #
 # Settings:
 #   BENCH_SSH_CIDR   Address range allowed to SSH in. Default: this machine's public address, looked up at `up`.
 #                    If the address changes during a run, run `up` again to update the rule.
-#   terraform.tfvars in this directory, for region, instance_type, availability_zone and max_lifetime_hours.
+#   The region, instance type and lifetime limit are set at the top of main.tf.
 #
 
 set -euo pipefail
