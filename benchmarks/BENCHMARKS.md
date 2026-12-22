@@ -22,30 +22,33 @@ Each scenario runs against six servers — Latte (`self`), Jetty, Tomcat, Netty,
 
 | Server         | Requests/sec | Failures/sec | Avg latency (ms) | P99 latency (ms) | vs Latte http |
 |----------------|-------------:|-------------:|-----------------:|-----------------:|--------------:|
-| Latte http     |       91,532 |            0 |              1.31 |             10.20 |        100.0% |
-| JDK HttpServer |      109,307 |            0 |              0.87 |              1.38 |        119.4% |
-| Jetty          |      105,877 |            0 |              0.91 |              1.20 |        115.6% |
-| Netty          |      118,995 |            0 |              0.82 |              1.36 |        130.0% |
-| Apache Tomcat  |       94,388 |            0 |              1.07 |              3.91 |        103.1% |
-| Undertow       |      101,933 |            0 |              0.95 |              1.50 |        111.3% |
+| Latte http     |      108,973 |            0 |              0.87 |              0.98 |        100.0% |
+| Helidon        |      109,762 |            0 |              0.87 |              1.04 |        100.7% |
+| JDK HttpServer |      111,094 |            0 |              0.85 |              1.15 |        101.9% |
+| Jetty          |      106,468 |            0 |              0.90 |              1.01 |         97.7% |
+| Netty          |      125,743 |            0 |              0.76 |              0.89 |        115.3% |
+| Apache Tomcat  |      103,348 |            0 |              0.92 |              1.62 |         94.8% |
+| Undertow       |      100,152 |            0 |              0.96 |              1.08 |         91.9% |
 
 #### Under stress (1,000 concurrent connections)
 
 | Server         | Requests/sec | Failures/sec | Avg latency (ms) | P99 latency (ms) | vs Latte http |
 |----------------|-------------:|-------------:|-----------------:|-----------------:|--------------:|
-| Latte http     |      104,884 |            0 |              9.49 |             11.83 |        100.0% |
-| JDK HttpServer |       30,173 |      20182.1 |             20.29 |             69.24 |         28.7% |
-| Jetty          |       88,202 |            0 |             11.42 |             14.63 |         84.0% |
-| Netty          |      104,136 |            0 |              9.63 |             14.12 |         99.2% |
-| Apache Tomcat  |       71,407 |            0 |             13.74 |             20.35 |         68.0% |
-| Undertow       |       87,708 |            0 |             11.36 |             12.98 |         83.6% |
+| Latte http     |      107,205 |           .8 |              9.25 |              9.99 |        100.0% |
+| Helidon        |      103,217 |            0 |              9.63 |             10.29 |         96.2% |
+| JDK HttpServer |       34,585 |      23023.6 |             17.66 |             62.34 |         32.2% |
+| Jetty          |      102,038 |            0 |              9.74 |             10.81 |         95.1% |
+| Netty          |      123,919 |            0 |              8.01 |              8.62 |        115.5% |
+| Apache Tomcat  |       96,337 |            0 |             10.21 |             12.67 |         89.8% |
+| Undertow       |       99,823 |            0 |              9.97 |             10.69 |         93.1% |
 
 _JDK HttpServer (`com.sun.net.httpserver`) is included as a baseline since it ships with the JDK and requires no dependencies. However, as the stress test shows, it is not suitable for production workloads — it suffers significant failures under high concurrency._
 
-_Benchmark performed 2026-12-16 on Darwin, arm64, 10 cores, Apple M4, 24GB RAM (MacBook Air)._
-_OS: macOS 27.2.1._
-_Java: openjdk version "25.0.4" 2026-07-21 LTS._
-_Latte http: 0.4.0._
+_Benchmark performed 2026-12-22 on Darwin, arm64, 10 cores, Apple M4, 32GB RAM (MacBook Air)._
+_OS: macOS 27.0.1._
+_Java: openjdk version "25.0.5.1" 2026-11-17 LTS._
+_Commit: 6ecca9b._
+_Cooldown: each server started at or below 46.4 °C (self 46.3 °C, jdk-httpserver 45.2 °C after 49 s, jetty 45.6 °C after 33 s, netty 46.0 °C after 33 s, tomcat 46.4 °C after 17 s, helidon 45.2 °C after 17 s, undertow 45.6 °C after 33 s)._
 
 To reproduce:
 ```bash
@@ -66,11 +69,12 @@ Baseline h2 throughput — single connection, many concurrent streams.
 
 | Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs Latte http |
 |---------------|-------------:|-------:|-----------------:|-----------------:|--------------:|
-| Latte http    |      360,190 |      0 |              0.25 |              1.32 |        100.0% |
-| Jetty         |        8,715 | 7463632 |              0.36 |              0.98 |          2.4% |
-| Netty         |      263,167 |      0 |              0.39 |              1.11 |         73.0% |
-| Apache Tomcat |       35,175 |      0 |              2.85 |              5.59 |          9.7% |
-| Undertow      |       93,976 |      0 |              1.08 |              2.33 |         26.0% |
+| Latte http    |      389,611 |      0 |              0.23 |              1.30 |        100.0% |
+| Helidon       |      111,743 |      0 |              0.90 |              1.53 |         28.6% |
+| Jetty         |      337,987 |      0 |              0.27 |              0.69 |         86.7% |
+| Netty         |      288,853 |      0 |              0.34 |              0.73 |         74.1% |
+| Apache Tomcat |       60,401 |      0 |              1.65 |              3.22 |         15.5% |
+| Undertow      |       99,615 |     97 |              0.82 |              1.42 |         25.5% |
 
 #### h2-high-stream-concurrency (10 conns × 100 streams)
 
@@ -78,11 +82,12 @@ Backend / proxy shape: many streams per connection. Netty's home field (event-lo
 
 | Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs Latte http |
 |---------------|-------------:|-------:|-----------------:|-----------------:|--------------:|
-| Latte http    |      689,855 |      0 |              1.44 |             12.52 |        100.0% |
-| Jetty         |       68,567 | 9574561 |              2.79 |             30.34 |          9.9% |
-| Netty         |      788,257 |      0 |              1.16 |              4.18 |        114.2% |
-| Apache Tomcat |       87,255 |      0 |             10.23 |             73.50 |         12.6% |
-| Undertow      |      230,212 |      0 |              4.40 |              8.97 |         33.3% |
+| Latte http    |      858,454 |      0 |              1.16 |              7.40 |        100.0% |
+| Helidon       |      596,134 |      0 |              1.68 |             11.69 |         69.4% |
+| Jetty         |      575,053 |      0 |              1.48 |              8.00 |         66.9% |
+| Netty         |    1,309,157 |      0 |              0.73 |              2.08 |        152.5% |
+| Apache Tomcat |      141,832 |      0 |              6.34 |             23.13 |         16.5% |
+| Undertow      |      282,586 |      0 |              3.51 |              8.29 |         32.9% |
 
 #### h2-high-connection-concurrency (500 conns × 2 streams)
 
@@ -90,11 +95,12 @@ Browser / CDN shape: same 1000 in-flight, but many sockets with few streams each
 
 | Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs Latte http |
 |---------------|-------------:|-------:|-----------------:|-----------------:|--------------:|
-| Latte http    |      118,591 |      0 |              8.31 |             11.68 |        100.0% |
-| Jetty         |      116,824 | 339640 |              6.33 |             45.59 |         98.5% |
-| Netty         |      194,185 |      0 |              4.16 |              7.69 |        163.7% |
-| Apache Tomcat |       68,460 |      0 |             13.57 |             76.93 |         57.7% |
-| Undertow      |      107,206 |      0 |              9.03 |             17.60 |         90.3% |
+| Latte http    |      132,436 |      0 |              7.48 |              9.51 |        100.0% |
+| Helidon       |      184,588 |      0 |              4.95 |              8.10 |        139.3% |
+| Jetty         |      175,125 |      0 |              4.47 |             22.46 |        132.2% |
+| Netty         |      252,906 |      0 |              3.94 |              4.35 |        190.9% |
+| Apache Tomcat |      117,827 |      0 |              8.06 |             22.63 |         88.9% |
+| Undertow      |      135,643 |      0 |              7.21 |             11.40 |        102.4% |
 
 #### h2-compute (CPU-bound, chained SHA-256)
 
@@ -102,11 +108,12 @@ Handler does ~500us–1ms of real CPU work per request. Protocol overhead become
 
 | Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs Latte http |
 |---------------|-------------:|-------:|-----------------:|-----------------:|--------------:|
-| Latte http    |       29,395 |      0 |             33.98 |            137.33 |        100.0% |
-| Jetty         |       14,289 | 232244 |             34.76 |            203.88 |         48.6% |
-| Netty         |       20,292 |      0 |             49.17 |             86.74 |         69.0% |
-| Apache Tomcat |       17,490 |      0 |             56.82 |            356.04 |         59.4% |
-| Undertow      |       19,440 |      0 |             51.34 |            110.27 |         66.1% |
+| Latte http    |       30,684 |      0 |             32.52 |            134.41 |        100.0% |
+| Helidon       |       29,812 |      0 |             33.53 |            145.91 |         97.1% |
+| Jetty         |       30,782 |      0 |             32.21 |            265.23 |        100.3% |
+| Netty         |       34,775 |      0 |             28.75 |             44.94 |        113.3% |
+| Apache Tomcat |       28,660 |      0 |             34.76 |            213.34 |         93.4% |
+| Undertow      |       32,324 |      0 |             30.93 |             42.80 |        105.3% |
 
 #### h2-io (blocking-IO, Thread.sleep 10ms)
 
@@ -114,11 +121,12 @@ Simulates a downstream call. Worker-pool servers (Tomcat, Jetty) hit their defau
 
 | Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs Latte http |
 |---------------|-------------:|-------:|-----------------:|-----------------:|--------------:|
-| Latte http    |       73,772 |      0 |             13.35 |             17.20 |        100.0% |
-| Jetty         |       12,557 |  87498 |             63.55 |            248.43 |         17.0% |
-| Netty         |       80,151 |      0 |             12.48 |             20.13 |        108.6% |
-| Apache Tomcat |       17,068 |      0 |             58.52 |             63.05 |         23.1% |
-| Undertow      |        6,715 |      0 |            148.53 |            175.81 |          9.1% |
+| Latte http    |       63,247 |      0 |             15.72 |             19.97 |        100.0% |
+| Helidon       |       60,796 |      0 |             16.17 |             20.08 |         96.1% |
+| Jetty         |       13,940 |      0 |             71.58 |            104.96 |         22.0% |
+| Netty         |       83,069 |      0 |             12.03 |             13.29 |        131.3% |
+| Apache Tomcat |       15,158 |      0 |             65.87 |             72.86 |         23.9% |
+| Undertow      |        6,516 |      0 |            153.04 |            164.60 |         10.3% |
 
 #### h2-stream (128KB response, per-chunk flush)
 
@@ -126,11 +134,12 @@ Handler writes 16 × 8KB chunks with explicit flush() between. Tests honor-flush
 
 | Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs Latte http |
 |---------------|-------------:|-------:|-----------------:|-----------------:|--------------:|
-| Latte http    |       38,560 |      0 |             24.81 |             91.57 |        100.0% |
-| Jetty         |       11,691 | 6006756 |              5.18 |             51.19 |         30.3% |
-| Netty         |       18,718 |      0 |             53.25 |            133.14 |         48.5% |
-| Apache Tomcat |          281 |      0 |             41.36 |            112.27 |           .7% |
-| Undertow      |       14,213 |      0 |             70.25 |            130.55 |         36.8% |
+| Latte http    |       38,963 |      0 |             25.44 |             37.77 |        100.0% |
+| Helidon       |       21,092 |      0 |             47.24 |             63.50 |         54.1% |
+| Jetty         |       26,142 |      0 |             35.62 |             93.56 |         67.0% |
+| Netty         |       36,967 |      0 |             26.94 |             58.39 |         94.8% |
+| Apache Tomcat |          149 |      0 |             38.22 |            112.34 |           .3% |
+| Undertow      |       18,114 |      0 |             55.13 |             68.57 |         46.4% |
 
 #### h2-large-response (128KB response, one-shot)
 
@@ -138,11 +147,12 @@ Handler writes the body once; server chooses framing. Counterpart to h2-stream �
 
 | Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs Latte http |
 |---------------|-------------:|-------:|-----------------:|-----------------:|--------------:|
-| Latte http    |       30,538 |      0 |             32.37 |            104.85 |        100.0% |
-| Jetty         |       11,504 | 12151022 |              3.46 |             36.44 |         37.6% |
-| Netty         |       19,129 |      0 |             52.12 |            123.13 |         62.6% |
-| Apache Tomcat |       14,149 |      0 |             33.86 |             68.55 |         46.3% |
-| Undertow      |       17,404 |      0 |             57.32 |            146.17 |         56.9% |
+| Latte http    |       31,707 |      0 |             31.44 |             47.27 |        100.0% |
+| Helidon       |       18,430 |      0 |             54.16 |             63.66 |         58.1% |
+| Jetty         |       52,308 |      0 |             18.88 |             24.17 |        164.9% |
+| Netty         |       36,290 |      0 |             27.41 |             57.03 |        114.4% |
+| Apache Tomcat |        9,782 |     27 |             10.75 |              9.50 |         30.8% |
+| Undertow      |       30,751 |      0 |             32.44 |             39.07 |         96.9% |
 
 #### h2-tls-hello (TLS+ALPN, 1 connection × 100 streams)
 
@@ -150,11 +160,12 @@ Same shape as h2-hello but over TLS+ALPN.
 
 | Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs Latte http |
 |---------------|-------------:|-------:|-----------------:|-----------------:|--------------:|
-| Latte http    |      309,521 |      0 |              0.30 |              1.23 |        100.0% |
-| Jetty         |       10,369 | 3549788 |              0.83 |              2.30 |          3.3% |
-| Netty         |      236,087 |      0 |              0.41 |              1.11 |         76.2% |
-| Apache Tomcat |       30,395 |      0 |              3.27 |              6.27 |          9.8% |
-| Undertow      |       73,589 |      0 |              1.36 |              3.60 |         23.7% |
+| Latte http    |      377,349 |      0 |              0.24 |              0.79 |        100.0% |
+| Helidon       |      106,749 |      0 |              0.94 |              1.31 |         28.2% |
+| Jetty         |      270,778 |      0 |              0.34 |              0.80 |         71.7% |
+| Netty         |      278,293 |      0 |              0.34 |              0.46 |         73.7% |
+| Apache Tomcat |       45,317 |      0 |              2.20 |              3.83 |         12.0% |
+| Undertow      |       96,875 |     99 |              0.87 |              1.24 |         25.6% |
 
 #### h2-tls-high-stream-concurrency (TLS+ALPN, 10 conns × 100 streams)
 
@@ -162,20 +173,22 @@ Same shape as h2-high-stream-concurrency but over TLS+ALPN.
 
 | Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs Latte http |
 |---------------|-------------:|-------:|-----------------:|-----------------:|--------------:|
-| Latte http    |      601,824 |      0 |              1.44 |             14.07 |        100.0% |
-| Jetty         |       62,840 | 9129162 |              2.98 |             33.81 |         10.4% |
-| Netty         |      683,727 |      0 |              1.42 |              6.57 |        113.6% |
-| Apache Tomcat |       28,097 |      0 |             11.24 |             44.45 |          4.6% |
-| Undertow      |      154,458 |      0 |              6.30 |             19.63 |         25.6% |
+| Latte http    |      706,844 |      0 |              1.22 |              9.89 |        100.0% |
+| Helidon       |      452,411 |      0 |              1.50 |              4.72 |         64.0% |
+| Jetty         |      496,873 |      0 |              1.60 |              8.35 |         70.2% |
+| Netty         |    1,345,093 |      0 |              0.71 |              1.75 |        190.2% |
+| Apache Tomcat |       25,079 |      0 |              9.00 |             21.10 |          3.5% |
+| Undertow      |      268,768 |      0 |              3.67 |              8.74 |         38.0% |
 
 _TLS scenarios use a self-signed certificate at `benchmarks/certs/server.crt` (benchmark fixture only). All four servers terminate TLS and use ALPN to negotiate h2._
 
 _JDK HttpServer does not support HTTP/2 and is excluded from h2 results._
 
-_Benchmark performed 2026-12-16 on Darwin, arm64, 10 cores, Apple M4, 24GB RAM (MacBook Air)._
-_OS: macOS 27.2.1._
-_Java: openjdk version "25.0.4" 2026-07-21 LTS._
-_Latte http: 0.4.0._
+_Benchmark performed 2026-12-22 on Darwin, arm64, 10 cores, Apple M4, 32GB RAM (MacBook Air)._
+_OS: macOS 27.0.1._
+_Java: openjdk version "25.0.5.1" 2026-11-17 LTS._
+_Commit: 6ecca9b._
+_Cooldown: each server started at or below 46.4 °C (self 46.3 °C, jdk-httpserver 45.2 °C after 49 s, jetty 45.6 °C after 33 s, netty 46.0 °C after 33 s, tomcat 46.4 °C after 17 s, helidon 45.2 °C after 17 s, undertow 45.6 °C after 33 s)._
 
 To reproduce (requires `brew install nghttp2`):
 ```bash
