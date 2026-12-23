@@ -32,23 +32,23 @@ README="${SCRIPT_DIR}/../README.md"
 BENCHMARKS_DOC="${SCRIPT_DIR}/BENCHMARKS.md"
 
 # The results file to publish: the argument, or the last run's results/latest.json.
-LATEST="${1:-${RESULTS_DIR}/latest.json}"
+SOURCE_FILE="${1:-${RESULTS_DIR}/latest.json}"
 
-if [[ ! -f "${LATEST}" ]]; then
-  echo "ERROR: ${LATEST} not found. Run ./run-benchmarks.sh first or pass a results file."
+if [[ ! -f "${SOURCE_FILE}" ]]; then
+  echo "ERROR: ${SOURCE_FILE} not found. Run ./run-benchmarks.sh first or pass a results file."
   exit 1
 fi
 
-echo "Using results from: ${LATEST}"
+echo "Using results from: ${SOURCE_FILE}"
 
 # A run with --trials has several results for each server and scenario. Publish the trial with the median requests/sec,
 # so that a row's throughput, latency and errors all come from one trial. With an even number of trials that is the
 # lower of the two middle ones.
-TRIALS="$(jq '[.results | group_by([.server, .scenario, .tool])[] | length] | max // 1' "${LATEST}")"
+TRIALS="$(jq '[.results | group_by([.server, .scenario, .tool])[] | length] | max // 1' "${SOURCE_FILE}")"
 PUBLISHED="$(mktemp)"
 trap 'rm -f "${PUBLISHED}"' EXIT
 jq '.results |= (group_by([.server, .scenario, .tool]) | map(sort_by(.metrics.rps) | .[((length - 1) / 2) | floor]))' \
-  "${LATEST}" > "${PUBLISHED}"
+  "${SOURCE_FILE}" > "${PUBLISHED}"
 LATEST="${PUBLISHED}"
 
 # Extract system info and timestamp
@@ -110,6 +110,18 @@ percent_of() {
 }
 
 # ---------------------------------------------------------------------------
+# Highlight the reference server without changing the throughput ranking.
+highlight_latte() {
+  awk -F'|' 'BEGIN { OFS = "|" }
+    $3 ~ /^ *Latte http *$/ {
+      for (i = 2; i < NF; i++) {
+        gsub(/^ +| +$/, "", $i)
+        $i = " **" $i "** "
+      }
+    }
+    { print }'
+}
+
 # HTTP/1.1 helpers
 # ---------------------------------------------------------------------------
 
@@ -146,7 +158,7 @@ generate_h1_table() {
     printf "| %1s | %-14s | %12s | %12s | %16s | %16s | %9s | %13s |\n" \
       "${rank}" "${display_name}" "${rps_formatted}" "${fps}" "${avg_lat_ms}" "${p99_lat_ms}" \
       "$(percent_of "${rps}" "${leader_rps}")" "$(percent_of "${rps}" "${self_rps}")"
-  done
+  done | highlight_latte
 }
 
 # ---------------------------------------------------------------------------
@@ -180,7 +192,7 @@ generate_h2_table() {
     printf "| %1s | %-13s | %12s | %6s | %16s | %16s | %9s | %13s |\n" \
       "${rank}" "${display_name}" "${rps_formatted}" "${errors}" "${avg_lat_ms}" "${p99_lat_ms}" \
       "$(percent_of "${rps}" "${leader_rps}")" "$(percent_of "${rps}" "${self_rps}")"
-  done
+  done | highlight_latte
 }
 
 # ---------------------------------------------------------------------------
@@ -452,4 +464,15 @@ else
   echo "No h2-io result found — skipping the README performance summary."
 fi
 
-echo "Done."
+if [[ "${HAS_H1_DATA}" == false && "${ANY_H2}" == false ]]; then
+  echo "No reportable scenarios found." >&2
+  exit 1
+fi
+
+# Keep the original run, including every trial, so the published tables can be regenerated.
+mkdir -p "${SCRIPT_DIR}/results"
+if [[ ! "${SOURCE_FILE}" -ef "${SCRIPT_DIR}/results/latest.json" ]]; then
+  cp "${SOURCE_FILE}" "${SCRIPT_DIR}/results/latest.json"
+fi
+echo "Stage the report and its source from the repository root"
+echo "git add README.md benchmarks/BENCHMARKS.md benchmarks/results/latest.json"

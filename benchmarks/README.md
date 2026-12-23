@@ -179,8 +179,19 @@ and the change in each. Rows whose requests/sec moved by 5 % or more (`--thresho
 ```
 
 This rewrites the generated sections of [`BENCHMARKS.md`](BENCHMARKS.md) (between the `H1-BENCHMARK` and
-`H2-BENCHMARK` markers) and the summary in the root `README.md` (between the `README:PERFORMANCE` markers). Commit
-`results/latest.json` with them.
+`H2-BENCHMARK` markers) and the summary in the root `README.md` (between the `README:PERFORMANCE` markers).
+
+Each scenario ranks competitors best first and shows both the leader and Latte comparisons to one decimal place.
+Bold every cell in the Latte row, including its rank. Run `bash test-update-benchmarks.sh` from `benchmarks/`
+after changing the generator.
+
+After `./ec2/bench.sh all` or `./ec2/bench.sh fetch`, use the publish command printed for the selected full run.
+The generator copies the original timestamped file to `results/latest.json`. From the repository root, stage
+the source and both reports together and commit them on the same branch.
+
+```bash
+git add README.md benchmarks/BENCHMARKS.md benchmarks/results/latest.json
+```
 
 ### Cooldown
 
