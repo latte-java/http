@@ -98,25 +98,36 @@ server_display_name() {
   esac
 }
 
+# A value as a percentage of a reference, to one decimal place. "?" when there is no reference.
+# Args: $1=value, $2=reference
+percent_of() {
+  # Use bc for the zero check since jq may output "0.00" rather than "0".
+  if [[ -n "$2" && "$2" != "null" ]] && [[ "$(echo "$2 > 0" | bc -l 2>/dev/null)" == "1" ]]; then
+    echo "$(echo "scale=1; $1 * 100 / $2" | bc) %"
+  else
+    echo "?"
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # HTTP/1.1 helpers
 # ---------------------------------------------------------------------------
 
-# Generate an HTTP/1.1 wrk results table for a given scenario.
+# Generate an HTTP/1.1 wrk results table for a given scenario. Rows are ranked by requests/sec, best first.
 # Args: $1=scenario, $2=tool_filter, $3=self_rps
 generate_h1_table() {
   local scenario="$1"
   local tool="$2"
   local self_rps="$3"
 
-  echo "| Server         | Requests/sec | Failures/sec | Avg latency (ms) | P99 latency (ms) | vs Latte http |"
-  echo "|----------------|-------------:|-------------:|-----------------:|-----------------:|--------------:|"
+  echo "| # | Server         | Requests/sec | Failures/sec | Avg latency (ms) | P99 latency (ms) | vs leader | vs Latte http |"
+  echo "|--:|----------------|-------------:|-------------:|-----------------:|-----------------:|----------:|--------------:|"
 
   # Include duration_us as a per-row field so the failures/sec calc uses this trial's duration,
   # not a multi-trial concatenation (the prior nested jq returned N values for matrix runs).
   jq -r --arg scenario "${scenario}" --arg tool "${tool}" \
-    '[.results[] | select(.scenario == $scenario and .tool == $tool)] | sort_by(if .server == "self" then "" else .server end) | .[] | [.server, (.metrics.rps | tostring), ((.metrics.errors_connect + .metrics.errors_read + .metrics.errors_write + .metrics.errors_timeout) | tostring), (.metrics.avg_latency_us | tostring), (.metrics.p99_us | tostring), (.metrics.duration_us | tostring)] | @tsv' \
-    "${LATEST}" | while IFS=$'\t' read -r server rps errors avg_lat p99_lat duration_us; do
+    '[.results[] | select(.scenario == $scenario and .tool == $tool)] | sort_by(-.metrics.rps) | .[0].metrics.rps as $leader | to_entries[] | .key as $i | .value | [($i + 1 | tostring), ($leader | tostring), .server, (.metrics.rps | tostring), ((.metrics.errors_connect + .metrics.errors_read + .metrics.errors_write + .metrics.errors_timeout) | tostring), (.metrics.avg_latency_us | tostring), (.metrics.p99_us | tostring), (.metrics.duration_us | tostring)] | @tsv' \
+    "${LATEST}" | while IFS=$'\t' read -r rank leader_rps server rps errors avg_lat p99_lat duration_us; do
 
     display_name="$(server_display_name "${server}")"
 
@@ -131,18 +142,10 @@ generate_h1_table() {
       fps="0"
     fi
 
-    # Normalized performance vs Latte http
-    # Use bc for numeric zero-check since jq may output "0.00" rather than "0".
-    if [[ -n "${self_rps}" && "${self_rps}" != "null" ]] && \
-       [[ "$(echo "${self_rps} > 0" | bc -l 2>/dev/null)" == "1" ]]; then
-      normalized="$(echo "scale=1; ${rps} * 100 / ${self_rps}" | bc)"
-    else
-      normalized="?"
-    fi
-
     rps_formatted="$(printf "%'.0f" "${rps}")"
-    printf "| %-14s | %12s | %12s | %17s | %17s | %12s%% |\n" \
-      "${display_name}" "${rps_formatted}" "${fps}" "${avg_lat_ms}" "${p99_lat_ms}" "${normalized}"
+    printf "| %1s | %-14s | %12s | %12s | %16s | %16s | %9s | %13s |\n" \
+      "${rank}" "${display_name}" "${rps_formatted}" "${fps}" "${avg_lat_ms}" "${p99_lat_ms}" \
+      "$(percent_of "${rps}" "${leader_rps}")" "$(percent_of "${rps}" "${self_rps}")"
   done
 }
 
@@ -150,18 +153,18 @@ generate_h1_table() {
 # HTTP/2 helpers
 # ---------------------------------------------------------------------------
 
-# Generate an HTTP/2 h2load results table for a given scenario.
+# Generate an HTTP/2 h2load results table for a given scenario. Rows are ranked by requests/sec, best first.
 # Args: $1=scenario, $2=self_rps
 generate_h2_table() {
   local scenario="$1"
   local self_rps="$2"
 
-  echo "| Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs Latte http |"
-  echo "|---------------|-------------:|-------:|-----------------:|-----------------:|--------------:|"
+  echo "| # | Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs leader | vs Latte http |"
+  echo "|--:|---------------|-------------:|-------:|-----------------:|-----------------:|----------:|--------------:|"
 
   jq -r --arg scenario "${scenario}" \
-    '[.results[] | select(.scenario == $scenario and .tool == "h2load")] | sort_by(if .server == "self" then "" else .server end) | .[] | [.server, (.metrics.rps | tostring), (.metrics.errors_other | tostring), (.metrics.avg_latency_us | tostring), (.metrics.p99_us | tostring)] | @tsv' \
-    "${LATEST}" | while IFS=$'\t' read -r server rps errors avg_lat p99_lat; do
+    '[.results[] | select(.scenario == $scenario and .tool == "h2load")] | sort_by(-.metrics.rps) | .[0].metrics.rps as $leader | to_entries[] | .key as $i | .value | [($i + 1 | tostring), ($leader | tostring), .server, (.metrics.rps | tostring), (.metrics.errors_other | tostring), (.metrics.avg_latency_us | tostring), (.metrics.p99_us | tostring)] | @tsv' \
+    "${LATEST}" | while IFS=$'\t' read -r rank leader_rps server rps errors avg_lat p99_lat; do
 
     display_name="$(server_display_name "${server}")"
 
@@ -173,18 +176,10 @@ generate_h2_table() {
       p99_lat_ms="$(printf "%.2f" "$(echo "scale=4; ${p99_lat} / 1000" | bc)")"
     fi
 
-    # Normalized performance vs Latte http
-    # Use bc for numeric zero-check since jq may output "0.00" rather than "0".
-    if [[ -n "${self_rps}" && "${self_rps}" != "null" ]] && \
-       [[ "$(echo "${self_rps} > 0" | bc -l 2>/dev/null)" == "1" ]]; then
-      normalized="$(echo "scale=1; ${rps} * 100 / ${self_rps}" | bc)"
-    else
-      normalized="?"
-    fi
-
     rps_formatted="$(printf "%'.0f" "${rps}")"
-    printf "| %-13s | %12s | %6s | %17s | %17s | %12s%% |\n" \
-      "${display_name}" "${rps_formatted}" "${errors}" "${avg_lat_ms}" "${p99_lat_ms}" "${normalized}"
+    printf "| %1s | %-13s | %12s | %6s | %16s | %16s | %9s | %13s |\n" \
+      "${rank}" "${display_name}" "${rps_formatted}" "${errors}" "${avg_lat_ms}" "${p99_lat_ms}" \
+      "$(percent_of "${rps}" "${leader_rps}")" "$(percent_of "${rps}" "${self_rps}")"
   done
 }
 
