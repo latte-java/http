@@ -52,10 +52,11 @@ OUTPUT="$(jq -n -r --slurpfile a "${BASELINE}" --slurpfile b "${CANDIDATE}" --ar
   def delta($old; $new): if $old == null or $new == null or $old == 0 then null else ($new - $old) / $old * 100 end;
   def fmt: if . == null then "—" else (if . > 0 then "+" else "" end) + (. * 10 | round / 10 | tostring) + " %" end;
   def ms: if . == null then "—" else (. / 10 | round / 100 | tostring) end;
-  # Mean rps and p99 per server/scenario, over however many trials the file has.
+  # Mean rps and p99 per server/scenario, over however many trials the file has. The p99 is null when a trial has none.
   def means: .results | group_by("\(.server)/\(.scenario)")
     | map({key: "\(.[0].server)/\(.[0].scenario)", value: {server: .[0].server, scenario: .[0].scenario,
-        rps: (map(.metrics.rps) | add / length), p99: (map(.metrics.p99_us) | add / length)}})
+        rps: (map(.metrics.rps) | add / length),
+        p99: (map(.metrics.p99_us) | if any(. == null) then null else add / length end)}})
     | from_entries;
   ($a[0] | means) as $base
   | [($b[0] | means)[] | . as $r | $base["\(.server)/\(.scenario)"] as $old | select($old != null)

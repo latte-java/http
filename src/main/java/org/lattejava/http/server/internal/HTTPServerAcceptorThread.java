@@ -89,6 +89,11 @@ public class HTTPServerAcceptorThread extends Thread {
         //   the server socket and fire up an HTTP worker, then we could consider seeing if we can improve performance here.
         Socket clientSocket = socket.accept();
         clientSocket.setSoTimeout((int) configuration.getInitialReadTimeoutDuration().toMillis());
+
+        // Send each flushed write at once. With Nagle's algorithm on, a small write waits for the client to acknowledge
+        // the write before it, and a client that delays its acknowledgements holds every such write back.
+        clientSocket.setTcpNoDelay(true);
+
         if (logger.isLoggable(Level.TRACE)) {
           String listenerAddress = listener.getBindAddress().toString() + ":" + listener.getPort();
           logger.log(Level.TRACE, "[{0}] Accepted inbound connection. [{1}] existing connections.", listenerAddress, clients.size());

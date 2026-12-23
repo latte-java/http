@@ -489,16 +489,25 @@ run_h2load_benchmark() {
 
   # Parse h2load text output.
   # h2load summary line: "finished in Xs, NNN.NN req/s, ..." -> rps
-  # h2load per-stat table columns: min, max, median, p95, p99, mean, sd, +/- sd
-  #   "request     :       81us     39.12ms       685us     1.45ms     2.12ms      792us   ..."
+  # h2load latency table: its columns depend on the version, so each value is found by its column name.
+  #   before 1.69.0: min, max, mean, sd, +/- sd                      (no p99)
+  #     "time for request:       81us     39.12ms      792us      1.02ms    91.20%"
+  #   from 1.69.0:   min, max, median, p95, p99, mean, sd, +/- sd
+  #     "request     :       81us     39.12ms       685us     1.45ms     2.12ms      792us   ..."
   # "status codes: N 2xx, ..." -> errors = total - 2xx
   local rps avg_lat_us p99_us errors total_req succeeded
 
   rps="$(echo "${h2load_output}" | grep -E 'req/s' | grep -oE '[0-9]+(\.[0-9]+)?\s+req/s' | grep -oE '^[0-9]+(\.[0-9]+)?' | head -1)"
-  # Extract the p99 (5th time value) and mean (6th time value) from the "request     :" row.
-  # awk reads the row: fields are "request", ":", min, max, median, p95, p99, mean, ...
-  avg_lat_us="$(echo "${h2load_output}" | grep 'request' | grep -v 'requests:' | awk 'NR==1 {print $8}')"
-  p99_us="$(echo "${h2load_output}" | grep 'request' | grep -v 'requests:' | awk 'NR==1 {print $7}')"
+
+  # Prints the request row's value under the named column, or nothing when this h2load has no such column.
+  h2load_request_stat() {
+    echo "${h2load_output}" | awk -v column="$1" '
+      $1 == "min" && $2 == "max" { for (i = 1; i <= NF; i++) if ($i == column && !index_of) index_of = i; next }
+      /^(time for )?request *:/ { sub(/^[^:]*:/, ""); count = split($0, values, " "); if (index_of && index_of <= count) print values[index_of]; exit }'
+  }
+
+  avg_lat_us="$(h2load_request_stat mean)"
+  p99_us="$(h2load_request_stat p99)"
 
   # Convert latency strings like "1.23ms" or "456us" to microseconds
   convert_to_us() {
@@ -515,7 +524,14 @@ run_h2load_benchmark() {
   }
 
   avg_lat_us="$(convert_to_us "${avg_lat_us:-0us}")"
-  p99_us="$(convert_to_us "${p99_us:-0us}")"
+  # A missing p99 is stored as null, not zero, so that it is never read as a measured value.
+  local p99_label="n/a"
+  if [[ -n "${p99_us}" ]]; then
+    p99_us="$(convert_to_us "${p99_us}")"
+    p99_label="$(printf "%'.0f us" "${p99_us}")"
+  else
+    p99_us="null"
+  fi
   rps="${rps:-0}"
 
   # Count errors: total requests minus succeeded (2xx)
@@ -561,8 +577,8 @@ run_h2load_benchmark() {
 
   RESULTS_JSON="$(echo "${RESULTS_JSON}" | jq --argjson entry "${result_entry}" '. + [$entry]')"
 
-  printf "    RPS: %'.0f | Avg Latency: %'.0f us | P99: %'.0f us | Errors: %d | Duration: %ds\n" \
-    "${rps}" "${avg_lat_us}" "${p99_us}" "${errors}" "${TIMER_ELAPSED}"
+  printf "    RPS: %'.0f | Avg Latency: %'.0f us | P99: %s | Errors: %d | Duration: %ds\n" \
+    "${rps}" "${avg_lat_us}" "${p99_label}" "${errors}" "${TIMER_ELAPSED}"
 }
 
 # --- Run benchmarks ---
@@ -660,7 +676,8 @@ done
 
 # --- Write results file ---
 
-FULL_RESULT="$(jq -n \
+# The results go in on standard input. Linux caps one argument at 128 KiB, and a run of several trials is larger.
+FULL_RESULT="$(echo "${RESULTS_JSON}" | jq \
   --argjson version 1 \
   --arg timestamp "${TIMESTAMP}" \
   --arg os "${OS}" \
@@ -678,7 +695,6 @@ FULL_RESULT="$(jq -n \
   --argjson gitDirty "${GIT_DIRTY}" \
   --arg cooldownLimit "${COOLDOWN_LIMIT_C}" \
   --argjson cooldownServers "${COOLDOWN_JSON}" \
-  --argjson results "${RESULTS_JSON}" \
   '{
     version: $version,
     timestamp: $timestamp,
@@ -700,7 +716,7 @@ FULL_RESULT="$(jq -n \
     git: { commit: $gitCommit, dirty: $gitDirty },
     cooldown: (if $cooldownLimit == "" then null
                else { limitC: ($cooldownLimit | tonumber), servers: $cooldownServers } end),
-    results: $results
+    results: .
   }'
 )"
 
@@ -716,9 +732,9 @@ echo ""
 printf "%-15s %-18s %12s %12s %12s %8s\n" "Server" "Scenario" "RPS" "Avg Lat(us)" "P99(us)" "Errors"
 printf "%-15s %-18s %12s %12s %12s %8s\n" "---------------" "------------------" "------------" "------------" "------------" "--------"
 
-echo "${RESULTS_JSON}" | jq -r '.[] | [.server, .scenario, (.metrics.rps | tostring), (.metrics.avg_latency_us | tostring), (.metrics.p99_us | tostring), ((.metrics.errors_connect + .metrics.errors_read + .metrics.errors_write + .metrics.errors_timeout + (.metrics.errors_other // 0)) | tostring)] | @tsv' | \
+echo "${RESULTS_JSON}" | jq -r '.[] | [.server, .scenario, (.metrics.rps | tostring), (.metrics.avg_latency_us | tostring), (.metrics.p99_us // "n/a" | tostring), ((.metrics.errors_connect + .metrics.errors_read + .metrics.errors_write + .metrics.errors_timeout + (.metrics.errors_other // 0)) | tostring)] | @tsv' | \
   while IFS=$'\t' read -r srv scn rps avg p99 errs; do
-    printf "%-15s %-18s %12.0f %12.0f %12d %8d\n" "${srv}" "${scn}" "${rps}" "${avg}" "${p99}" "${errs}"
+    printf "%-15s %-18s %12.0f %12.0f %12s %8d\n" "${srv}" "${scn}" "${rps}" "${avg}" "${p99}" "${errs}"
   done
 
 if [[ "${DO_UPDATE}" -eq 1 ]]; then

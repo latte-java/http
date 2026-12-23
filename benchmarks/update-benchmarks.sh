@@ -41,6 +41,16 @@ fi
 
 echo "Using results from: ${LATEST}"
 
+# A run with --trials has several results for each server and scenario. Publish the trial with the median requests/sec,
+# so that a row's throughput, latency and errors all come from one trial. With an even number of trials that is the
+# lower of the two middle ones.
+TRIALS="$(jq '[.results | group_by([.server, .scenario, .tool])[] | length] | max // 1' "${LATEST}")"
+PUBLISHED="$(mktemp)"
+trap 'rm -f "${PUBLISHED}"' EXIT
+jq '.results |= (group_by([.server, .scenario, .tool]) | map(sort_by(.metrics.rps) | .[((length - 1) / 2) | floor]))' \
+  "${LATEST}" > "${PUBLISHED}"
+LATEST="${PUBLISHED}"
+
 # Extract system info and timestamp
 TIMESTAMP="$(jq -r '.timestamp' "${LATEST}")"
 SYSTEM_DESC="$(jq -r '[.system.os, .system.arch, (.system.cpuCores | tostring) + " cores", .system.cpuModel] | join(", ")' "${LATEST}")"
@@ -56,6 +66,14 @@ RUN_NOTES="$(jq -r '
     + ([.cooldown.servers[] | "\(.server) \(.startC // "?") °C" + (if .waitedS >= 15 then " after \(.waitedS) s" else "" end)]
        | join(", ")) + ")._" else empty end)
 ' "${LATEST}")"
+if [[ "${TRIALS}" -gt 1 ]]; then
+  TRIALS_NOTE="_Each row is the median of ${TRIALS} trials._"
+  if [[ -n "${RUN_NOTES}" ]]; then
+    RUN_NOTES="${RUN_NOTES}"$'\n'"${TRIALS_NOTE}"
+  else
+    RUN_NOTES="${TRIALS_NOTE}"
+  fi
+fi
 
 MACHINE_LINE=""
 if [[ "${MACHINE_MODEL}" != "unknown" && -n "${MACHINE_MODEL}" ]]; then
@@ -147,9 +165,13 @@ generate_h2_table() {
 
     display_name="$(server_display_name "${server}")"
 
-    # Convert microseconds to milliseconds
+    # Convert microseconds to milliseconds. h2load before 1.69.0 reports no p99, which the results file holds as null.
     avg_lat_ms="$(printf "%.2f" "$(echo "scale=4; ${avg_lat} / 1000" | bc)")"
-    p99_lat_ms="$(printf "%.2f" "$(echo "scale=4; ${p99_lat} / 1000" | bc)")"
+    if [[ "${p99_lat}" == "null" ]]; then
+      p99_lat_ms="n/a"
+    else
+      p99_lat_ms="$(printf "%.2f" "$(echo "scale=4; ${p99_lat} / 1000" | bc)")"
+    fi
 
     # Normalized performance vs Latte http
     # Use bc for numeric zero-check since jq may output "0.00" rather than "0".
@@ -226,7 +248,7 @@ if jq -e '.results[] | select(.scenario == "high-concurrency" and .tool == "wrk"
 fi
 
 H1_FILE="$(mktemp)"
-trap 'rm -f "${H1_FILE}"' EXIT
+trap 'rm -f "${PUBLISHED}" "${H1_FILE}"' EXIT
 
 if [[ "${HAS_H1_DATA}" == "true" ]]; then
   SELF_RPS="$(jq -r --arg s "${H1_SCENARIO}" '.results[] | select(.server == "self" and .scenario == $s and .tool == "wrk") | .metrics.rps' "${LATEST}" 2>/dev/null | head -1 || echo "0")"
@@ -316,7 +338,7 @@ for tls_scenario in "h2-tls-hello" "h2-tls-high-stream-concurrency"; do
 done
 
 H2_FILE="$(mktemp)"
-trap 'rm -f "${H1_FILE}" "${H2_FILE}"' EXIT
+trap 'rm -f "${PUBLISHED}" "${H1_FILE}" "${H2_FILE}"' EXIT
 
 if [[ "${ANY_H2}" == "true" ]]; then
   {
@@ -374,7 +396,7 @@ fi
 # ---------------------------------------------------------------------------
 
 SUMMARY_FILE="$(mktemp)"
-trap 'rm -f "${H1_FILE}" "${H2_FILE}" "${SUMMARY_FILE}"' EXIT
+trap 'rm -f "${PUBLISHED}" "${H1_FILE}" "${H2_FILE}" "${SUMMARY_FILE}"' EXIT
 
 if jq -e '.results[] | select(.scenario == "h2-io" and .tool == "h2load")' "${LATEST}" &>/dev/null; then
   IO_SELF_RPS="$(jq -r '.results[] | select(.server == "self" and .scenario == "h2-io" and .tool == "h2load") | .metrics.rps' "${LATEST}" 2>/dev/null | head -1)"
@@ -388,12 +410,12 @@ if jq -e '.results[] | select(.scenario == "h2-io" and .tool == "h2load")' "${LA
     [[ -z "${H2_HELLO_SELF_RPS}" || "${H2_HELLO_SELF_RPS}" == "null" ]] && H2_HELLO_SELF_RPS="0"
   fi
 
-  HAS_BASELINE=false
-  BASELINE_SELF_RPS="0"
-  if jq -e '.results[] | select(.scenario == "baseline" and .tool == "wrk")' "${LATEST}" &>/dev/null; then
-    HAS_BASELINE=true
-    BASELINE_SELF_RPS="$(jq -r '.results[] | select(.server == "self" and .scenario == "baseline" and .tool == "wrk") | .metrics.rps' "${LATEST}" 2>/dev/null | head -1 || echo "0")"
-    [[ -z "${BASELINE_SELF_RPS}" || "${BASELINE_SELF_RPS}" == "null" ]] && BASELINE_SELF_RPS="0"
+  HAS_HELLO=false
+  HELLO_SELF_RPS="0"
+  if jq -e '.results[] | select(.scenario == "hello" and .tool == "wrk")' "${LATEST}" &>/dev/null; then
+    HAS_HELLO=true
+    HELLO_SELF_RPS="$(jq -r '.results[] | select(.server == "self" and .scenario == "hello" and .tool == "wrk") | .metrics.rps' "${LATEST}" 2>/dev/null | head -1 || echo "0")"
+    [[ -z "${HELLO_SELF_RPS}" || "${HELLO_SELF_RPS}" == "null" ]] && HELLO_SELF_RPS="0"
   fi
 
   {
@@ -412,10 +434,10 @@ if jq -e '.results[] | select(.scenario == "h2-io" and .tool == "h2load")' "${LA
     generate_h2_table "h2-io" "${IO_SELF_RPS}"
     echo ""
 
-    if [[ "${HAS_BASELINE}" == "true" ]]; then
-      echo "**HTTP/1.1 scenario: \`baseline\`** (\`wrk\`, \`GET /\`, 12 threads × 100 connections, plain HTTP)"
+    if [[ "${HAS_HELLO}" == "true" ]]; then
+      echo "**HTTP/1.1 scenario: \`hello\`** (\`wrk\`, \`GET /hello\`, 12 threads × 100 connections, plain HTTP)"
       echo ""
-      generate_h1_table "baseline" "wrk" "${BASELINE_SELF_RPS}"
+      generate_h1_table "hello" "wrk" "${HELLO_SELF_RPS}"
       echo ""
     fi
 

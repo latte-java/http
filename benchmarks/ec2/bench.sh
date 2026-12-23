@@ -199,10 +199,12 @@ cmd_start() {
   remote 'mkdir -p ~/bench && rm -f ~/bench/exit-code ~/bench/pid'
   scp -q "${SSH_OPTS[@]}" "${STATE}/repo.bundle" "${SCRIPT_DIR}/remote-run.sh" "${REMOTE_USER}@${HOST}:bench/"
 
-  # setsid and nohup detach the run from this SSH session. The label comes first so that a --label in "$@" wins.
+  # setsid and nohup detach the run from this SSH session. It must be one command with its own redirects: put behind
+  # `cd ... &&`, the remote shell keeps a copy of itself waiting on it with the session's output still open, and ssh
+  # does not return until the run ends. The label comes first so that a --label in "$@" wins.
   local args
   args="$(printf '%q ' "${commit}" --label "${label}" "$@")"
-  remote "cd ~/bench && nohup setsid bash remote-run.sh ${args} >run.log 2>&1 </dev/null &"
+  remote "nohup setsid bash ~/bench/remote-run.sh ${args} >~/bench/run.log 2>&1 </dev/null &"
   echo "Started. Follow it with [$0 wait]."
 }
 

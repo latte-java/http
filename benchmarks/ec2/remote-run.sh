@@ -5,8 +5,9 @@
 #
 # Licensed under the MIT License. See LICENSE in the project root for full license text.
 #
-# Runs on the EC2 instance, started by bench.sh. Installs the JDK and Latte, unpacks the commit bench.sh sent as a git
-# bundle, builds the library, runs run-benchmarks.sh, and leaves the results in ~/bench/export for bench.sh to fetch.
+# Runs on the EC2 instance, started by bench.sh. Unpacks the commit bench.sh sent as a git bundle, installs Latte and
+# JDK 25, builds the library, runs run-benchmarks.sh, and leaves the results in ~/bench/export.
+# Exits non-zero if run-benchmarks.sh skipped a server or a scenario.
 #
 # Usage: remote-run.sh <commit> [run-benchmarks.sh options]
 #
@@ -50,30 +51,6 @@ for cmd in curl git jq lsof wrk h2load; do
   }
 done
 
-# --- JDK and Latte ---
-# The same steps as .github/workflows/test.yml.
-
-step "Installing javaenv, Latte and JDK 25"
-export PATH="${HOME}/.local/bin:${PATH}"
-curl -fsSL https://lattejava.org/javaenv/install | bash
-curl -fsSL https://lattejava.org/cli/install | bash
-javaenv install 25
-
-JAVA_HOME="$(JAVAENV_VERSION=25 javaenv home)"
-export JAVA_HOME
-export PATH="${JAVA_HOME}/bin:${PATH}"
-java -version
-
-# The CI workflow writes this placeholder file before it builds. Nothing is published from here.
-mkdir -p "${HOME}/.config/latte"
-if [[ ! -f "${HOME}/.config/latte/config.properties" ]]; then
-  cat >"${HOME}/.config/latte/config.properties" <<'EOF'
-latteRepositoryS3AccessKeyID=unused
-latteRepositoryS3SecretAccessKey=unused
-latteRepositoryS3URL=https://unused.r2.cloudflarestorage.com
-EOF
-fi
-
 # --- Source ---
 
 step "Unpacking commit [${COMMIT}]"
@@ -89,6 +66,31 @@ if [[ "${ACTUAL}" != "${COMMIT}" ]]; then
   exit 1
 fi
 
+# --- JDK and Latte ---
+# The same steps as .github/workflows/test.yml.
+
+step "Installing javaenv, Latte and JDK 25"
+export PATH="${HOME}/.local/bin:${PATH}"
+curl -fsSL https://lattejava.org/javaenv/install | bash
+curl -fsSL https://lattejava.org/cli/install | bash
+
+# One JDK for everything: Latte runs on it, every project.latte compiles with it, and every server runs on it.
+javaenv install 25
+JAVA_HOME="$(JAVAENV_VERSION=25 javaenv home)"
+export JAVA_HOME
+export PATH="${JAVA_HOME}/bin:${PATH}"
+java -version
+
+# The CI workflow writes this placeholder file before it builds. Nothing is published from here.
+mkdir -p "${HOME}/.config/latte"
+if [[ ! -f "${HOME}/.config/latte/config.properties" ]]; then
+  cat >"${HOME}/.config/latte/config.properties" <<'EOF'
+latteRepositoryS3AccessKeyID=unused
+latteRepositoryS3SecretAccessKey=unused
+latteRepositoryS3URL=https://unused.r2.cloudflarestorage.com
+EOF
+fi
+
 # --- Build ---
 # The benchmark servers depend on the integration build of the library, so it has to be published locally first.
 
@@ -100,7 +102,7 @@ latte clean int --skipTests
 
 step "Running the benchmarks: run-benchmarks.sh $*"
 cd "${REPO}/benchmarks"
-./run-benchmarks.sh "$@"
+./run-benchmarks.sh "$@" 2>&1 | tee "${WORK}/suite.log"
 
 # --- Export ---
 
@@ -117,6 +119,13 @@ done
 
 if [[ "${FOUND}" -eq 0 ]]; then
   echo "ERROR: run-benchmarks.sh wrote no results file." >&2
+  exit 1
+fi
+
+# run-benchmarks.sh carries on past a server that fails to build or start, and still exits 0. The results above are
+# exported either way, but a run with gaps must not pass as a complete one.
+if grep -E "(ERROR|WARNING): .*skipping\." "${WORK}/suite.log"; then
+  echo "ERROR: run-benchmarks.sh skipped the items above, so the results are incomplete." >&2
   exit 1
 fi
 

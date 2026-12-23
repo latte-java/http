@@ -185,40 +185,40 @@ On HTTP/2, Latte HTTP and Netty are the two fastest servers in every scenario. L
 
 | Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs Latte http |
 |---------------|-------------:|-------:|-----------------:|-----------------:|--------------:|
-| Latte http    |      389,611 |      0 |              0.23 |              1.30 |        100.0% |
-| Helidon       |      111,743 |      0 |              0.90 |              1.53 |         28.6% |
-| Jetty         |      337,987 |      0 |              0.27 |              0.69 |         86.7% |
-| Netty         |      288,853 |      0 |              0.34 |              0.73 |         74.1% |
-| Apache Tomcat |       60,401 |      0 |              1.65 |              3.22 |         15.5% |
-| Undertow      |       99,615 |     97 |              0.82 |              1.42 |         25.5% |
+| Latte http    |      209,913 |      0 |              0.46 |              0.62 |        100.0% |
+| Helidon       |       56,346 |      0 |              1.76 |              2.03 |         26.8% |
+| Jetty         |      250,185 |      0 |              0.36 |              0.47 |        119.1% |
+| Netty         |       73,793 |      0 |              1.29 |              1.43 |         35.1% |
+| Apache Tomcat |       23,430 |      0 |              4.26 |              5.89 |         11.1% |
+| Undertow      |       36,641 |      0 |              2.72 |              3.09 |         17.4% |
 
 **Headline scenario: `h2-io`** (handler does `Thread.sleep(10ms)` per request, 10 conns × 100 streams = 1000 in-flight)
 
 | Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs Latte http |
 |---------------|-------------:|-------:|-----------------:|-----------------:|--------------:|
-| Latte http    |       63,247 |      0 |             15.72 |             19.97 |        100.0% |
-| Helidon       |       60,796 |      0 |             16.17 |             20.08 |         96.1% |
-| Jetty         |       13,940 |      0 |             71.58 |            104.96 |         22.0% |
-| Netty         |       83,069 |      0 |             12.03 |             13.29 |        131.3% |
-| Apache Tomcat |       15,158 |      0 |             65.87 |             72.86 |         23.9% |
-| Undertow      |        6,516 |      0 |            153.04 |            164.60 |         10.3% |
+| Latte http    |       98,266 |      0 |             10.15 |             10.33 |        100.0% |
+| Helidon       |       94,665 |      0 |             10.55 |             17.41 |         96.3% |
+| Jetty         |       15,846 |      0 |             17.02 |             10.17 |         16.1% |
+| Netty         |       84,230 |      0 |             11.87 |             12.71 |         85.7% |
+| Apache Tomcat |       19,713 |      0 |             50.68 |             50.80 |         20.0% |
+| Undertow      |       50,540 |      0 |             19.76 |             20.45 |         51.4% |
 
-**HTTP/1.1 scenario: `baseline`** (`wrk`, `GET /`, 12 threads × 100 connections, plain HTTP)
+**HTTP/1.1 scenario: `hello`** (`wrk`, `GET /hello`, 12 threads × 100 connections, plain HTTP)
 
 | Server         | Requests/sec | Failures/sec | Avg latency (ms) | P99 latency (ms) | vs Latte http |
 |----------------|-------------:|-------------:|-----------------:|-----------------:|--------------:|
-| Latte http     |      109,228 |            0 |              0.87 |              1.00 |        100.0% |
-| Helidon        |      111,066 |            0 |              0.86 |              0.98 |        101.6% |
-| JDK HttpServer |      112,652 |            0 |              0.85 |              1.21 |        103.1% |
-| Jetty          |      106,163 |            0 |              1.15 |              3.29 |         97.1% |
-| Netty          |      128,421 |            0 |              0.76 |              0.93 |        117.5% |
-| Apache Tomcat  |      103,912 |            0 |              0.91 |              1.63 |         95.1% |
-| Undertow       |      103,869 |            0 |              0.93 |              1.08 |         95.0% |
+| Latte http     |    1,003,432 |            0 |              0.12 |              0.88 |        100.0% |
+| Helidon        |    1,070,976 |            0 |              0.10 |              0.58 |        106.7% |
+| JDK HttpServer |      222,529 |            0 |              0.43 |              0.72 |         22.1% |
+| Jetty          |      953,243 |            0 |              0.11 |              0.56 |         94.9% |
+| Netty          |    1,171,695 |            0 |              0.09 |              0.79 |        116.7% |
+| Apache Tomcat  |      320,481 |            0 |              0.31 |              1.01 |         31.9% |
+| Undertow       |      241,090 |            0 |              0.51 |              2.24 |         24.0% |
 
 **See [benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md)** for every scenario across all six servers — including HTTP/1, CPU-bound, multiplexed stream concurrency, browser-shape connection concurrency, large-response throughput, and per-scenario rationale on what each scenario was designed to expose.
 
-_Benchmark performed 2026-12-22 on Darwin, arm64, 10 cores, Apple M4, 32GB RAM (MacBook Air)._
-_OS: macOS 27.0.1._
+_Benchmark performed 2026-12-23 on Linux, aarch64, 64 cores, Neoverse-N1, 125GB RAM (c6g.metal)._
+_OS: Ubuntu 24.04.5 LTS._
 _Java: openjdk version "25.0.5.1" 2026-11-17 LTS._
 <!-- README:PERFORMANCE:END -->
 
