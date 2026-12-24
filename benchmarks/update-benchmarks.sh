@@ -75,6 +75,17 @@ if [[ "${TRIALS}" -gt 1 ]]; then
   fi
 fi
 
+# The command the run recorded. Results files from before that field get the scenario list of the section instead,
+# with the options the file shows were used.
+COMMAND="$(jq -r '.command // empty' "${LATEST}")"
+FALLBACK_OPTIONS=""
+if [[ "${TRIALS}" -gt 1 ]]; then
+  FALLBACK_OPTIONS+=" --trials ${TRIALS}"
+fi
+if jq -e '.cooldown' "${LATEST}" &>/dev/null; then
+  FALLBACK_OPTIONS+=" --cooldown"
+fi
+
 MACHINE_LINE=""
 if [[ "${MACHINE_MODEL}" != "unknown" && -n "${MACHINE_MODEL}" ]]; then
   MACHINE_LINE=" (${MACHINE_MODEL})"
@@ -294,10 +305,12 @@ if [[ "${HAS_H1_DATA}" == "true" ]]; then
     echo "To reproduce:"
     echo '```bash'
     echo "cd benchmarks"
-    if [[ "${HAS_HIGH_CONCURRENCY}" == "true" ]]; then
-      echo "./run-benchmarks.sh --scenarios ${H1_SCENARIO},high-concurrency"
+    if [[ -n "${COMMAND}" ]]; then
+      echo "${COMMAND}"
+    elif [[ "${HAS_HIGH_CONCURRENCY}" == "true" ]]; then
+      echo "./run-benchmarks.sh --scenarios ${H1_SCENARIO},high-concurrency${FALLBACK_OPTIONS}"
     else
-      echo "./run-benchmarks.sh --scenarios ${H1_SCENARIO}"
+      echo "./run-benchmarks.sh --scenarios ${H1_SCENARIO}${FALLBACK_OPTIONS}"
     fi
     echo "./update-benchmarks.sh"
     echo '```'
@@ -387,7 +400,11 @@ if [[ "${ANY_H2}" == "true" ]]; then
     echo "To reproduce (requires \`brew install nghttp2\`):"
     echo '```bash'
     echo "cd benchmarks"
-    echo "./run-benchmarks.sh --scenarios h2-hello,h2-high-stream-concurrency,h2-high-connection-concurrency,h2-compute,h2-io,h2-stream,h2-large-response,h2-tls-hello,h2-tls-high-stream-concurrency"
+    if [[ -n "${COMMAND}" ]]; then
+      echo "${COMMAND}"
+    else
+      echo "./run-benchmarks.sh --scenarios h2-hello,h2-high-stream-concurrency,h2-high-connection-concurrency,h2-compute,h2-io,h2-stream,h2-large-response,h2-tls-hello,h2-tls-high-stream-concurrency${FALLBACK_OPTIONS}"
+    fi
     echo "./update-benchmarks.sh"
     echo '```'
   } > "${H2_FILE}"

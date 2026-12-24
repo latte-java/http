@@ -4,7 +4,7 @@ Auto-generated benchmark results. To regenerate, run `./run-benchmarks.sh --upda
 
 ## Methodology in one paragraph
 
-Each scenario runs against six servers — Latte (`self`), Jetty, Tomcat, Netty, Undertow (NIO/XNIO), and the JDK's built-in HttpServer (HTTP/1.1 scenarios only, as a zero-dependency baseline) — with identical wire-level load (same `wrk` or `h2load` invocation, same request shape). Numbers below are a single 30-second trial per scenario. Published runs use `--cooldown`, which waits before each server until the CPU is back near its starting temperature, to remove accumulated-thermal bias from sustained multi-vendor matrices. The `benchmarks/README.md` document describes what each scenario is designed to expose and which vendor handler-implementation asymmetries are deliberate.
+Each scenario runs against six servers — Latte (`self`), Jetty, Tomcat, Netty, Undertow (NIO/XNIO), and the JDK's built-in HttpServer (HTTP/1.1 scenarios only, as a zero-dependency baseline) — with identical wire-level load (same `wrk` or `h2load` invocation, same request shape). Each trial runs for 30 seconds. The notes under each section say how many trials a row is the median of, and each section ends with the command that reproduces it. `--cooldown` waits before each server until the CPU is back near its starting temperature, to remove accumulated-thermal bias from sustained multi-vendor matrices. It needs macOS on Apple Silicon, so a run on Linux doesn't use it; the notes carry a cooldown line when it was on. The `benchmarks/README.md` document describes what each scenario is designed to expose and which vendor handler-implementation asymmetries are deliberate.
 
 ## How to read these tables
 
@@ -54,7 +54,7 @@ _Each row is the median of 3 trials._
 To reproduce:
 ```bash
 cd benchmarks
-./run-benchmarks.sh --scenarios hello,high-concurrency
+./run-benchmarks.sh --scenarios hello,high-concurrency --trials 3
 ./update-benchmarks.sh
 ```
 <!-- H1-BENCHMARK-END -->
@@ -194,7 +194,7 @@ _Each row is the median of 3 trials._
 To reproduce (requires `brew install nghttp2`):
 ```bash
 cd benchmarks
-./run-benchmarks.sh --scenarios h2-hello,h2-high-stream-concurrency,h2-high-connection-concurrency,h2-compute,h2-io,h2-stream,h2-large-response,h2-tls-hello,h2-tls-high-stream-concurrency
+./run-benchmarks.sh --scenarios h2-hello,h2-high-stream-concurrency,h2-high-connection-concurrency,h2-compute,h2-io,h2-stream,h2-large-response,h2-tls-hello,h2-tls-high-stream-concurrency --trials 3
 ./update-benchmarks.sh
 ```
 <!-- H2-BENCHMARK-END -->

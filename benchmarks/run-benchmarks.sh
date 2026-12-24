@@ -70,6 +70,8 @@ usage() {
 }
 
 # Parse arguments
+# The options this run was started with, recorded in the results so the report can show how to reproduce it.
+RUN_ARGS="$*"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --servers)   SERVERS="${2//,/ }"; shift 2 ;;
@@ -691,6 +693,7 @@ FULL_RESULT="$(echo "${RESULTS_JSON}" | jq \
   --arg description "Local benchmark" \
   --arg wrkVersion "${WRK_VERSION}" \
   --arg h2loadVersion "${H2LOAD_VERSION}" \
+  --arg command "./run-benchmarks.sh${RUN_ARGS:+ ${RUN_ARGS}}" \
   --arg gitCommit "${GIT_COMMIT}" \
   --argjson gitDirty "${GIT_DIRTY}" \
   --arg cooldownLimit "${COOLDOWN_LIMIT_C}" \
@@ -698,6 +701,7 @@ FULL_RESULT="$(echo "${RESULTS_JSON}" | jq \
   '{
     version: $version,
     timestamp: $timestamp,
+    command: $command,
     system: {
       os: $os,
       arch: $arch,
