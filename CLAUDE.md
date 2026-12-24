@@ -8,7 +8,7 @@ Zero-dependency HTTP server library for Java 25+ using virtual threads and block
 
 ## Documentation
 
-- `docs/design/` — all design documents and specs (filenames prefixed with `YYYY-MM-DD-` creation date)
+- `docs/design/` — all design documents and specs (filenames prefixed with `YYYY-MM-DD-` creation date). The exceptions are `HTTP1.1.md`, `HTTP2.md` and `HTTP3.md`: undated, always-current conformance references to update whenever protocol behavior changes
 - `docs/implementation/` — all implementation plans (filenames prefixed with `YYYY-MM-DD-` creation date)
 
 ## Build System

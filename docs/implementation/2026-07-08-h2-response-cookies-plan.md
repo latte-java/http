@@ -279,7 +279,7 @@ Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>"
 **Files:**
 - Modify: `src/main/java/org/lattejava/http/server/internal/h2/HTTP2OutputProtocol.java` (`commitHeaders`, top of method)
 - Test: `src/test/java/org/lattejava/http/tests/server/ResponseSplittingTest.java` (becomes a `BaseHTTP2RawTest` subclass; gains 2 raw-frame wire tests)
-- Modify: `docs/design/2026-05-05-HTTP2.md` (Response-splitting defense row, line ~208)
+- Modify: `docs/design/HTTP2.md` (Response-splitting defense row, line ~208)
 
 **Interfaces:**
 - Consumes: `HTTPTools.validateResponse(HTTPResponse)` from Task 1; `BaseHTTP2RawTest.openH2CConnection(int)`, `writeFrameHeader(OutputStream, int, int, int, int)`; `BaseTest.makeServer(String, HTTPHandler, HTTPListenerConfiguration)`; `HTTPListenerConfiguration(int).withSniffProtocolVersion(true)` for h2c prior knowledge.
@@ -434,7 +434,7 @@ Expected: PASS — proves the benign h2 cookie round-trips from Task 2 survive t
 
 - [ ] **Step 5: Update the stale design-doc claim**
 
-In `docs/design/2026-05-05-HTTP2.md` (~line 208), replace the row:
+In `docs/design/HTTP2.md` (~line 208), replace the row:
 
 ```markdown
 | Response-splitting defense | ✅ | Reuses choke point at `HTTPResponse.setHeader/addHeader/sendRedirect/Cookie` (audit Vuln 4 fix). Implicit via existing h1.1 defense. |
@@ -449,7 +449,7 @@ with:
 - [ ] **Step 6: Commit**
 
 ```bash
-git add src/main/java/org/lattejava/http/server/internal/h2/HTTP2OutputProtocol.java src/test/java/org/lattejava/http/tests/server/ResponseSplittingTest.java docs/design/2026-05-05-HTTP2.md
+git add src/main/java/org/lattejava/http/server/internal/h2/HTTP2OutputProtocol.java src/test/java/org/lattejava/http/tests/server/ResponseSplittingTest.java docs/design/HTTP2.md
 git commit -m "fix: Apply the response-splitting choke point to HTTP/2 HEADERS emission
 
 Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>"

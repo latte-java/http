@@ -34,7 +34,7 @@ Each entry should cite the relevant code and (where applicable) tests.
 | Form | Status | Notes |
 |---|---|---|
 | origin-form (`/path?query`) | ✅ | Primary form; covered by most tests. |
-| absolute-form (`http://host/path`) | ⚠️ | Parser accepts (any printable ASCII passes `HTTPTools.isURICharacter`), but no tests confirm the handler sees the expected path. Required for proxy-style requests. |
+| absolute-form (`http://host/path`) | ⚠️ | Parser accepts (any printable ASCII passes `HTTPTools.isURICharacter`), but the target reaches the handler unparsed, so it isn't routed by its path, and the `Host` header stays the host. Pinned as a known gap in `HTTP11ProbeHarnessTest`. |
 | authority-form (`host:port`) | ⚠️ | Used with CONNECT only. Parser accepts; no tests. |
 | asterisk-form (`*`) | ✅ | `RequestPreambleConformanceTest.options_asterisk_form_accepted` |
 
@@ -45,18 +45,18 @@ Each entry should cite the relevant code and (where applicable) tests.
 | Feature | Status | Notes |
 |---|---|---|
 | `Content-Length` request body | ✅ | `HTTPInputStream` + `FixedLengthInputStream`. |
-| `Transfer-Encoding: chunked` request body | ✅ | `ChunkedInputStream`. Strict TE parsing — only exact `chunked` accepted. `HTTPWorker.validatePreamble`. |
-| Reject CL+TE coexistence | ✅ | `HTTPWorker.java:423-429`. Smuggling defense. |
-| Reject multiple Content-Length headers | ✅ | `HTTPWorker.java:439-446`. |
-| Reject multiple Transfer-Encoding headers | ✅ | `HTTPWorker.java:406-412`. |
-| Reject non-`chunked` TE values | ✅ | `HTTPWorker.java:414-421`. |
+| `Transfer-Encoding: chunked` request body | ✅ | `ChunkedInputStream`. Strict TE parsing — only exact `chunked` accepted. `HTTP1Validator.validatePreamble`. |
+| Reject CL+TE coexistence | ✅ | `HTTP1Validator`. Smuggling defense. `TransferEncodingSmugglingTest`. |
+| Reject multiple Content-Length headers | ✅ | `HTTP1Validator`. |
+| Reject multiple Transfer-Encoding headers | ✅ | `HTTP1Validator`. |
+| Reject non-`chunked` TE values | ✅ | `HTTP1Validator`. |
 | Chunk extensions (`5;name=value`) | ✅ | `RequestPreambleConformanceTest.chunk_extensions_parsed_and_discarded` |
 | Invalid chunk size rejected | ✅ | A chunk size that is missing, longer than 7 hex digits, or above `maxRequestChunkSize` is the client's error: `400`, connection closed, logged at DEBUG. `ChunkException` is a `BadRequestException`. `ChunkedTest.chunkedRequest_invalidChunkSize` |
 | Request trailers | ✅ | `RequestTrailersTest`, `HTTPRequestTrailersAPITest` |
 | `Content-Length` response | ✅ | Set by handler or auto by output stream. |
 | `Transfer-Encoding: chunked` response | ✅ | `ChunkedOutputStream`. Auto-applied when handler doesn't set CL. |
-| Strip CL/TE on 204/304 | ✅ | `HTTPOutputStream.java:212-215`. |
-| TE wins over CL on response | ✅ | `HTTPOutputStream.java:217-221`. |
+| Strip CL/TE on 204/304 | ✅ | `HTTP1OutputProtocol`. |
+| TE wins over CL on response | ✅ | `HTTP1OutputProtocol`. |
 | Response trailers (sending) | ✅ | `ResponseTrailersTest`, `HTTPResponseTrailersAPITest` |
 | `TE: trailers` request signaling | ✅ | `ResponseTrailersTest.trailers_dropped_without_te_trailers` |
 
@@ -66,7 +66,7 @@ Each entry should cite the relevant code and (where applicable) tests.
 
 | Feature | Status | Notes |
 |---|---|---|
-| Persistent connections (HTTP/1.1 default) | ✅ | `HTTPWorker.keepSocketAlive`. |
+| Persistent connections (HTTP/1.1 default) | ✅ | `HTTP1Connection.keepSocketAlive`. |
 | HTTP/1.0 explicit `Connection: keep-alive` | ✅ | `HTTPRequest.isKeepAlive` HTTP/1.0 path. |
 | `Connection: close` honored | ✅ | Server closes after response. |
 | Multi-token Connection header parsing | ✅ | `HTTPRequest.isKeepAlive` parses comma-separated tokens, aggregates across multiple Connection lines, case-insensitive. `HTTP11SocketTest.connection_close_token_*`, `HTTP10SocketTest.connection_keep_alive_token_among_others_HTTP10`. |
@@ -84,9 +84,9 @@ Each entry should cite the relevant code and (where applicable) tests.
 |---|---|---|
 | `Date` (origin server with clock — MUST) | ✅ | Auto-set in IMF-fixdate (RFC 1123) format before handler invocation. Cached at one-second resolution via `DateTools.currentHTTPDate`. Handler can override with its own value or call `removeHeader` to suppress. Configurable via `withSendDateHeader` (default `true`). `DateHeaderTest`. |
 | `Server` | 🚫 | Handler responsibility. |
-| `Vary: Accept-Encoding` on compressed responses | ✅ | `HTTPOutputStream.java:245`, `:251`, `:289`. |
+| `Vary: Accept-Encoding` on compressed responses | ✅ | `HTTPOutputStream`. |
 | `Content-Encoding` on compressed responses | ✅ | `HTTPOutputStream`. |
-| `Connection` echo on each response | ✅ | `HTTPWorker.java:130`. |
+| `Connection` echo on each response | ✅ | `HTTP1Connection`. |
 
 ---
 
@@ -94,13 +94,13 @@ Each entry should cite the relevant code and (where applicable) tests.
 
 | Feature | Status | Notes |
 |---|---|---|
-| `Host` header required | ✅ | `HTTPWorker.java:383-388`. |
-| Reject duplicate `Host` headers | ✅ | `HTTPWorker.java:390-397`. |
+| `Host` header required | ✅ | `HTTP1Validator`. |
+| Reject duplicate `Host` headers | ✅ | `HTTP1Validator`. |
 | Empty `Host` value handling | ✅ | Rejected with 400. `RequestPreambleConformanceTest.empty_host_value_rejected` |
 | Invalid `Host` value rejected | ✅ | The value must be `uri-host [ ":" port ]` (RFC 9112 §3.2, RFC 3986 §3.2.2): a registered name, an IPv4 address or an IPv6 address in square brackets, with an optional port. User information, a path, whitespace or a port that is not a number up to 65535 gets a `400`. A comma is a legal registered-name character, so `a,b` is accepted as one host name that `getHost()` returns whole, while `a, b` is rejected for its space. Case, a trailing dot, underscores and percent-encoded octets are accepted and not normalized. `HTTPTools.isValidHost`, `HTTP1Validator`, `HTTP11SocketTest.host_header_invalid_value`, `HTTPToolsTest` |
-| Protocol version `HTTP/1.0` and `HTTP/1.1` accepted | ✅ | `HTTPWorker.java:374-381`. |
+| Protocol version `HTTP/1.0` and `HTTP/1.1` accepted | ✅ | `HTTP1Validator`. |
 | `505 HTTP Version Not Supported` for other versions | ✅ | Same. |
-| Reject control characters in header names | ✅ | `BareLineFeedHeaderTest.control_characters_in_header_name`. |
+| Reject control characters in header names | ✅ | `HTTP11SocketTest.control_characters_in_header_name`. |
 | Reject bare LF as line terminator | ✅ | `BareLineFeedHeaderTest`. |
 | Reject bare CR | ✅ | `RequestPreambleConformanceTest.bare_cr_in_header_value_rejected` |
 | Ignore empty lines (CRLF) before the request line (RFC 9112 §2.2) | ✅ | CRLF only; the bytes count toward the maximum header size. `RequestPreambleConformanceTest.empty_lines_before_first_request`, `empty_line_after_request_skipped`. |
@@ -116,7 +116,7 @@ Each entry should cite the relevant code and (where applicable) tests.
 | Status class | Suppress body | Notes |
 |---|---|---|
 | 1xx Informational | ⚠️ | 100-continue handled separately by Expect path. 101/103 — server has no path that returns these. If a handler does, no auto suppression. |
-| 204 No Content | ✅ | `HTTPOutputStream.java:212`. |
+| 204 No Content | ✅ | `HTTP1OutputProtocol`. |
 | 304 Not Modified | ✅ | Same. |
 | Other 2xx/3xx/4xx/5xx | ✅ | Body emitted normally. |
 
@@ -126,11 +126,11 @@ Each entry should cite the relevant code and (where applicable) tests.
 
 | Feature | Status | Notes |
 |---|---|---|
-| Request `Content-Encoding: gzip` decompression | ✅ | `HTTPInputStream.java:181-185`. |
+| Request `Content-Encoding: gzip` decompression | ✅ | `HTTPInputStream`. |
 | Request `Content-Encoding: deflate` decompression | ✅ | Same. |
-| Reject unknown `Content-Encoding` | ✅ | `HTTPWorker.java:460-471` returns 415. |
+| Reject unknown `Content-Encoding` | ✅ | `HTTP1Validator` returns 415. |
 | Response gzip/deflate | ✅ | Driven by `Accept-Encoding`. |
-| `Accept-Language` parsing | ✅ | `HTTPRequest.java:768-776`. Handler responsibility for actual i18n. |
+| `Accept-Language` parsing | ✅ | `HTTPRequest.getLocales`. Handler responsibility for actual i18n. |
 | `Accept-Charset` | 🚫 | Deprecated by RFC 9110; handler responsibility if needed. |
 
 ---
@@ -139,8 +139,8 @@ Each entry should cite the relevant code and (where applicable) tests.
 
 | Feature | Status | Notes |
 |---|---|---|
-| `Expect: 100-continue` | ✅ | `HTTPWorker.java:146-160`, `ExpectValidator`. |
-| Custom validator hook | ✅ | `HTTPServerConfiguration.withExpectValidator`. |
+| `Expect: 100-continue` | ✅ | `HTTP1Connection`, `ExpectValidator`. |
+| Custom validator hook | ✅ | `HTTP1Configuration.withExpectValidator`. |
 | `417 Expectation Failed` path | ✅ | `ExpectTest`. |
 | Reject other Expect values | ✅ | RFC 9110 §10.1.1. `ExpectTest.expect_other_value_returns_417` |
 
@@ -204,7 +204,7 @@ Items grouped by effort and value:
 **Required for "compliant" claim:** complete.
 
 **Low-effort hardening:** complete (Plan A 2026-05-05).
-Remaining: absolute-form and authority-form request-target tests (§3).
+Remaining: absolute-form and authority-form request-target handling (§2).
 
 **Medium-effort features:**
 - Range requests / 206 / `Accept-Ranges`
