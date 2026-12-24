@@ -182,8 +182,9 @@ This rewrites the generated sections of [`BENCHMARKS.md`](BENCHMARKS.md) (betwee
 `H2-BENCHMARK` markers) and the summary in the root `README.md` (between the `README:PERFORMANCE` markers).
 
 Each scenario ranks competitors best first and shows both the leader and Latte comparisons to one decimal place.
-Bold every cell in the Latte row, including its rank. Run `bash test-update-benchmarks.sh` from `benchmarks/`
-after changing the generator.
+Use plain text for every row. Follow the results with a two-column run conditions table and a Bash block
+showing the recorded benchmark command, including its options. Label suggested commands for older runs
+when the original invocation is unknown. Run `bash test-update-benchmarks.sh` after changing the generator.
 
 After `./ec2/bench.sh all` or `./ec2/bench.sh fetch`, use the publish command printed for the selected full run.
 The generator copies the original timestamped file to `results/latest.json`. From the repository root, stage

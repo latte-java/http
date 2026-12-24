@@ -59,21 +59,34 @@ JAVA_VERSION="$(jq -r '.system.javaVersion' "${LATEST}")"
 MACHINE_MODEL="$(jq -r '.system.machineModel // "unknown"' "${LATEST}")"
 OS_VERSION="$(jq -r '.system.osVersion // ""' "${LATEST}")"
 DATE_FORMATTED="$(echo "${TIMESTAMP}" | cut -d'T' -f1)"
-# Commit and cooldown, for the run-condition lines in BENCHMARKS.md. Results files from before these fields leave them out.
-RUN_NOTES="$(jq -r '
-  (if .git then "_Commit: \(.git.commit)\(if .git.dirty then " (uncommitted changes)" else "" end)._" else empty end),
-  (if .cooldown then "_Cooldown: each server started at or below \(.cooldown.limitC) °C ("
-    + ([.cooldown.servers[] | "\(.server) \(.startC // "?") °C" + (if .waitedS >= 15 then " after \(.waitedS) s" else "" end)]
-       | join(", ")) + ")._" else empty end)
-' "${LATEST}")"
-if [[ "${TRIALS}" -gt 1 ]]; then
-  TRIALS_NOTE="_Each row is the median of ${TRIALS} trials._"
-  if [[ -n "${RUN_NOTES}" ]]; then
-    RUN_NOTES="${RUN_NOTES}"$'\n'"${TRIALS_NOTE}"
-  else
-    RUN_NOTES="${TRIALS_NOTE}"
+run_conditions() {
+  echo "#### Run conditions"
+  echo
+  jq -r --arg trials "${TRIALS}" '
+    "| Setting | Value |",
+    "|:--|:--|",
+    "| Date | \(.timestamp) |",
+    "| Machine | \(.system.machineModel), \(.system.cpuModel), \(.system.cpuCores) cores, \(.system.ramGB) GB RAM |",
+    "| OS | \(.system.osVersion // .system.os) (\(.system.arch)) |",
+    "| Java | \(.system.javaVersion) |",
+    (if .tools then "| Versions | wrk \(.tools.wrkVersion), h2load \(.tools.h2loadVersion) |" else empty end),
+    "| Cooldown | \(if .cooldown then "each server started at or below \(.cooldown.limitC) °C ("
+      + ([.cooldown.servers[] | "\(.server) \(.startC // "?") °C" + (if .waitedS >= 15 then " after \(.waitedS) s" else "" end)]
+        | join(", ")) + ")" else "off" end) |",
+    "| Trials | \(if $trials == "1" then "1" else "Median of \($trials) trials" end) |",
+    (if .git then "| Commit | \(.git.commit)\(if .git.dirty then " (uncommitted changes)" else "" end) |" else empty end)
+  ' "${LATEST}"
+  if [[ -n "${LATTE_VERSION:-}" ]]; then
+    echo "| Latte http | ${LATTE_VERSION} |"
   fi
-fi
+  echo
+  echo "#### Benchmark command"
+  echo
+  if [[ -z "${COMMAND}" ]]; then
+    echo "The original command was not recorded. This example uses the available run settings."
+    echo
+  fi
+}
 
 # The command the run recorded. Results files from before that field get the scenario list of the section instead,
 # with the options the file shows were used.
@@ -121,18 +134,6 @@ percent_of() {
 }
 
 # ---------------------------------------------------------------------------
-# Highlight the reference server without changing the throughput ranking.
-highlight_latte() {
-  awk -F'|' 'BEGIN { OFS = "|" }
-    $3 ~ /^ *Latte http *$/ {
-      for (i = 2; i < NF; i++) {
-        gsub(/^ +| +$/, "", $i)
-        $i = " **" $i "** "
-      }
-    }
-    { print }'
-}
-
 # HTTP/1.1 helpers
 # ---------------------------------------------------------------------------
 
@@ -169,7 +170,7 @@ generate_h1_table() {
     printf "| %1s | %-14s | %12s | %12s | %16s | %16s | %9s | %13s |\n" \
       "${rank}" "${display_name}" "${rps_formatted}" "${fps}" "${avg_lat_ms}" "${p99_lat_ms}" \
       "$(percent_of "${rps}" "${leader_rps}")" "$(percent_of "${rps}" "${self_rps}")"
-  done | highlight_latte
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -203,7 +204,7 @@ generate_h2_table() {
     printf "| %1s | %-13s | %12s | %6s | %16s | %16s | %9s | %13s |\n" \
       "${rank}" "${display_name}" "${rps_formatted}" "${errors}" "${avg_lat_ms}" "${p99_lat_ms}" \
       "$(percent_of "${rps}" "${leader_rps}")" "$(percent_of "${rps}" "${self_rps}")"
-  done | highlight_latte
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -292,17 +293,7 @@ if [[ "${HAS_H1_DATA}" == "true" ]]; then
     fi
 
     echo ""
-    printf "_Benchmark performed %s on %s, %sGB RAM%s._%s\n" \
-      "${DATE_FORMATTED}" "${SYSTEM_DESC}" "${RAM_GB}" "${MACHINE_LINE}" "${OS_LINE}"
-    echo "_Java: ${JAVA_VERSION}._"
-    if [[ -n "${LATTE_VERSION:-}" ]]; then
-      echo "_Latte http: ${LATTE_VERSION}._"
-    fi
-    if [[ -n "${RUN_NOTES}" ]]; then
-      echo "${RUN_NOTES}"
-    fi
-    echo ""
-    echo "To reproduce:"
+    run_conditions
     echo '```bash'
     echo "cd benchmarks"
     if [[ -n "${COMMAND}" ]]; then
@@ -387,17 +378,9 @@ if [[ "${ANY_H2}" == "true" ]]; then
 
     echo "_JDK HttpServer does not support HTTP/2 and is excluded from h2 results._"
     echo ""
-    printf "_Benchmark performed %s on %s, %sGB RAM%s._%s\n" \
-      "${DATE_FORMATTED}" "${SYSTEM_DESC}" "${RAM_GB}" "${MACHINE_LINE}" "${OS_LINE}"
-    echo "_Java: ${JAVA_VERSION}._"
-    if [[ -n "${LATTE_VERSION:-}" ]]; then
-      echo "_Latte http: ${LATTE_VERSION}._"
-    fi
-    if [[ -n "${RUN_NOTES}" ]]; then
-      echo "${RUN_NOTES}"
-    fi
-    echo ""
-    echo "To reproduce (requires \`brew install nghttp2\`):"
+    echo "HTTP/2 requires \`nghttp2\`."
+    echo
+    run_conditions
     echo '```bash'
     echo "cd benchmarks"
     if [[ -n "${COMMAND}" ]]; then
