@@ -18,11 +18,12 @@ The latest results are in [`BENCHMARKS.md`](BENCHMARKS.md).
 # Set the JAVA_HOME (this assumes you have the javaenv shell helper installed)
 javaenv shell 25
 
-# Run all servers, all scenarios, default 30s duration, cooling down before each server
-./run-benchmarks.sh --cooldown
+# The standard run: all servers, all scenarios, 30s each, three trials, cooling down before each server.
+# Takes almost three hours. Use it for results you publish or compare; see "Running on EC2" for the same run there.
+./run-benchmarks.sh --cooldown --trials 3
 
 # The same, then regenerate BENCHMARKS.md and the root README summary
-./run-benchmarks.sh --cooldown --update
+./run-benchmarks.sh --cooldown --trials 3 --update
 
 # Quick smoke test
 ./run-benchmarks.sh --servers self --scenarios hello --quick
@@ -156,6 +157,37 @@ Per-vendor h2c support:
 | `tomcat`         | h2c prior-knowledge + Upgrade on port 8080 | `<UpgradeProtocol className="org.apache.coyote.http2.Http2Protocol"/>` in `server.xml`; Tomcat 11 handles both the `PRI *` preface and the `Upgrade: h2c` header |
 | `netty`          | h2c prior-knowledge + Upgrade on port 8080 | `CleartextHttp2ServerUpgradeHandler` detects h2c preface, h1.1 Upgrade, or plain h1.1 — all on one port                                                          |
 | `jdk-httpserver` | HTTP/1.1 only — h2-* scenarios skipped     | `com.sun.net.httpserver.HttpServer` has no HTTP/2 support; `run-benchmarks.sh` skips h2-* scenarios for this server                                              |
+
+## Running on EC2
+
+`ec2/bench.sh` runs the suite on a bare metal EC2 instance made with OpenTofu, copies the results into `results/`,
+and removes the instance. It needs `tofu`, `ssh`, `jq`, `curl` and AWS credentials in the environment
+(`AWS_PROFILE`, or `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`).
+
+```bash
+# The standard run: create the instance, run the full suite on the HEAD commit, fetch the results, destroy the instance
+./ec2/bench.sh all -- --trials 3
+
+# A short run that checks the whole path; don't publish it
+./ec2/bench.sh all -- --servers self,netty --scenarios hello --quick
+
+# One step at a time
+./ec2/bench.sh up
+./ec2/bench.sh start -- --trials 3
+./ec2/bench.sh wait
+./ec2/bench.sh fetch
+./ec2/bench.sh down
+```
+
+This is the same run as `./run-benchmarks.sh --cooldown --trials 3` locally: `bench.sh` adds `--cooldown` itself. Keep
+the options the same in both places so the results can be compared. Requests/sec from two different machines measure
+the hardware, so between a local and an EC2 run compare the `vs leader` and `vs Latte http` percentages. Use
+`compare-results.sh` for runs on the same kind of machine.
+
+The run benchmarks the HEAD commit, sent as a git bundle, so commit tracked changes first; the commit does not have to
+be pushed. Results files are labelled `ec2-<instance-type>`. If a step fails, the instance stays up for
+`./ec2/bench.sh ssh`, and it terminates itself 8 hours after boot. The region, instance type and lifetime limit are at
+the top of `ec2/main.tf`. To publish the results, see [Publishing](#publishing).
 
 ## Results
 
@@ -369,6 +401,7 @@ cd benchmarks/<server>/build/dist && ./start.sh
   one uses.
 - `scenarios/` holds the wrk Lua scripts; `h2load-scenarios/` the h2load ones.
 - `<server>/` holds each server's Latte project and handler.
+- `ec2/` holds the OpenTofu definition and scripts that run the suite on an EC2 instance.
 - `run-conditions.jq` renders the run conditions and command for both reports.
 - `thermal/cpu-temp.swift` reads the CPU die temperature for `--cooldown`.
 - `results/` holds results files; only `latest.json` is committed. `stress-results/` isn't committed.

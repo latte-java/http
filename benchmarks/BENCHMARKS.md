@@ -1,6 +1,6 @@
 # Latte HTTP — Benchmarks
 
-Auto-generated benchmark results. To regenerate, run `./run-benchmarks.sh --update` in `benchmarks/`, or `./update-benchmarks.sh` to publish an earlier run. Methodology, scenario design, and per-vendor handler-implementation notes live in [`README.md`](README.md).
+Auto-generated benchmark results. To regenerate, run `./run-benchmarks.sh --cooldown --trials 3 --update` in `benchmarks/`, or `./update-benchmarks.sh` to publish an earlier run. Methodology, scenario design, and per-vendor handler-implementation notes live in [`README.md`](README.md).
 
 ## Methodology in one paragraph
 
