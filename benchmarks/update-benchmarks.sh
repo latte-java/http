@@ -51,62 +51,24 @@ jq '.results |= (group_by([.server, .scenario, .tool]) | map(sort_by(.metrics.rp
   "${SOURCE_FILE}" > "${PUBLISHED}"
 LATEST="${PUBLISHED}"
 
-# Extract system info and timestamp
-TIMESTAMP="$(jq -r '.timestamp' "${LATEST}")"
-SYSTEM_DESC="$(jq -r '[.system.os, .system.arch, (.system.cpuCores | tostring) + " cores", .system.cpuModel] | join(", ")' "${LATEST}")"
-RAM_GB="$(jq -r '.system.ramGB' "${LATEST}")"
-JAVA_VERSION="$(jq -r '.system.javaVersion' "${LATEST}")"
-MACHINE_MODEL="$(jq -r '.system.machineModel // "unknown"' "${LATEST}")"
-OS_VERSION="$(jq -r '.system.osVersion // ""' "${LATEST}")"
-DATE_FORMATTED="$(echo "${TIMESTAMP}" | cut -d'T' -f1)"
-run_conditions() {
-  echo "#### Run conditions"
-  echo
-  jq -r --arg trials "${TRIALS}" '
-    "| Setting | Value |",
-    "|:--|:--|",
-    "| Date | \(.timestamp) |",
-    "| Machine | \(.system.machineModel), \(.system.cpuModel), \(.system.cpuCores) cores, \(.system.ramGB) GB RAM |",
-    "| OS | \(.system.osVersion // .system.os) (\(.system.arch)) |",
-    "| Java | \(.system.javaVersion) |",
-    (if .tools then "| Versions | wrk \(.tools.wrkVersion), h2load \(.tools.h2loadVersion) |" else empty end),
-    "| Cooldown | \(if .cooldown then "each server started at or below \(.cooldown.limitC) °C ("
-      + ([.cooldown.servers[] | "\(.server) \(.startC // "?") °C" + (if .waitedS >= 15 then " after \(.waitedS) s" else "" end)]
-        | join(", ")) + ")" else "off" end) |",
-    "| Trials | \(if $trials == "1" then "1" else "Median of \($trials) trials" end) |",
-    (if .git then "| Commit | \(.git.commit)\(if .git.dirty then " (uncommitted changes)" else "" end) |" else empty end)
-  ' "${LATEST}"
-  if [[ -n "${LATTE_VERSION:-}" ]]; then
-    echo "| Latte http | ${LATTE_VERSION} |"
-  fi
-  echo
-  echo "#### Benchmark command"
-  echo
-  if [[ -z "${COMMAND}" ]]; then
-    echo "The original command was not recorded. This example uses the available run settings."
-    echo
-  fi
-}
-
-# The command the run recorded. Results files from before that field get the scenario list of the section instead,
-# with the options the file shows were used.
-COMMAND="$(jq -r '.command // empty' "${LATEST}")"
-FALLBACK_OPTIONS=""
+# The options the results file shows were used, for runs from before the command was recorded.
+FALLBACK_COMMAND="./run-benchmarks.sh"
 if [[ "${TRIALS}" -gt 1 ]]; then
-  FALLBACK_OPTIONS+=" --trials ${TRIALS}"
+  FALLBACK_COMMAND+=" --trials ${TRIALS}"
 fi
 if jq -e '.cooldown' "${LATEST}" &>/dev/null; then
-  FALLBACK_OPTIONS+=" --cooldown"
+  FALLBACK_COMMAND+=" --cooldown"
+fi
+SETTINGS="$(jq -r '.results[0].config.duration // "30s"' "${LATEST}") per scenario"
+if [[ "${TRIALS}" -gt 1 ]]; then
+  SETTINGS+=", median of ${TRIALS} trials"
 fi
 
-MACHINE_LINE=""
-if [[ "${MACHINE_MODEL}" != "unknown" && -n "${MACHINE_MODEL}" ]]; then
-  MACHINE_LINE=" (${MACHINE_MODEL})"
-fi
-OS_LINE=""
-if [[ -n "${OS_VERSION}" && "${OS_VERSION}" != "null" ]]; then
-  OS_LINE=$'\n'"_OS: ${OS_VERSION}._"
-fi
+# Args: $1=format (report or readme)
+run_conditions() {
+  jq -r --arg format "$1" --arg heading "####" --arg noun server --arg settings "${SETTINGS}" \
+    --arg fallback "${FALLBACK_COMMAND}" -f "${SCRIPT_DIR}/run-conditions.jq" "${LATEST}"
+}
 
 # Server display name mapping
 server_display_name() {
@@ -122,15 +84,15 @@ server_display_name() {
   esac
 }
 
-# A value as a percentage of a reference, to one decimal place. "?" when there is no reference.
+# A number rounded to an integer, with thousands separators. printf's own depend on the locale.
+with_commas() {
+  printf "%.0f" "$1" | sed -e ':a' -e 's/^\([0-9]*[0-9]\)\([0-9]\{3\}\)/\1,\2/' -e 'ta'
+}
+
+# A value as a percentage of a reference, to one decimal place. An em dash when there is no reference.
 # Args: $1=value, $2=reference
 percent_of() {
-  # Use bc for the zero check since jq may output "0.00" rather than "0".
-  if [[ -n "$2" && "$2" != "null" ]] && [[ "$(echo "$2 > 0" | bc -l 2>/dev/null)" == "1" ]]; then
-    echo "$(echo "scale=1; $1 * 100 / $2" | bc) %"
-  else
-    echo "?"
-  fi
+  awk -v value="$1" -v reference="$2" 'BEGIN { if (reference > 0) printf "%.1f %%", value * 100 / reference; else printf "—" }'
 }
 
 # ---------------------------------------------------------------------------
@@ -166,7 +128,7 @@ generate_h1_table() {
       fps="0"
     fi
 
-    rps_formatted="$(printf "%'.0f" "${rps}")"
+    rps_formatted="$(with_commas "${rps}")"
     printf "| %1s | %-14s | %12s | %12s | %16s | %16s | %9s | %13s |\n" \
       "${rank}" "${display_name}" "${rps_formatted}" "${fps}" "${avg_lat_ms}" "${p99_lat_ms}" \
       "$(percent_of "${rps}" "${leader_rps}")" "$(percent_of "${rps}" "${self_rps}")"
@@ -200,7 +162,7 @@ generate_h2_table() {
       p99_lat_ms="$(printf "%.2f" "$(echo "scale=4; ${p99_lat} / 1000" | bc)")"
     fi
 
-    rps_formatted="$(printf "%'.0f" "${rps}")"
+    rps_formatted="$(with_commas "${rps}")"
     printf "| %1s | %-13s | %12s | %6s | %16s | %16s | %9s | %13s |\n" \
       "${rank}" "${display_name}" "${rps_formatted}" "${errors}" "${avg_lat_ms}" "${p99_lat_ms}" \
       "$(percent_of "${rps}" "${leader_rps}")" "$(percent_of "${rps}" "${self_rps}")"
@@ -293,18 +255,7 @@ if [[ "${HAS_H1_DATA}" == "true" ]]; then
     fi
 
     echo ""
-    run_conditions
-    echo '```bash'
-    echo "cd benchmarks"
-    if [[ -n "${COMMAND}" ]]; then
-      echo "${COMMAND}"
-    elif [[ "${HAS_HIGH_CONCURRENCY}" == "true" ]]; then
-      echo "./run-benchmarks.sh --scenarios ${H1_SCENARIO},high-concurrency${FALLBACK_OPTIONS}"
-    else
-      echo "./run-benchmarks.sh --scenarios ${H1_SCENARIO}${FALLBACK_OPTIONS}"
-    fi
-    echo "./update-benchmarks.sh"
-    echo '```'
+    run_conditions report
   } > "${H1_FILE}"
 
   inject_section "<!-- H1-BENCHMARK-START -->" "<!-- H1-BENCHMARK-END -->" "${H1_FILE}" "${BENCHMARKS_DOC}"
@@ -379,17 +330,8 @@ if [[ "${ANY_H2}" == "true" ]]; then
     echo "_JDK HttpServer does not support HTTP/2 and is excluded from h2 results._"
     echo ""
     echo "HTTP/2 requires \`nghttp2\`."
-    echo
-    run_conditions
-    echo '```bash'
-    echo "cd benchmarks"
-    if [[ -n "${COMMAND}" ]]; then
-      echo "${COMMAND}"
-    else
-      echo "./run-benchmarks.sh --scenarios h2-hello,h2-high-stream-concurrency,h2-high-connection-concurrency,h2-compute,h2-io,h2-stream,h2-large-response,h2-tls-hello,h2-tls-high-stream-concurrency${FALLBACK_OPTIONS}"
-    fi
-    echo "./update-benchmarks.sh"
-    echo '```'
+    echo ""
+    run_conditions report
   } > "${H2_FILE}"
 
   inject_section "<!-- H2-BENCHMARK-START -->" "<!-- H2-BENCHMARK-END -->" "${H2_FILE}" "${BENCHMARKS_DOC}"
@@ -450,12 +392,7 @@ if jq -e '.results[] | select(.scenario == "h2-io" and .tool == "h2load")' "${LA
 
     echo "**See [benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md)** for every scenario across all six servers — including HTTP/1, CPU-bound, multiplexed stream concurrency, browser-shape connection concurrency, large-response throughput, and per-scenario rationale on what each scenario was designed to expose."
     echo ""
-    printf "_Benchmark performed %s on %s, %sGB RAM%s._%s\n" \
-      "${DATE_FORMATTED}" "${SYSTEM_DESC}" "${RAM_GB}" "${MACHINE_LINE}" "${OS_LINE}"
-    echo "_Java: ${JAVA_VERSION}._"
-    if [[ -n "${LATTE_VERSION:-}" ]]; then
-      echo "_Latte http: ${LATTE_VERSION}._"
-    fi
+    run_conditions readme
   } > "${SUMMARY_FILE}"
 
   inject_section "<!-- README:PERFORMANCE:START -->" "<!-- README:PERFORMANCE:END -->" "${SUMMARY_FILE}" "${README}"

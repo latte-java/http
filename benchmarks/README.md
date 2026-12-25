@@ -18,11 +18,10 @@ The latest results are in [`BENCHMARKS.md`](BENCHMARKS.md).
 # Set the JAVA_HOME (this assumes you have the javaenv shell helper installed)
 javaenv shell 25
 
-# Run all servers, all scenarios, default 30s duration
-./run-benchmarks.sh
+# Run all servers, all scenarios, default 30s duration, cooling down before each server
+./run-benchmarks.sh --cooldown
 
-# Full run for publishing: cool down before each server (macOS on Apple Silicon only), then regenerate
-# BENCHMARKS.md and the root README summary
+# The same, then regenerate BENCHMARKS.md and the root README summary
 ./run-benchmarks.sh --cooldown --update
 
 # Quick smoke test
@@ -65,7 +64,9 @@ Options:
   --no-build           Skip the server builds (reuse each server's build/dist)
   --cooldown           Before each server, wait until the CPU is back within 2°C of its temperature
                        before the first build, so run order gives no server an edge.
-                       macOS on Apple Silicon only; anywhere else it fails before the build.
+                       On Linux it pauses 60s before each one instead.
+                       Strongly recommended for any run you compare or publish.
+  --cooldown-pause <s> Seconds --cooldown pauses on Linux (default: 60)
   --update             Run update-benchmarks.sh on the results when the run completes
   -h, --help           Show this help
 ```
@@ -182,9 +183,10 @@ This rewrites the generated sections of [`BENCHMARKS.md`](BENCHMARKS.md) (betwee
 `H2-BENCHMARK` markers) and the summary in the root `README.md` (between the `README:PERFORMANCE` markers).
 
 Each scenario ranks competitors best first and shows both the leader and Latte comparisons to one decimal place.
-Use plain text for every row. Follow the results with a two-column run conditions table and a Bash block
-showing the recorded benchmark command, including its options. Label suggested commands for older runs
-when the original invocation is unknown. Run `bash test-update-benchmarks.sh` after changing the generator.
+Use plain text for every row. The machine, versions, settings, cooldown and command come from `run-conditions.jq`,
+in the report and in the root `README.md`. The http, json and jwt repositories hold identical copies of that file, so
+change all three together. A run from before the command was recorded shows a suggested command, labelled as one.
+Run `bash test-update-benchmarks.sh` after changing the generator.
 
 After `./ec2/bench.sh all` or `./ec2/bench.sh fetch`, use the publish command printed for the selected full run.
 The generator copies the original timestamped file to `results/latest.json`. From the repository root, stage
@@ -196,12 +198,20 @@ git add README.md benchmarks/BENCHMARKS.md benchmarks/results/latest.json
 
 ### Cooldown
 
-Servers run one after another, and a laptop slows down as it heats, so without a pause the run order favors the
-servers that go first. With `--cooldown`, after each server's build the script waits until the hottest CPU die
-sensor is back within 2°C of its reading before the first build, for up to 30 minutes, so every server starts its
-load from the same temperature. It reads the sensors with `thermal/cpu-temp.swift`, compiled on first use with
-`swiftc` from the Xcode Command Line Tools; no root is needed. On Linux, or on a Mac where the sensors can't be
-read, `--cooldown` fails before the build and says why.
+Use `--cooldown` for every run you compare or publish. Servers run one after another, and a machine slows
+down as it heats, so without a pause the run order favors the ones that go first. `run-benchmarks.sh` warns when a
+full run leaves it out, and the report says so.
+
+On macOS on Apple Silicon, the script waits before each one until the hottest CPU die sensor is back within 2°C of
+its reading before the build, for up to 30 minutes. It reads the sensors with `thermal/cpu-temp.swift`, compiled on
+first use with `swiftc` from the Xcode Command Line Tools; no root is needed. If the sensors can't be read, the run
+stops before the build and says why. The starting temperatures are in the results file and in `BENCHMARKS.md`.
+
+On Linux the script doesn't read a temperature. It pauses 60 seconds before each one instead, on bare metal and
+virtual machines alike. The length is an estimate, not a measurement: virtual machines don't normally expose the
+host's sensors. `--cooldown-pause <seconds>` changes it, for example to see whether it affects the results. `ec2/bench.sh` always passes
+`--cooldown`, because everything it compares runs on one instance. The only runs that don't need it are ones that
+give each server a brand new instance.
 
 ## Performance testing & profiling (`self`)
 
@@ -359,5 +369,6 @@ cd benchmarks/<server>/build/dist && ./start.sh
   one uses.
 - `scenarios/` holds the wrk Lua scripts; `h2load-scenarios/` the h2load ones.
 - `<server>/` holds each server's Latte project and handler.
+- `run-conditions.jq` renders the run conditions and command for both reports.
 - `thermal/cpu-temp.swift` reads the CPU die temperature for `--cooldown`.
 - `results/` holds results files; only `latest.json` is committed. `stress-results/` isn't committed.
