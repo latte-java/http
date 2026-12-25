@@ -274,7 +274,7 @@ H2_SCENARIOS=(
   "h2-hello|h2-hello (1 connection × 100 streams)|Baseline h2 throughput — single connection, many concurrent streams."
   "h2-high-stream-concurrency|h2-high-stream-concurrency (10 conns × 100 streams)|Backend / proxy shape: many streams per connection."
   "h2-high-connection-concurrency|h2-high-connection-concurrency (500 conns × 2 streams)|Browser / CDN shape: same 1000 in-flight, but many sockets with few streams each."
-  "h2-compute|h2-compute (CPU-bound, chained SHA-256)|Handler does ~500us–1ms of real CPU work per request. Protocol overhead becomes <20% of cost; all servers should converge near the CPU-bound ceiling."
+  "h2-compute|h2-compute (CPU-bound, chained SHA-256)|Handler does ~500us–1ms of real CPU work per request. Protocol overhead becomes <20% of cost."
   "h2-io|h2-io (blocking-IO, Thread.sleep 10ms)|Simulates a downstream call. Worker-pool servers (Tomcat, Jetty) hit their default pool size as a hard ceiling; virtual-thread / event-loop servers don't."
   "h2-stream|h2-stream (128KB response, per-chunk flush)|Handler writes 16 × 8KB chunks with explicit flush() between. Tests honor-flush wire path — Latte/Jetty emit per-chunk DATA frames; Tomcat coalesces; Netty sends FullHttpResponse (no chunking)."
   "h2-large-response|h2-large-response (128KB response, one-shot)|Handler writes the body once; server chooses framing. Counterpart to h2-stream — the gap quantifies the cost of honoring per-chunk flush."
@@ -323,7 +323,7 @@ if [[ "${ANY_H2}" == "true" ]]; then
     done
 
     if [[ "${HAS_TLS}" == "true" ]]; then
-      echo "_TLS scenarios use a self-signed certificate at \`benchmarks/certs/server.crt\` (benchmark fixture only). All four servers terminate TLS and use ALPN to negotiate h2._"
+      echo "_TLS scenarios use a self-signed certificate at \`benchmarks/certs/server.crt\` (benchmark fixture only). Every server terminates TLS and uses ALPN to negotiate h2._"
       echo ""
     fi
 
@@ -388,7 +388,7 @@ if jq -e '.results[] | select(.scenario == "h2-io" and .tool == "h2load")' "${LA
       echo ""
     fi
 
-    echo "**See [benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md)** for every scenario across all six servers — including HTTP/1, CPU-bound, multiplexed stream concurrency, browser-shape connection concurrency, large-response throughput, and per-scenario rationale on what each scenario was designed to expose."
+    echo "**See [benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md)** for every scenario across all servers — including HTTP/1, CPU-bound, multiplexed stream concurrency, browser-shape connection concurrency, large-response throughput, and per-scenario rationale on what each scenario was designed to expose."
     echo ""
     run_conditions readme
   } > "${SUMMARY_FILE}"

@@ -4,7 +4,7 @@ Auto-generated benchmark results. To regenerate, run `./run-benchmarks.sh --upda
 
 ## Methodology in one paragraph
 
-Each scenario runs against six servers — Latte (`self`), Jetty, Tomcat, Netty, Undertow (NIO/XNIO), and the JDK's built-in HttpServer (HTTP/1.1 scenarios only, as a zero-dependency baseline) — with identical wire-level load (same `wrk` or `h2load` invocation, same request shape). Each trial runs for 30 seconds. Each section ends with its run conditions, which say how many trials a row is the median of and whether the run cooled down, and the command that reproduces it. `--cooldown` lets the CPU cool before each server, to remove accumulated-thermal bias from sustained multi-vendor matrices; use it for any run you compare or publish. The `benchmarks/README.md` document describes what each scenario is designed to expose and which vendor handler-implementation asymmetries are deliberate.
+Each scenario runs against seven servers — Latte (`self`), Helidon, Jetty, Tomcat, Netty, Undertow (NIO/XNIO), and the JDK's built-in HttpServer (HTTP/1.1 scenarios only, as a zero-dependency baseline) — with identical wire-level load (same `wrk` or `h2load` invocation, same request shape). Each trial runs for 30 seconds. Each section ends with its run conditions, which say how many trials a row is the median of and whether the run cooled down, and the command that reproduces it. `--cooldown` lets the CPU cool before each server, to remove accumulated-thermal bias from sustained multi-vendor matrices; use it for any run you compare or publish. The `benchmarks/README.md` document describes what each scenario is designed to expose and which vendor handler-implementation asymmetries are deliberate.
 
 ## How to read these tables
 
@@ -117,7 +117,7 @@ Browser / CDN shape: same 1000 in-flight, but many sockets with few streams each
 
 #### h2-compute (CPU-bound, chained SHA-256)
 
-Handler does ~500us–1ms of real CPU work per request. Protocol overhead becomes <20% of cost; all servers should converge near the CPU-bound ceiling.
+Handler does ~500us–1ms of real CPU work per request. Protocol overhead becomes <20% of cost.
 
 | # | Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs leader | vs Latte http |
 |--:|---------------|-------------:|-------:|-----------------:|-----------------:|----------:|--------------:|
@@ -193,7 +193,7 @@ Same shape as h2-high-stream-concurrency but over TLS+ALPN.
 | 5 | Helidon       |      254,235 |      0 |             2.48 |             5.89 |    21.0 % |        33.7 % |
 | 6 | Apache Tomcat |      190,090 |      0 |             4.46 |             7.96 |    15.7 % |        25.2 % |
 
-_TLS scenarios use a self-signed certificate at `benchmarks/certs/server.crt` (benchmark fixture only). All four servers terminate TLS and use ALPN to negotiate h2._
+_TLS scenarios use a self-signed certificate at `benchmarks/certs/server.crt` (benchmark fixture only). Every server terminates TLS and uses ALPN to negotiate h2._
 
 _JDK HttpServer does not support HTTP/2 and is excluded from h2 results._
 

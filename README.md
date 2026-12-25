@@ -213,7 +213,7 @@ All servers implement the same request handler that reads the request body and r
 | 6 | Undertow       |      241,090 |            0 |             0.51 |             2.24 |    20.6 % |        24.0 % |
 | 7 | JDK HttpServer |      222,529 |            0 |             0.43 |             0.72 |    19.0 % |        22.2 % |
 
-**See [benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md)** for every scenario across all six servers — including HTTP/1, CPU-bound, multiplexed stream concurrency, browser-shape connection concurrency, large-response throughput, and per-scenario rationale on what each scenario was designed to expose.
+**See [benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md)** for every scenario across all servers — including HTTP/1, CPU-bound, multiplexed stream concurrency, browser-shape connection concurrency, large-response throughput, and per-scenario rationale on what each scenario was designed to expose.
 
 _Benchmark performed 2026-12-23 on c6g.metal, Neoverse-N1, 64 cores, 125 GB RAM._
 _OS: Ubuntu 24.04.5 LTS (aarch64)._
