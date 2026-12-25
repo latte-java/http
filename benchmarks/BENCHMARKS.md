@@ -202,4 +202,4 @@ cd benchmarks
 
 ## Architectural context
 
-See [`docs/design/2026-05-05-HTTP2.md`](../docs/design/2026-05-05-HTTP2.md) for the dated performance-findings sections, including JFR-profile-driven CPU hotspot analysis and the current Plan F item proposing writer-thread batching for h2 DATA emission.
+See [`docs/design/HTTP2.md`](../docs/design/HTTP2.md) for the HTTP/2 architecture and the design choices that came out of profiling.

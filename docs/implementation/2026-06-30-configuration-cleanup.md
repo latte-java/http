@@ -422,7 +422,7 @@ Relocate `HTTP2RateLimits` to the public `org.lattejava.http.server` package as 
 
 - [ ] **Step 1: Create the public builder class**
 
-Create `src/main/java/org/lattejava/http/server/HTTP2RateLimits.java` (defaults from `docs/design/2026-05-05-HTTP2.md` §10, identical to the former record's `defaults()`):
+Create `src/main/java/org/lattejava/http/server/HTTP2RateLimits.java` (defaults from `docs/design/HTTP2.md` §10, identical to the former record's `defaults()`):
 
 ```java
 /*

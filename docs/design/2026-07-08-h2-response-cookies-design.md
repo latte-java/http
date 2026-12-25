@@ -10,7 +10,7 @@ dropped. Any handler that uses `addCookie` works on h1.1 and loses its cookies o
 
 A second, related gap: the h1.1 preamble writer is the single choke point for the response-splitting defense (audit
 Vuln 4) — it validates the status message, header names/values, and cookie name/value/domain/path before any byte is
-written. The h2 emission path performs none of this validation. `docs/design/2026-05-05-HTTP2.md` (Response-splitting
+written. The h2 emission path performs none of this validation. `docs/design/HTTP2.md` (Response-splitting
 defense row) claims h2 inherits the h1.1 defense, but the choke point lives in `writeResponsePreamble`, which h2 never
 calls — the claim is stale. A CR/LF/NUL in a header or cookie value would be HPACK-encoded verbatim, violating
 RFC 9113 §8.2.1 (a field value must not contain NUL, CR, or LF) and enabling header injection through an h2→h1
@@ -83,5 +83,5 @@ Module-level tests (server + wire via the JDK `HttpClient`), TDD:
 
 ## Documentation
 
-Update the Response-splitting defense row in `docs/design/2026-05-05-HTTP2.md` to reference the real choke point
+Update the Response-splitting defense row in `docs/design/HTTP2.md` to reference the real choke point
 (`HTTPTools.validateResponse`, called from both `writeResponsePreamble` and `HTTP2OutputProtocol.commitHeaders`).
