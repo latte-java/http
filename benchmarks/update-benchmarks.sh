@@ -41,7 +41,7 @@ fi
 
 echo "Using results from: ${SOURCE_FILE}"
 
-# A run with --trials has several results for each server and scenario. Publish the trial with the median requests/sec,
+# A run has one result per trial for each server and scenario. Publish the trial with the median requests/sec,
 # so that a row's throughput, latency and errors all come from one trial. With an even number of trials that is the
 # lower of the two middle ones.
 TRIALS="$(jq '[.results | group_by([.server, .scenario, .tool])[] | length] | max // 1' "${SOURCE_FILE}")"
@@ -53,7 +53,7 @@ LATEST="${PUBLISHED}"
 
 # The options the results file shows were used, for runs from before the command was recorded.
 FALLBACK_COMMAND="./run-benchmarks.sh"
-if [[ "${TRIALS}" -gt 1 ]]; then
+if [[ "${TRIALS}" -ne 3 ]]; then
   FALLBACK_COMMAND+=" --trials ${TRIALS}"
 fi
 if jq -e '.cooldown' "${LATEST}" &>/dev/null; then

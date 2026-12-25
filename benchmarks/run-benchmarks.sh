@@ -41,7 +41,7 @@ SCENARIOS="${ALL_SCENARIOS}"
 LABEL=""
 OUTPUT_DIR="${SCRIPT_DIR}/results"
 DURATION="30s"
-TRIALS=1
+TRIALS=""
 QUICK=0
 NO_BUILD=0
 DO_UPDATE=0
@@ -59,8 +59,8 @@ usage() {
   echo "  --label <name>       Label for the results file"
   echo "  --output <dir>       Output directory (default: benchmarks/results/)"
   echo "  --duration <time>    Duration per scenario (default: 30s)"
-  echo "  --trials <n>         Number of trials per scenario (default: 1)"
-  echo "  --quick              5s per scenario (smoke runs; same as --duration 5s)"
+  echo "  --trials <n>         Number of trials per scenario (default: 3; 1 with --quick)"
+  echo "  --quick              One 5s trial per scenario (smoke runs)"
   echo "  --no-build           Skip the server builds (reuse each server's build/dist)"
   echo "  --cooldown           Before each server, wait until the CPU is back within 2°C of its temperature"
   echo "                       before the first build, so run order gives no server an edge."
@@ -154,7 +154,9 @@ duration_to_seconds() {
 
 if [[ "${QUICK}" -eq 1 ]]; then
   DURATION="5s"
+  TRIALS="${TRIALS:-1}"
 fi
+TRIALS="${TRIALS:-3}"
 DURATION_SECS="$(duration_to_seconds "${DURATION}")"
 
 # Prints the hottest CPU die temperature in °C, or nothing when it can't be read. macOS on Apple Silicon only: it runs

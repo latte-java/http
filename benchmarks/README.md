@@ -20,10 +20,10 @@ javaenv shell 25
 
 # The standard run: all servers, all scenarios, 30s each, three trials, cooling down before each server.
 # Takes almost three hours. Use it for results you publish or compare; see "Running on EC2" for the same run there.
-./run-benchmarks.sh --cooldown --trials 3
+./run-benchmarks.sh --cooldown
 
 # The same, then regenerate BENCHMARKS.md and the root README summary
-./run-benchmarks.sh --cooldown --trials 3 --update
+./run-benchmarks.sh --cooldown --update
 
 # Quick smoke test
 ./run-benchmarks.sh --servers self --scenarios hello --quick
@@ -60,8 +60,8 @@ Options:
   --label <name>       Label for the results file
   --output <dir>       Output directory (default: benchmarks/results/)
   --duration <time>    Duration per scenario (default: 30s)
-  --trials <n>         Number of trials per scenario (default: 1)
-  --quick              5s per scenario (smoke runs; same as --duration 5s)
+  --trials <n>         Number of trials per scenario (default: 3; 1 with --quick)
+  --quick              One 5s trial per scenario (smoke runs)
   --no-build           Skip the server builds (reuse each server's build/dist)
   --cooldown           Before each server, wait until the CPU is back within 2°C of its temperature
                        before the first build, so run order gives no server an edge.
@@ -166,26 +166,26 @@ and removes the instance. It needs `tofu`, `ssh`, `jq`, `curl` and AWS credentia
 
 ```bash
 # The standard run: create the instance, run the full suite on the HEAD commit, fetch the results, destroy the instance
-./ec2/bench.sh all -- --trials 3
+./ec2/bench.sh all
 
 # A short run that checks the whole path; don't publish it
 ./ec2/bench.sh all -- --servers self,netty --scenarios hello --quick
 
 # One step at a time
 ./ec2/bench.sh up
-./ec2/bench.sh start -- --trials 3
+./ec2/bench.sh start
 ./ec2/bench.sh wait
 ./ec2/bench.sh fetch
 ./ec2/bench.sh down
 ```
 
-This is the same run as `./run-benchmarks.sh --cooldown --trials 3` locally: `bench.sh` adds `--cooldown` itself. Keep
-the options the same in both places so the results can be compared. Requests/sec from two different machines measure
-the hardware, so between a local and an EC2 run compare the `vs leader` and `vs Latte http` percentages. Use
-`compare-results.sh` for runs on the same kind of machine.
+This is the same run as `./run-benchmarks.sh --cooldown` locally: `bench.sh` adds `--cooldown` itself. Keep the options
+the same in both places so the results can be compared. Requests/sec from two different machines measures the hardware, so
+between a local and an EC2 run compare the `vs leader` and `vs Latte http` percentages. Use `compare-results.sh` for runs on
+the same kind of machine.
 
-The run benchmarks the HEAD commit, sent as a git bundle, so commit tracked changes first; the commit does not have to
-be pushed. Results files are labelled `ec2-<instance-type>`. If a step fails, the instance stays up for
+The run uses the HEAD commit, sent as a git bundle, so commit tracked changes first; the commit does not have to be
+pushed. Results files are labelled `ec2-<instance-type>`. If a step fails, the instance stays up for
 `./ec2/bench.sh ssh`, and it terminates itself 8 hours after boot. The region, instance type and lifetime limit are at
 the top of `ec2/main.tf`. To publish the results, see [Publishing](#publishing).
 
@@ -230,20 +230,21 @@ git add README.md benchmarks/BENCHMARKS.md benchmarks/results/latest.json
 
 ### Cooldown
 
-Use `--cooldown` for every run you compare or publish. Servers run one after another, and a machine slows
-down as it heats, so without a pause the run order favors the ones that go first. `run-benchmarks.sh` warns when a
-full run leaves it out, and the report says so.
+Use `--cooldown` for every run you compare or publish. Servers run one after another, and a machine slows down as it
+heats, so without a pause the run order favors the ones that go first. `run-benchmarks.sh` warns when a full run leaves
+it out, and the report says so.
 
-On macOS on Apple Silicon, the script waits before each one until the hottest CPU die sensor is back within 2°C of
+On macOS on Apple Silicon, the script waits before each server until the hottest CPU die sensor is back within 2°C of
 its reading before the build, for up to 30 minutes. It reads the sensors with `thermal/cpu-temp.swift`, compiled on
 first use with `swiftc` from the Xcode Command Line Tools; no root is needed. If the sensors can't be read, the run
 stops before the build and says why. The starting temperatures are in the results file and in `BENCHMARKS.md`.
 
-On Linux the script doesn't read a temperature. It pauses 60 seconds before each one instead, on bare metal and
+On Linux the script doesn't read a temperature. It pauses 60 seconds before each server instead, on bare metal and
 virtual machines alike. The length is an estimate, not a measurement: virtual machines don't normally expose the
-host's sensors. `--cooldown-pause <seconds>` changes it, for example to see whether it affects the results. `ec2/bench.sh` always passes
-`--cooldown`, because everything it compares runs on one instance. The only runs that don't need it are ones that
-give each server a brand new instance.
+host's sensors. `--cooldown-pause <seconds>` changes it, for example to see whether it affects the results.
+
+`ec2/bench.sh` always passes `--cooldown`, because everything it compares runs on one instance. The only runs that
+don't need it are ones that give each server a brand new instance.
 
 ## Performance testing & profiling (`self`)
 

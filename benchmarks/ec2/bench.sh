@@ -22,7 +22,7 @@
 # Options after the command go to run-benchmarks.sh on the instance, for example:
 #
 #   ./bench.sh all
-#   ./bench.sh all -- --trials 3
+#   ./bench.sh all -- --duration 10s
 #   ./bench.sh start -- --servers self,netty --scenarios hello --quick
 #
 # Every run gets --cooldown, because the servers or libraries share one instance and run one after another.
