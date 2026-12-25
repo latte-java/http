@@ -272,7 +272,7 @@ fi
 # one-line edit. Order here determines render order in the README.
 H2_SCENARIOS=(
   "h2-hello|h2-hello (1 connection × 100 streams)|Baseline h2 throughput — single connection, many concurrent streams."
-  "h2-high-stream-concurrency|h2-high-stream-concurrency (10 conns × 100 streams)|Backend / proxy shape: many streams per connection. Netty's home field (event-loop demuxes inline)."
+  "h2-high-stream-concurrency|h2-high-stream-concurrency (10 conns × 100 streams)|Backend / proxy shape: many streams per connection."
   "h2-high-connection-concurrency|h2-high-connection-concurrency (500 conns × 2 streams)|Browser / CDN shape: same 1000 in-flight, but many sockets with few streams each."
   "h2-compute|h2-compute (CPU-bound, chained SHA-256)|Handler does ~500us–1ms of real CPU work per request. Protocol overhead becomes <20% of cost; all servers should converge near the CPU-bound ceiling."
   "h2-io|h2-io (blocking-IO, Thread.sleep 10ms)|Simulates a downstream call. Worker-pool servers (Tomcat, Jetty) hit their default pool size as a hard ceiling; virtual-thread / event-loop servers don't."

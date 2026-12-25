@@ -11,7 +11,7 @@ Each scenario runs against six servers — Latte (`self`), Jetty, Tomcat, Netty,
 - **Requests/sec** is the headline throughput. Higher is better. Rows are ranked by it, best first, and **#** is the rank.
 - **vs leader** column is each server's requests/sec as a percentage of the fastest server in that scenario.
 - **vs Latte http** column is each server's requests/sec as a percentage of Latte's in that scenario.
-- **Errors** column flags scenarios where a vendor's HTTP/2 implementation produced large wire-error counts — typically a benchmark-config issue on that vendor's side (Jetty's h2c numbers are persistently affected this way; the throughput reading is unreliable for that vendor regardless).
+- **Errors** column flags scenarios where a vendor's HTTP/2 implementation produced large wire-error counts — typically a benchmark-config issue on that vendor's side.
 - Differences within ±10% across trials are within normal trial-to-trial noise. Treat anything tighter than that as a tie.
 
 ---
@@ -91,7 +91,7 @@ Baseline h2 throughput — single connection, many concurrent streams.
 
 #### h2-high-stream-concurrency (10 conns × 100 streams)
 
-Backend / proxy shape: many streams per connection. Netty's home field (event-loop demuxes inline).
+Backend / proxy shape: many streams per connection.
 
 | # | Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs leader | vs Latte http |
 |--:|---------------|-------------:|-------:|-----------------:|-----------------:|----------:|--------------:|

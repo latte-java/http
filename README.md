@@ -174,7 +174,7 @@ Then you can open `https://example.org` in a browser or call it using an HTTP cl
 
 A key purpose for this project is to obtain screaming performance. Here are benchmark results comparing Latte's `http` against other Java HTTP servers.
 
-These benchmarks ensure `http` stays near the top in raw throughput, and we'll be working on claiming the top position -- even if only for bragging rights, since in practice your database and application code will be the bottleneck long before the HTTP server.
+In practice your database and application code will be the bottleneck long before the HTTP server.
 
 All servers implement the same request handler that reads the request body and returns a `200`.
 
