@@ -46,6 +46,7 @@ QUICK=0
 NO_BUILD=0
 DO_UPDATE=0
 COOLDOWN=0
+COOLDOWN_PAUSE_S=60
 
 usage() {
   echo "Usage: $0 [OPTIONS]"
@@ -63,13 +64,22 @@ usage() {
   echo "  --no-build           Skip the server builds (reuse each server's build/dist)"
   echo "  --cooldown           Before each server, wait until the CPU is back within 2°C of its temperature"
   echo "                       before the first build, so run order gives no server an edge."
-  echo "                       macOS on Apple Silicon only; anywhere else it fails before the build."
+  echo "                       On Linux it pauses 60s before each one instead."
+  echo "                       Strongly recommended for any run you compare or publish."
+  echo "  --cooldown-pause <s> Seconds --cooldown pauses on Linux (default: 60)"
   echo "  --update             Run update-benchmarks.sh on the results when the run completes"
   echo "  -h, --help           Show this help"
   exit 0
 }
 
 # Parse arguments
+# The options this run was started with, recorded in the results so the report can show how to reproduce it.
+RUN_COMMAND="./run-benchmarks.sh"
+for arg in "$@"; do
+  # Quote only what the shell would change. %q alone also escapes the commas in a list.
+  [[ "${arg}" =~ ^[A-Za-z0-9_,./:=-]+$ ]] || printf -v arg '%q' "${arg}"
+  RUN_COMMAND+=" ${arg}"
+done
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --servers)   SERVERS="${2//,/ }"; shift 2 ;;
@@ -81,6 +91,7 @@ while [[ $# -gt 0 ]]; do
     --quick)     QUICK=1; shift ;;
     --no-build)  NO_BUILD=1; shift ;;
     --cooldown)  COOLDOWN=1; shift ;;
+    --cooldown-pause) COOLDOWN_PAUSE_S="$2"; shift 2 ;;
     --update)    DO_UPDATE=1; shift ;;
     -h|--help)   usage ;;
     *)           echo "Unknown option: $1"; usage ;;
@@ -88,6 +99,15 @@ while [[ $# -gt 0 ]]; do
 done
 
 # --- Prerequisites ---
+
+if [[ ! "${COOLDOWN_PAUSE_S}" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: --cooldown-pause takes a whole number of seconds, not [${COOLDOWN_PAUSE_S}]." >&2
+  exit 1
+fi
+if [[ "${COOLDOWN}" -eq 0 && "${QUICK}" -eq 0 ]]; then
+  echo "WARNING: Running without --cooldown. Each server starts on a CPU the ones before it heated, so run order" >&2
+  echo "can change the ranking. Use --cooldown for any run you compare or publish." >&2
+fi
 
 check_command() {
   if ! command -v "$1" &>/dev/null; then
@@ -148,10 +168,15 @@ cpu_temp() {
   "${tool}" 2>/dev/null || true
 }
 
-# Waits until the CPU is back at or below COOLDOWN_LIMIT_C, for at most COOLDOWN_MAX_S, and records the temperature
-# the server starts at in COOLDOWN_JSON.
+# On macOS, waits until the CPU is back at or below COOLDOWN_LIMIT_C, for at most COOLDOWN_MAX_S, and records the
+# temperature the server starts at in COOLDOWN_JSON. Elsewhere, pauses for COOLDOWN_PAUSE_S.
 cooldown() {
   local server="$1" start="${SECONDS}" temp
+  if [[ "$(uname -s)" != "Darwin" ]]; then
+    echo "    cooldown: pausing ${COOLDOWN_PAUSE_S}s"
+    sleep "${COOLDOWN_PAUSE_S}"
+    return
+  fi
   temp="$(cpu_temp)"
   while awk -v t="${temp}" -v limit="${COOLDOWN_LIMIT_C}" 'BEGIN { exit !(t > limit) }'; do
     if (( SECONDS - start >= COOLDOWN_MAX_S )); then
@@ -173,12 +198,7 @@ COOLDOWN_TOLERANCE_C=2
 COOLDOWN_MAX_S=1800
 COOLDOWN_LIMIT_C=""
 COOLDOWN_JSON="[]"
-if [[ "${COOLDOWN}" -eq 1 ]]; then
-  if [[ "$(uname -s)" != "Darwin" ]]; then
-    echo "ERROR: --cooldown is only available on macOS on Apple Silicon. It waits on CPU die temperatures, which this"
-    echo "script can't read on $(uname -s). Run without --cooldown."
-    exit 1
-  fi
+if [[ "${COOLDOWN}" -eq 1 && "$(uname -s)" == "Darwin" ]]; then
   # The first call can compile the reader, so let that heat pass before the reference reading.
   cpu_temp >/dev/null
   sleep 15
@@ -264,6 +284,18 @@ GIT_DIRTY=false
 if [[ -n "$(git -C "${SCRIPT_DIR}/.." status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
   GIT_DIRTY=true
 fi
+# The version a server's project.latte assigns to a variable. Args: $1=server, $2=variable
+server_version() {
+  sed -n "s/^$2 *= *\"\([^\"]*\)\".*/\1/p" "${SCRIPT_DIR}/$1/project.latte"
+}
+LIBRARY_VERSIONS="$(jq -n \
+  --arg latte "$(sed -n 's/.*name: "http", version: "\([^"]*\)".*/\1/p' "${SCRIPT_DIR}/../project.latte")" \
+  --arg jetty "$(server_version jetty jettyVersion)" \
+  --arg netty "$(server_version netty nettyVersion)" \
+  --arg tomcat "$(server_version tomcat tomcatVersion)" \
+  --arg helidon "$(server_version helidon helidonVersion)" \
+  --arg undertow "$(server_version undertow undertowVersion)" \
+  '{"Latte http": $latte, Jetty: $jetty, Netty: $netty, "Apache Tomcat": $tomcat, Helidon: $helidon, Undertow: $undertow}')"
 WRK_VERSION="$(set +o pipefail; wrk -v 2>&1 | head -1)"
 H2LOAD_VERSION=""
 if [[ "${HAS_H2LOAD}" == "1" ]]; then
@@ -283,7 +315,7 @@ else
 fi
 echo "Duration: ${DURATION} (${DURATION_SECS}s)"
 echo "Commit:   ${GIT_COMMIT}$([[ "${GIT_DIRTY}" == true ]] && echo " (uncommitted changes)")"
-if [[ "${COOLDOWN}" -eq 1 ]]; then
+if [[ -n "${COOLDOWN_LIMIT_C}" ]]; then
   echo "Cooldown: CPU at ${START_TEMP}°C, so each server starts at or below ${COOLDOWN_LIMIT_C}°C"
 fi
 echo ""
@@ -691,13 +723,18 @@ FULL_RESULT="$(echo "${RESULTS_JSON}" | jq \
   --arg description "Local benchmark" \
   --arg wrkVersion "${WRK_VERSION}" \
   --arg h2loadVersion "${H2LOAD_VERSION}" \
+  --argjson libraryVersions "${LIBRARY_VERSIONS}" \
+  --arg command "${RUN_COMMAND}" \
   --arg gitCommit "${GIT_COMMIT}" \
   --argjson gitDirty "${GIT_DIRTY}" \
+  --argjson cooldown "${COOLDOWN}" \
+  --argjson cooldownPause "${COOLDOWN_PAUSE_S}" \
   --arg cooldownLimit "${COOLDOWN_LIMIT_C}" \
   --argjson cooldownServers "${COOLDOWN_JSON}" \
   '{
     version: $version,
     timestamp: $timestamp,
+    command: $command,
     system: {
       os: $os,
       arch: $arch,
@@ -711,10 +748,12 @@ FULL_RESULT="$(echo "${RESULTS_JSON}" | jq \
     },
     tools: {
       wrkVersion: $wrkVersion,
-      h2loadVersion: $h2loadVersion
+      h2loadVersion: $h2loadVersion,
+      libraryVersions: $libraryVersions
     },
     git: { commit: $gitCommit, dirty: $gitDirty },
-    cooldown: (if $cooldownLimit == "" then null
+    cooldown: (if $cooldown == 0 then null
+               elif $cooldownLimit == "" then { pauseS: $cooldownPause }
                else { limitC: ($cooldownLimit | tonumber), servers: $cooldownServers } end),
     results: .
   }'

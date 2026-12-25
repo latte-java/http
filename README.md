@@ -174,52 +174,62 @@ Then you can open `https://example.org` in a browser or call it using an HTTP cl
 
 A key purpose for this project is to obtain screaming performance. Here are benchmark results comparing Latte's `http` against other Java HTTP servers.
 
-These benchmarks ensure `http` stays near the top in raw throughput, and we'll be working on claiming the top position -- even if only for bragging rights, since in practice your database and application code will be the bottleneck long before the HTTP server.
+In practice your database and application code will be the bottleneck long before the HTTP server.
 
 All servers implement the same request handler that reads the request body and returns a `200`.
 
 <!-- README:PERFORMANCE:START -->
-On HTTP/2, Latte HTTP and Netty are the two fastest servers in every scenario. Latte leads on single-connection throughput, with and without TLS, and on CPU-bound handlers, streaming and large responses. Netty leads when many streams or connections are multiplexed. In the **blocking-IO scenario**, which simulates a handler waiting on a database, cache, or downstream HTTP call — the most common shape for real web apps — the two are close, and both are several times faster than the worker-pool servers (Tomcat, Jetty, Undertow), which are bottlenecked by their default thread-pool size. On HTTP/1.1 the servers are closer together: Latte leads under high concurrency and mixed load and trails on simple requests.
-
 **HTTP/2 scenario: `h2-hello`** (baseline h2 throughput — 1 connection × 100 concurrent streams)
 
-| Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs Latte http |
-|---------------|-------------:|-------:|-----------------:|-----------------:|--------------:|
-| Latte http    |      209,913 |      0 |              0.46 |              0.62 |        100.0% |
-| Helidon       |       56,346 |      0 |              1.76 |              2.03 |         26.8% |
-| Jetty         |      250,185 |      0 |              0.36 |              0.47 |        119.1% |
-| Netty         |       73,793 |      0 |              1.29 |              1.43 |         35.1% |
-| Apache Tomcat |       23,430 |      0 |              4.26 |              5.89 |         11.1% |
-| Undertow      |       36,641 |      0 |              2.72 |              3.09 |         17.4% |
+| # | Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs leader | vs Latte http |
+|--:|---------------|-------------:|-------:|-----------------:|-----------------:|----------:|--------------:|
+| 1 | Jetty         |      250,185 |      0 |             0.36 |             0.47 |   100.0 % |       119.2 % |
+| 2 | Latte http    |      209,913 |      0 |             0.46 |             0.62 |    83.9 % |       100.0 % |
+| 3 | Netty         |       73,793 |      0 |             1.29 |             1.43 |    29.5 % |        35.2 % |
+| 4 | Helidon       |       56,346 |      0 |             1.76 |             2.03 |    22.5 % |        26.8 % |
+| 5 | Undertow      |       36,641 |      0 |             2.72 |             3.09 |    14.6 % |        17.5 % |
+| 6 | Apache Tomcat |       23,430 |      0 |             4.26 |             5.89 |     9.4 % |        11.2 % |
 
 **Headline scenario: `h2-io`** (handler does `Thread.sleep(10ms)` per request, 10 conns × 100 streams = 1000 in-flight)
 
-| Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs Latte http |
-|---------------|-------------:|-------:|-----------------:|-----------------:|--------------:|
-| Latte http    |       98,266 |      0 |             10.15 |             10.33 |        100.0% |
-| Helidon       |       94,665 |      0 |             10.55 |             17.41 |         96.3% |
-| Jetty         |       15,846 |      0 |             17.02 |             10.17 |         16.1% |
-| Netty         |       84,230 |      0 |             11.87 |             12.71 |         85.7% |
-| Apache Tomcat |       19,713 |      0 |             50.68 |             50.80 |         20.0% |
-| Undertow      |       50,540 |      0 |             19.76 |             20.45 |         51.4% |
+| # | Server        | Requests/sec | Errors | Avg latency (ms) | P99 latency (ms) | vs leader | vs Latte http |
+|--:|---------------|-------------:|-------:|-----------------:|-----------------:|----------:|--------------:|
+| 1 | Latte http    |       98,266 |      0 |            10.15 |            10.33 |   100.0 % |       100.0 % |
+| 2 | Helidon       |       94,665 |      0 |            10.55 |            17.41 |    96.3 % |        96.3 % |
+| 3 | Netty         |       84,230 |      0 |            11.87 |            12.71 |    85.7 % |        85.7 % |
+| 4 | Undertow      |       50,540 |      0 |            19.76 |            20.45 |    51.4 % |        51.4 % |
+| 5 | Apache Tomcat |       19,713 |      0 |            50.68 |            50.80 |    20.1 % |        20.1 % |
+| 6 | Jetty         |       15,846 |      0 |            17.02 |            10.17 |    16.1 % |        16.1 % |
 
 **HTTP/1.1 scenario: `hello`** (`wrk`, `GET /hello`, 12 threads × 100 connections, plain HTTP)
 
-| Server         | Requests/sec | Failures/sec | Avg latency (ms) | P99 latency (ms) | vs Latte http |
-|----------------|-------------:|-------------:|-----------------:|-----------------:|--------------:|
-| Latte http     |    1,003,432 |            0 |              0.12 |              0.88 |        100.0% |
-| Helidon        |    1,070,976 |            0 |              0.10 |              0.58 |        106.7% |
-| JDK HttpServer |      222,529 |            0 |              0.43 |              0.72 |         22.1% |
-| Jetty          |      953,243 |            0 |              0.11 |              0.56 |         94.9% |
-| Netty          |    1,171,695 |            0 |              0.09 |              0.79 |        116.7% |
-| Apache Tomcat  |      320,481 |            0 |              0.31 |              1.01 |         31.9% |
-| Undertow       |      241,090 |            0 |              0.51 |              2.24 |         24.0% |
+| # | Server         | Requests/sec | Failures/sec | Avg latency (ms) | P99 latency (ms) | vs leader | vs Latte http |
+|--:|----------------|-------------:|-------------:|-----------------:|-----------------:|----------:|--------------:|
+| 1 | Netty          |    1,171,695 |            0 |             0.09 |             0.79 |   100.0 % |       116.8 % |
+| 2 | Helidon        |    1,070,976 |            0 |             0.10 |             0.58 |    91.4 % |       106.7 % |
+| 3 | Latte http     |    1,003,432 |            0 |             0.12 |             0.88 |    85.6 % |       100.0 % |
+| 4 | Jetty          |      953,243 |            0 |             0.11 |             0.56 |    81.4 % |        95.0 % |
+| 5 | Apache Tomcat  |      320,481 |            0 |             0.31 |             1.01 |    27.4 % |        31.9 % |
+| 6 | Undertow       |      241,090 |            0 |             0.51 |             2.24 |    20.6 % |        24.0 % |
+| 7 | JDK HttpServer |      222,529 |            0 |             0.43 |             0.72 |    19.0 % |        22.2 % |
 
-**See [benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md)** for every scenario across all six servers — including HTTP/1, CPU-bound, multiplexed stream concurrency, browser-shape connection concurrency, large-response throughput, and per-scenario rationale on what each scenario was designed to expose.
+**See [benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md)** for every scenario across all servers — including HTTP/1, CPU-bound, multiplexed stream concurrency, browser-shape connection concurrency, large-response throughput, and per-scenario rationale on what each scenario was designed to expose.
 
-_Benchmark performed 2026-12-23 on Linux, aarch64, 64 cores, Neoverse-N1, 125GB RAM (c6g.metal)._
-_OS: Ubuntu 24.04.5 LTS._
+_Benchmark performed 2026-12-23 on c6g.metal, Neoverse-N1, 64 cores, 125 GB RAM._
+_OS: Ubuntu 24.04.5 LTS (aarch64)._
 _Java: openjdk version "25.0.5.1" 2026-11-17 LTS._
+_Versions: not recorded._
+_Cooldown: off._
+
+The original command was not recorded. This example uses the available run settings.
+
+```bash
+cd benchmarks
+./run-benchmarks.sh --trials 3
+./update-benchmarks.sh
+```
+
+This run had no cooldown, so run order may have affected the results. Add `--cooldown` when you rerun it.
 <!-- README:PERFORMANCE:END -->
 
 See [benchmarks/README.md](benchmarks/README.md) for full usage and options.
