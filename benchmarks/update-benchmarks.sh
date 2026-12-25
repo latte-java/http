@@ -368,8 +368,6 @@ if jq -e '.results[] | select(.scenario == "h2-io" and .tool == "h2load")' "${LA
   fi
 
   {
-    echo "On HTTP/2, Latte HTTP and Netty are the two fastest servers in every scenario. Latte leads on single-connection throughput, with and without TLS, and on CPU-bound handlers, streaming and large responses. Netty leads when many streams or connections are multiplexed. In the **blocking-IO scenario**, which simulates a handler waiting on a database, cache, or downstream HTTP call — the most common shape for real web apps — the two are close, and both are several times faster than the worker-pool servers (Tomcat, Jetty, Undertow), which are bottlenecked by their default thread-pool size. On HTTP/1.1 the servers are closer together: Latte leads under high concurrency and mixed load and trails on simple requests."
-    echo ""
 
     if [[ "${HAS_H2_HELLO}" == "true" ]]; then
       echo "**HTTP/2 scenario: \`h2-hello\`** (baseline h2 throughput — 1 connection × 100 concurrent streams)"
