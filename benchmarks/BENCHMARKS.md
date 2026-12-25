@@ -1,6 +1,6 @@
 # Latte HTTP — Benchmarks
 
-Auto-generated benchmark results. To regenerate, run `./run-benchmarks.sh --update` in `benchmarks/`, or `./update-benchmarks.sh` to publish an earlier run. Methodology, scenario design, and per-vendor handler-implementation notes live in [`README.md`](README.md).
+Auto-generated benchmark results. To regenerate, run `./run-benchmarks.sh --cooldown --update` in `benchmarks/`, or `./update-benchmarks.sh` to publish an earlier run. Methodology, scenario design, and per-vendor handler-implementation notes live in [`README.md`](README.md).
 
 ## Methodology in one paragraph
 
@@ -64,7 +64,7 @@ The original command was not recorded. This example uses the available run setti
 
 ```bash
 cd benchmarks
-./run-benchmarks.sh --trials 3
+./run-benchmarks.sh
 ./update-benchmarks.sh
 ```
 
@@ -218,7 +218,7 @@ The original command was not recorded. This example uses the available run setti
 
 ```bash
 cd benchmarks
-./run-benchmarks.sh --trials 3
+./run-benchmarks.sh
 ./update-benchmarks.sh
 ```
 

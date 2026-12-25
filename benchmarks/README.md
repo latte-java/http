@@ -18,7 +18,8 @@ The latest results are in [`BENCHMARKS.md`](BENCHMARKS.md).
 # Set the JAVA_HOME (this assumes you have the javaenv shell helper installed)
 javaenv shell 25
 
-# Run all servers, all scenarios, default 30s duration, cooling down before each server
+# The standard run: all servers, all scenarios, 30s each, three trials, cooling down before each server.
+# Takes almost three hours. Use it for results you publish or compare; see "Running on EC2" for the same run there.
 ./run-benchmarks.sh --cooldown
 
 # The same, then regenerate BENCHMARKS.md and the root README summary
@@ -59,8 +60,8 @@ Options:
   --label <name>       Label for the results file
   --output <dir>       Output directory (default: benchmarks/results/)
   --duration <time>    Duration per scenario (default: 30s)
-  --trials <n>         Number of trials per scenario (default: 1)
-  --quick              5s per scenario (smoke runs; same as --duration 5s)
+  --trials <n>         Number of trials per scenario (default: 3; 1 with --quick)
+  --quick              One 5s trial per scenario (smoke runs)
   --no-build           Skip the server builds (reuse each server's build/dist)
   --cooldown           Before each server, wait until the CPU is back within 2°C of its temperature
                        before the first build, so run order gives no server an edge.
@@ -157,6 +158,37 @@ Per-vendor h2c support:
 | `netty`          | h2c prior-knowledge + Upgrade on port 8080 | `CleartextHttp2ServerUpgradeHandler` detects h2c preface, h1.1 Upgrade, or plain h1.1 — all on one port                                                          |
 | `jdk-httpserver` | HTTP/1.1 only — h2-* scenarios skipped     | `com.sun.net.httpserver.HttpServer` has no HTTP/2 support; `run-benchmarks.sh` skips h2-* scenarios for this server                                              |
 
+## Running on EC2
+
+`ec2/bench.sh` runs the suite on a bare metal EC2 instance made with OpenTofu, copies the results into `results/`,
+and removes the instance. It needs `tofu`, `ssh`, `jq`, `curl` and AWS credentials in the environment
+(`AWS_PROFILE`, or `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`).
+
+```bash
+# The standard run: create the instance, run the full suite on the HEAD commit, fetch the results, destroy the instance
+./ec2/bench.sh all
+
+# A short run that checks the whole path; don't publish it
+./ec2/bench.sh all -- --servers self,netty --scenarios hello --quick
+
+# One step at a time
+./ec2/bench.sh up
+./ec2/bench.sh start
+./ec2/bench.sh wait
+./ec2/bench.sh fetch
+./ec2/bench.sh down
+```
+
+This is the same run as `./run-benchmarks.sh --cooldown` locally: `bench.sh` adds `--cooldown` itself. Keep the options
+the same in both places so the results can be compared. Requests/sec from two different machines measures the hardware, so
+between a local and an EC2 run compare the `vs leader` and `vs Latte http` percentages. Use `compare-results.sh` for runs on
+the same kind of machine.
+
+The run uses the HEAD commit, sent as a git bundle, so commit tracked changes first; the commit does not have to be
+pushed. Results files are labelled `ec2-<instance-type>`. If a step fails, the instance stays up for
+`./ec2/bench.sh ssh`, and it terminates itself 8 hours after boot. The region, instance type and lifetime limit are at
+the top of `ec2/main.tf`. To publish the results, see [Publishing](#publishing).
+
 ## Results
 
 Each run writes `results/YYYY-MM-DDTHH-MM-SSZ[-<label>].json` and copies it to `results/latest.json`. Only
@@ -198,20 +230,21 @@ git add README.md benchmarks/BENCHMARKS.md benchmarks/results/latest.json
 
 ### Cooldown
 
-Use `--cooldown` for every run you compare or publish. Servers run one after another, and a machine slows
-down as it heats, so without a pause the run order favors the ones that go first. `run-benchmarks.sh` warns when a
-full run leaves it out, and the report says so.
+Use `--cooldown` for every run you compare or publish. Servers run one after another, and a machine slows down as it
+heats, so without a pause the run order favors the ones that go first. `run-benchmarks.sh` warns when a full run leaves
+it out, and the report says so.
 
-On macOS on Apple Silicon, the script waits before each one until the hottest CPU die sensor is back within 2°C of
+On macOS on Apple Silicon, the script waits before each server until the hottest CPU die sensor is back within 2°C of
 its reading before the build, for up to 30 minutes. It reads the sensors with `thermal/cpu-temp.swift`, compiled on
 first use with `swiftc` from the Xcode Command Line Tools; no root is needed. If the sensors can't be read, the run
 stops before the build and says why. The starting temperatures are in the results file and in `BENCHMARKS.md`.
 
-On Linux the script doesn't read a temperature. It pauses 60 seconds before each one instead, on bare metal and
+On Linux the script doesn't read a temperature. It pauses 60 seconds before each server instead, on bare metal and
 virtual machines alike. The length is an estimate, not a measurement: virtual machines don't normally expose the
-host's sensors. `--cooldown-pause <seconds>` changes it, for example to see whether it affects the results. `ec2/bench.sh` always passes
-`--cooldown`, because everything it compares runs on one instance. The only runs that don't need it are ones that
-give each server a brand new instance.
+host's sensors. `--cooldown-pause <seconds>` changes it, for example to see whether it affects the results.
+
+`ec2/bench.sh` always passes `--cooldown`, because everything it compares runs on one instance. The only runs that
+don't need it are ones that give each server a brand new instance.
 
 ## Performance testing & profiling (`self`)
 
@@ -369,6 +402,7 @@ cd benchmarks/<server>/build/dist && ./start.sh
   one uses.
 - `scenarios/` holds the wrk Lua scripts; `h2load-scenarios/` the h2load ones.
 - `<server>/` holds each server's Latte project and handler.
+- `ec2/` holds the OpenTofu definition and scripts that run the suite on an EC2 instance.
 - `run-conditions.jq` renders the run conditions and command for both reports.
 - `thermal/cpu-temp.swift` reads the CPU die temperature for `--cooldown`.
 - `results/` holds results files; only `latest.json` is committed. `stress-results/` isn't committed.

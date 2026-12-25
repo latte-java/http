@@ -225,7 +225,7 @@ The original command was not recorded. This example uses the available run setti
 
 ```bash
 cd benchmarks
-./run-benchmarks.sh --trials 3
+./run-benchmarks.sh
 ./update-benchmarks.sh
 ```
 
